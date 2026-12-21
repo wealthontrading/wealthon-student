@@ -355,6 +355,32 @@ export function initDatabase(): void {
       "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('assigned_custom_thumbs_v1', '1', ?)"
     ).run(now);
   }
+
+  // One-time migration: replace all video thumbnails with WealthOn logo-branded v2 thumbnails (no human photos)
+  const logoThumbsFlag = db
+    .prepare("SELECT value FROM academy_settings WHERE key = 'assigned_logo_thumbs_v2'")
+    .get() as { value: string } | undefined;
+  if (!logoThumbsFlag) {
+    const logoThumbMap: Record<string, string> = {
+      'gdrive:1PmdHdiGq_zkjIwlXJPVBmOcNeN6xg6nR': '/assets/aistudio/thumbnails/v2_m1_class1.jpg',
+      'gdrive:1OO3sSafVEQgvP3bTtYHC_2EtHWwHx1Ov': '/assets/aistudio/thumbnails/v2_m1_class2.jpg',
+      'gdrive:1E16p7FgjtnhE-7ieiHIpqm1xqP-XLDiL': '/assets/aistudio/thumbnails/v2_m1_class3.jpg',
+      'gdrive:1jMK32RWhz2BqfgBstTLfuPpFRyCN3uIR': '/assets/aistudio/thumbnails/v2_m2_class1.jpg',
+      'gdrive:1Mn5Msou3FpgRsjHy5vtuwQvGWb9WD8cK': '/assets/aistudio/thumbnails/v2_m3_class1.jpg',
+      'gdrive:1kg104GyZehtt23G9vMmMqKJ-PSfU9A6N': '/assets/aistudio/thumbnails/v2_m4_class1.jpg',
+      'gdrive:1siDxwVeqANUdhCsG110M2axKkckjzvsd': '/assets/aistudio/thumbnails/v2_m5_class1.jpg',
+      'gdrive:1XlU3_wsMn-V9ZFkGawBM0GcIzLxkEVNj': '/assets/aistudio/thumbnails/v2_m6_video1.jpg',
+    };
+    const updateLogoThumb = db.prepare(
+      'UPDATE lessons SET thumbnail_url = ?, updated_at = ? WHERE youtube_video_id = ?'
+    );
+    for (const [videoId, thumbUrl] of Object.entries(logoThumbMap)) {
+      updateLogoThumb.run(thumbUrl, now, videoId);
+    }
+    db.prepare(
+      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('assigned_logo_thumbs_v2', '1', ?)"
+    ).run(now);
+  }
 }
 
 function seedInitialCurriculum(now: string): void {

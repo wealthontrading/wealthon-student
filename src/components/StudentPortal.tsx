@@ -401,7 +401,11 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
           </div>
         </header>
 
-        <main className="flex-1 px-3 pt-4 pb-24 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto min-w-0">
+        <main
+          className={`flex-1 pb-24 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto min-w-0 ${
+            tab === 'classroom' ? 'px-3 pt-0 sm:pt-6' : 'px-3 pt-4 sm:pt-6'
+          }`}
+        >
           {loading ? (
             <div className="py-20 flex flex-col items-center justify-center text-[#5B5273] gap-3">
               <Loader2 className="w-7 h-7 animate-spin text-[#5B21B6]" />
@@ -686,27 +690,27 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
 
               {/* ========= CLASSROOM TAB ========= */}
               {tab === 'classroom' && (
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 sm:gap-6 items-start animate-fade-in">
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 sm:gap-6 items-start animate-fade-in">
                   {/* Left: Responsive Video Player & Lesson Info */}
-                  <div className="xl:col-span-8 space-y-4 sm:space-y-5 min-w-0">
+                  <div className="xl:col-span-8 space-y-3 sm:space-y-5 min-w-0">
                     {activeEntry ? (
                       <>
-                        <div className="bg-white -mx-3 sm:mx-0 rounded-none sm:rounded-2xl border-y sm:border border-[#E5E0F2] p-0 sm:p-3 overflow-hidden">
+                        <div className="bg-white -mx-3 sm:mx-0 rounded-none sm:rounded-2xl border-b sm:border border-[#E5E0F2] p-0 sm:p-3 overflow-hidden">
                           <YouTubeLessonPlayer
                             lesson={activeEntry.lesson}
                             onDashboardUpdated={(updated) => setDashboard(updated)}
                           />
                         </div>
 
-                        <div className="bg-white rounded-xl sm:rounded-2xl border border-[#E5E0F2] p-4 sm:p-6 space-y-4">
-                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                        <div className="bg-white rounded-xl sm:rounded-2xl border border-[#E5E0F2] p-3.5 sm:p-6 space-y-3 sm:space-y-4">
+                          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:gap-4">
                             <div className="min-w-0">
-                              <p className="text-xs font-semibold text-[#5B21B6]">
+                              <p className="text-[11px] sm:text-xs font-semibold text-[#5B21B6] truncate">
                                 {activeEntry.moduleTitle}
                                 <span className="mx-1.5" aria-hidden="true">·</span>
                                 Lesson {activeEntry.lesson.sortOrder}
                               </p>
-                              <h1 className="text-lg sm:text-2xl font-bold text-[#19122B] mt-1">
+                              <h1 className="text-base sm:text-2xl font-bold text-[#19122B] mt-0.5 sm:mt-1 leading-snug">
                                 {activeEntry.lesson.title}
                               </h1>
                             </div>

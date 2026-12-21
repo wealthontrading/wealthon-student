@@ -1,5 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, CheckCircle2, RotateCcw } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Maximize2,
+  Minimize2,
+  RotateCcw,
+  RotateCw,
+} from 'lucide-react';
 import type { StudentDashboardSummary, StudentLesson } from '../shared/types';
 import { apiRequest, formatDuration, sendProgressKeepalive } from '../lib/api';
 
@@ -8,6 +15,7 @@ interface YTPlayerInstance {
   getDuration: () => number;
   getPlayerState: () => number;
   seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
+  setPlaybackRate?: (suggestedRate: number) => void;
   destroy: () => void;
 }
 
@@ -84,32 +92,74 @@ function loadYouTubeIframeApi(): Promise<YTNamespace> {
   return ytApiPromise;
 }
 
+interface FullscreenEl extends HTMLElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
+interface FullscreenDoc extends Document {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+}
+
+function requestPlayerFullscreen(el: HTMLElement | null) {
+  if (!el) return;
+  const target = el as FullscreenEl;
+  const req = target.requestFullscreen?.bind(target) ?? target.webkitRequestFullscreen?.bind(target);
+  if (req) {
+    Promise.resolve(req())
+      .then(() => {
+        const ori = (screen as Screen & { orientation?: { lock?: (m: string) => Promise<void> } })
+          .orientation;
+        ori?.lock?.('landscape').catch(() => {});
+      })
+      .catch(() => {});
+  }
+}
+
+function exitPlayerFullscreen() {
+  const doc = document as FullscreenDoc;
+  if (doc.exitFullscreen) {
+    void doc.exitFullscreen().catch(() => {});
+  } else if (doc.webkitExitFullscreen) {
+    void doc.webkitExitFullscreen();
+  }
+}
+
 // Memoized Drive iframe prevents parent progress ticks from re-rendering the video stream (eliminates lag)
 const DrivePreviewFrame = React.memo(function DrivePreviewFrame({
   fileId,
   title,
+  frameRef,
+  isFullscreen,
 }: {
   fileId: string;
   title: string;
+  frameRef: React.RefObject<HTMLDivElement | null>;
+  isFullscreen: boolean;
 }) {
   return (
     <div
-      className="relative w-full aspect-video bg-[#111114] sm:rounded-xl overflow-hidden select-none transform-gpu"
+      ref={frameRef}
+      className={`relative w-full bg-[#111114] overflow-hidden select-none transform-gpu ${
+        isFullscreen
+          ? 'h-screen w-screen'
+          : 'h-[62vw] min-h-[250px] max-h-[55svh] sm:h-auto sm:min-h-0 sm:max-h-none sm:aspect-video sm:rounded-xl'
+      }`}
       onContextMenu={(e) => e.preventDefault()}
     >
       <iframe
         src={`https://drive.google.com/file/d/${fileId}/preview`}
         title={title}
-        allow="autoplay; fullscreen; encrypted-media"
+        allow="autoplay; fullscreen; picture-in-picture; encrypted-media"
         allowFullScreen
         loading="eager"
         sandbox="allow-scripts allow-same-origin allow-presentation"
         referrerPolicy="no-referrer"
         className="absolute inset-0 w-full h-full border-0 block"
       />
-      {/* Shield top-right pop-out corner cleanly across desktop and mobile */}
+      {/* Compact top-right shield blocks pop-out button without covering bottom/side controls */}
       <div
-        className="absolute top-0 right-0 w-11 h-10 sm:w-16 sm:h-14 z-10 bg-[#111114]/95 pointer-events-auto"
+        className="absolute top-0 right-0 w-10 h-9 sm:w-14 sm:h-12 z-10 bg-[#111114]/95 pointer-events-auto"
         aria-hidden="true"
         onClick={(e) => e.stopPropagation()}
         onContextMenu={(e) => e.preventDefault()}
@@ -125,6 +175,7 @@ interface YouTubeLessonPlayerProps {
 
 export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLessonPlayerProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const frameWrapperRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
   const lastSampleTimeRef = useRef<number>(lesson.progress.lastPositionSeconds || 0);
   const lastSyncedTimeRef = useRef<number>(lesson.progress.lastPositionSeconds || 0);
@@ -138,6 +189,21 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
   const [resumedFrom, setResumedFrom] = useState<number | null>(null);
   const [liveTime, setLiveTime] = useState<number>(lesson.progress.lastPositionSeconds || 0);
   const [playerReady, setPlayerReady] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      const doc = document as FullscreenDoc;
+      setIsFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+    };
+  }, []);
 
   lessonIdRef.current = lesson.id;
   onDashboardUpdatedRef.current = onDashboardUpdated;
@@ -448,12 +514,49 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     }
   }
 
+  function handleSeekDelta(deltaSeconds: number) {
+    const player = playerRef.current;
+    if (!player) return;
+    try {
+      const current = player.getCurrentTime();
+      const dur = knownDurationRef.current || player.getDuration() || 0;
+      const target = Math.max(0, dur > 0 ? Math.min(dur - 1, current + deltaSeconds) : current + deltaSeconds);
+      player.seekTo(target, true);
+      lastSampleTimeRef.current = target;
+      setLiveTime(target);
+    } catch {
+      // ignore
+    }
+  }
+
+  function handleSpeedChange(rate: number) {
+    setPlaybackRate(rate);
+    try {
+      playerRef.current?.setPlaybackRate?.(rate);
+    } catch {
+      // ignore
+    }
+  }
+
+  function toggleFullscreen() {
+    if (isFullscreen) {
+      exitPlayerFullscreen();
+    } else {
+      requestPlayerFullscreen(frameWrapperRef.current);
+    }
+  }
+
   if (isGoogleDrive) {
     return (
       <div className="w-full">
-        <DrivePreviewFrame fileId={googleDriveId} title={lesson.title} />
-        {(lesson.durationSeconds > 0 || lesson.progress.isCompleted) && (
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#5B5273] px-3 sm:px-1 py-2.5 sm:pb-0">
+        <DrivePreviewFrame
+          fileId={googleDriveId}
+          title={lesson.title}
+          frameRef={frameWrapperRef}
+          isFullscreen={isFullscreen}
+        />
+        <div className="flex items-center justify-between gap-2 px-3 sm:px-1 py-2 bg-[#FAF9FE] sm:bg-transparent border-t border-[#EFEBF7] sm:border-t-0">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#5B5273] min-w-0">
             {lesson.durationSeconds > 0 && (
               <span className="font-mono tabular-nums text-[#19122B] font-medium">
                 {formatDuration(lesson.durationSeconds)}
@@ -466,28 +569,54 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
                   {lesson.progress.watchedPercentage.toFixed(
                     Number.isInteger(lesson.progress.watchedPercentage) ? 0 : 1
                   )}
-                  % watched
+                  %
                 </span>
               </>
             )}
             {lesson.progress.isCompleted && (
-              <>
-                {lesson.durationSeconds > 0 && <span aria-hidden="true">·</span>}
-                <span className="inline-flex items-center gap-1 text-[#15803D] font-semibold">
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  Completed
-                </span>
-              </>
+              <span className="inline-flex items-center gap-1 text-[#15803D] font-semibold">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Completed
+              </span>
+            )}
+            {!lesson.durationSeconds && !lesson.progress.isCompleted && (
+              <span className="text-[11px] text-[#7C7394] truncate">
+                Tap Full Screen for best view
+              </span>
             )}
           </div>
-        )}
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#4C1D95] bg-[#F3EFFE] hover:bg-[#EDE9FE] border border-[#DDD6FE] rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            {isFullscreen ? (
+              <>
+                <Minimize2 className="w-3.5 h-3.5" />
+                <span>Exit Full</span>
+              </>
+            ) : (
+              <>
+                <Maximize2 className="w-3.5 h-3.5" />
+                <span>Full Screen</span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="w-full space-y-2.5">
-      <div className="relative w-full aspect-video bg-[#111114] sm:rounded-xl overflow-hidden transform-gpu">
+    <div className="w-full">
+      <div
+        ref={frameWrapperRef}
+        className={`relative w-full bg-[#111114] overflow-hidden transform-gpu ${
+          isFullscreen
+            ? 'h-screen w-screen'
+            : 'h-[62vw] min-h-[250px] max-h-[55svh] sm:h-auto sm:min-h-0 sm:max-h-none sm:aspect-video sm:rounded-xl'
+        }`}
+      >
         <div ref={hostRef} className="absolute inset-0 w-full h-full" />
         {playerError && (
           <div className="absolute inset-0 bg-[#19122B]/95 text-white flex flex-col items-center justify-center p-6 text-center">
@@ -498,7 +627,64 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#5B5273] px-3 sm:px-1 pb-2.5 sm:pb-0">
+      {/* Compact single-row controls toolbar (Back 10s, Forward 10s, Speed, Full Screen) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-1 py-2 bg-[#FAF9FE] sm:bg-transparent border-t border-[#EFEBF7] sm:border-t-0">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => handleSeekDelta(-10)}
+            disabled={!playerReady}
+            aria-label="Back 10 seconds"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#19122B] bg-white hover:bg-[#F5F2FF] disabled:opacity-40 border border-[#DCD5EC] rounded-lg whitespace-nowrap shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>10s</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSeekDelta(10)}
+            disabled={!playerReady}
+            aria-label="Forward 10 seconds"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#19122B] bg-white hover:bg-[#F5F2FF] disabled:opacity-40 border border-[#DCD5EC] rounded-lg whitespace-nowrap shrink-0"
+          >
+            <span>10s</span>
+            <RotateCw className="w-3.5 h-3.5" />
+          </button>
+          <select
+            aria-label="Playback speed"
+            value={playbackRate}
+            disabled={!playerReady}
+            onChange={(e) => handleSpeedChange(Number(e.target.value))}
+            className="px-2 py-1.5 text-xs font-mono font-semibold text-[#4C1D95] bg-white border border-[#DCD5EC] rounded-lg disabled:opacity-40 cursor-pointer"
+          >
+            <option value={0.75}>0.75×</option>
+            <option value={1}>1×</option>
+            <option value={1.25}>1.25×</option>
+            <option value={1.5}>1.5×</option>
+            <option value={2}>2×</option>
+          </select>
+        </div>
+
+        <button
+          type="button"
+          onClick={toggleFullscreen}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#4C1D95] bg-[#F3EFFE] hover:bg-[#EDE9FE] border border-[#DDD6FE] rounded-lg transition-colors whitespace-nowrap shrink-0"
+        >
+          {isFullscreen ? (
+            <>
+              <Minimize2 className="w-3.5 h-3.5" />
+              <span>Exit Full</span>
+            </>
+          ) : (
+            <>
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span>Full Screen</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#5B5273] px-3 sm:px-1 pb-2 sm:pb-0">
         {knownDurationRef.current > 0 && (
           <span className="font-mono tabular-nums text-[#19122B] font-medium">
             {formatDuration(liveTime)} / {formatDuration(knownDurationRef.current)}
