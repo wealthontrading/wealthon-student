@@ -5,6 +5,7 @@ import type {
   AdminStudentDetail,
   AdminStudentRow,
   LessonProgressView,
+  NoticeItem,
   StudentDashboardSummary,
   StudentLesson,
   StudentModule,
@@ -211,6 +212,15 @@ export function buildStudentDashboard(studentId: number): StudentDashboardSummar
   const overallPct = totalLessons > 0 ? roundOneDecimal(totalLessonPctSum / totalLessons) : 0;
   const academy = getAcademySettings();
 
+  const unreadNoticeRow = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM notices n
+       LEFT JOIN notice_reads nr ON nr.notice_id = n.id AND nr.student_id = ?
+       WHERE nr.notice_id IS NULL`
+    )
+    .get(studentId) as { count: number };
+
   return {
     courseName: academy.courseName,
     totalModules: modules.length,
@@ -219,6 +229,7 @@ export function buildStudentDashboard(studentId: number): StudentDashboardSummar
     pendingLessons: Math.max(0, totalLessons - completedLessons),
     overallProgressPercentage: overallPct,
     courseCompleted: totalLessons > 0 && completedLessons === totalLessons,
+    unreadNoticeCount: unreadNoticeRow.count,
     lastWatchedLesson,
     continueLessonId: lastWatchedLesson?.lessonId ?? firstIncompleteLessonId ?? firstLessonId,
     modules,
@@ -328,6 +339,14 @@ export function getAdminStudentsList(search?: string, statusFilter?: string): Ad
      WHERE lp.student_id = ? AND m.is_published = 1 AND l.is_published = 1`
   );
 
+  const nowIso = new Date().toISOString();
+  const activeDeviceRows = db
+    .prepare(
+      "SELECT user_id, COUNT(*) AS count FROM sessions WHERE user_type = 'student' AND expires_at > ? GROUP BY user_id"
+    )
+    .all(nowIso) as Array<{ user_id: number; count: number }>;
+  const activeDevicesMap = new Map(activeDeviceRows.map((r) => [r.user_id, r.count]));
+
   return rows.map((row) => {
     const pRows = progressStmt.all(row.id) as unknown as Array<{
       watched_percentage: number;
@@ -361,6 +380,7 @@ export function getAdminStudentsList(search?: string, statusFilter?: string): Ad
       lastWatchedLessonTitle,
       lastWatchedAt,
       hasOpenResetRequest: openResetSet.has(row.id),
+      activeDevicesCount: activeDevicesMap.get(row.id) ?? 0,
     };
   });
 }
@@ -524,6 +544,8 @@ export function getAdminStats(): AdminStats {
     (s) => s.totalLessons > 0 && s.completedLessons === s.totalLessons
   ).length;
 
+  const noticeRow = db.prepare('SELECT COUNT(*) AS count FROM notices').get() as { count: number };
+
   return {
     totalStudents: counts.total,
     approvedStudents: counts.approved ?? 0,
@@ -540,5 +562,63 @@ export function getAdminStats(): AdminStats {
     averageCourseProgress: avgProgress,
     totalCompletedEnrollments: totalCompleted,
     openResetRequests: resetRow.count,
+    totalNotices: noticeRow.count,
   };
+}
+
+export function getNoticesForStudent(studentId: number): { notices: NoticeItem[]; unreadCount: number } {
+  const rows = db
+    .prepare(
+      `SELECT n.id, n.title, n.message, n.is_important, n.created_at, n.updated_at,
+              CASE WHEN nr.notice_id IS NOT NULL THEN 1 ELSE 0 END AS is_read
+       FROM notices n
+       LEFT JOIN notice_reads nr ON nr.notice_id = n.id AND nr.student_id = ?
+       ORDER BY n.is_important DESC, n.created_at DESC, n.id DESC`
+    )
+    .all(studentId) as unknown as Array<{
+    id: number;
+    title: string;
+    message: string;
+    is_important: number;
+    created_at: string;
+    updated_at: string;
+    is_read: number;
+  }>;
+
+  const notices: NoticeItem[] = rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    message: r.message,
+    isImportant: r.is_important === 1,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    isRead: r.is_read === 1,
+  }));
+
+  const unreadCount = notices.filter((n) => !n.isRead).length;
+  return { notices, unreadCount };
+}
+
+export function getAllNoticesAdmin(): NoticeItem[] {
+  const rows = db
+    .prepare(
+      'SELECT id, title, message, is_important, created_at, updated_at FROM notices ORDER BY is_important DESC, created_at DESC, id DESC'
+    )
+    .all() as unknown as Array<{
+    id: number;
+    title: string;
+    message: string;
+    is_important: number;
+    created_at: string;
+    updated_at: string;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    title: r.title,
+    message: r.message,
+    isImportant: r.is_important === 1,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }));
 }

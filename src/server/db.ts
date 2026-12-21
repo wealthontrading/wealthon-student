@@ -109,9 +109,26 @@ export function initDatabase(): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS notices (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      message TEXT NOT NULL,
+      is_important INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS notice_reads (
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      notice_id INTEGER NOT NULL REFERENCES notices(id) ON DELETE CASCADE,
+      read_at TEXT NOT NULL,
+      PRIMARY KEY (student_id, notice_id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_lessons_module ON lessons(module_id, sort_order);
     CREATE INDEX IF NOT EXISTS idx_progress_student ON lesson_progress(student_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_type, user_id);
+    CREATE INDEX IF NOT EXISTS idx_notice_reads_student ON notice_reads(student_id);
   `);
 
   const now = new Date().toISOString();
@@ -120,6 +137,39 @@ export function initDatabase(): void {
   const studentCols = db.prepare('PRAGMA table_info(students)').all() as Array<{ name: string }>;
   if (!studentCols.some((c) => c.name === 'plan_tier')) {
     db.exec("ALTER TABLE students ADD COLUMN plan_tier TEXT NOT NULL DEFAULT 'basic'");
+  }
+
+  // Safe migration for existing sessions table missing device tracking columns
+  const sessionCols = db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
+  if (!sessionCols.some((c) => c.name === 'session_id')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN session_id TEXT');
+  }
+  if (!sessionCols.some((c) => c.name === 'device_label')) {
+    db.exec("ALTER TABLE sessions ADD COLUMN device_label TEXT NOT NULL DEFAULT 'Web Browser'");
+  }
+  if (!sessionCols.some((c) => c.name === 'last_seen_at')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN last_seen_at TEXT');
+  }
+  db.prepare(
+    "UPDATE sessions SET session_id = lower(hex(randomblob(8))) WHERE session_id IS NULL OR session_id = ''"
+  ).run();
+  db.prepare(
+    "UPDATE sessions SET last_seen_at = created_at WHERE last_seen_at IS NULL OR last_seen_at = ''"
+  ).run();
+
+  // Seed one default welcome notice only if none exist yet
+  const noticeCountRow = db.prepare('SELECT COUNT(*) AS count FROM notices').get() as {
+    count: number;
+  };
+  if (noticeCountRow.count === 0) {
+    db.prepare(
+      'INSERT INTO notices (title, message, is_important, created_at, updated_at) VALUES (?, ?, 1, ?, ?)'
+    ).run(
+      'Welcome to WealthOn Trading Academy',
+      'Welcome to your Algo Trading Setup student portal. For account security, each student ID can be signed in on up to 2 devices at a time. If you try to sign in on a 3rd device, you can sign out one of your active devices right from the login limit screen. Student sessions automatically sign out after 8 hours. Check this Notices page anytime for new class updates and academy announcements.',
+      now,
+      now
+    );
   }
 
   // Seed default academy settings if not present
@@ -379,6 +429,40 @@ export function initDatabase(): void {
     }
     db.prepare(
       "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('assigned_logo_thumbs_v2', '1', ?)"
+    ).run(now);
+  }
+
+  // One-time migration: add Module 1 Class 4 (YouTube lesson) without touching existing data
+  const m1c4Flag = db
+    .prepare("SELECT value FROM academy_settings WHERE key = 'added_m1_class4_yt_v1'")
+    .get() as { value: string } | undefined;
+  if (!m1c4Flag) {
+    const mod1 = db
+      .prepare('SELECT id FROM modules ORDER BY sort_order ASC, id ASC LIMIT 1')
+      .get() as { id: number } | undefined;
+    const existingYt = db
+      .prepare('SELECT id FROM lessons WHERE youtube_video_id = ?')
+      .get('fcnDmrtj6Sk') as { id: number } | undefined;
+    if (mod1 && !existingYt) {
+      db.prepare(
+        `INSERT INTO lessons
+          (module_id, title, description, youtube_url, youtube_video_id, thumbnail_url, duration_seconds, sort_order, is_published, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+      ).run(
+        mod1.id,
+        'Class 4',
+        'Basics of Stock Market — Recorded Class 4.',
+        'https://www.youtube.com/watch?v=fcnDmrtj6Sk',
+        'fcnDmrtj6Sk',
+        '/assets/aistudio/thumbnails/v2_m1_class4.jpg',
+        0,
+        4,
+        now,
+        now
+      );
+    }
+    db.prepare(
+      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('added_m1_class4_yt_v1', '1', ?)"
     ).run(now);
   }
 }

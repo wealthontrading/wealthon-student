@@ -59,6 +59,24 @@ export interface StudentModule {
   lessons: StudentLesson[];
 }
 
+export interface ActiveDeviceSession {
+  id: string;
+  deviceLabel: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+}
+
+export interface NoticeItem {
+  id: number;
+  title: string;
+  message: string;
+  isImportant: boolean;
+  createdAt: string;
+  updatedAt: string;
+  isRead?: boolean;
+}
+
 export interface StudentDashboardSummary {
   courseName: string;
   totalModules: number;
@@ -67,6 +85,7 @@ export interface StudentDashboardSummary {
   pendingLessons: number;
   overallProgressPercentage: number;
   courseCompleted: boolean;
+  unreadNoticeCount: number;
   lastWatchedLesson: {
     lessonId: number;
     lessonTitle: string;
@@ -100,6 +119,7 @@ export interface AdminStats {
   averageCourseProgress: number;
   totalCompletedEnrollments: number;
   openResetRequests: number;
+  totalNotices?: number;
 }
 
 export interface AdminStudentRow extends StudentProfile {
@@ -110,6 +130,7 @@ export interface AdminStudentRow extends StudentProfile {
   lastWatchedLessonTitle: string | null;
   lastWatchedAt: string | null;
   hasOpenResetRequest: boolean;
+  activeDevicesCount?: number;
 }
 
 export interface AdminStudentDetail {

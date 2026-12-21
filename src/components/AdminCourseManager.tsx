@@ -271,7 +271,7 @@ export function AdminCourseManager({
         <button
           type="button"
           onClick={openNewModuleModal}
-          className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
+          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
         >
           <Plus className="w-4 h-4" />
           <span>Add Module</span>
@@ -307,7 +307,7 @@ export function AdminCourseManager({
               key={mod.id}
               className="bg-white rounded-2xl border border-[#E5E0F2] overflow-hidden"
             >
-              <div className="p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[#EFEBF7] bg-[#FAF9FE]">
+              <div className="p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4 border-b border-[#EFEBF7] bg-[#FAF9FE]">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-[#5B5273]">
                     <span className="font-mono tabular-nums">Order {mod.sortOrder}</span>
@@ -363,12 +363,12 @@ export function AdminCourseManager({
               </div>
 
               {mod.lessons.length === 0 ? (
-                <div className="p-6 text-sm text-[#7C7394] flex items-center justify-between gap-4">
+                <div className="p-4 sm:p-6 text-sm text-[#7C7394] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <span>No lessons inside this module yet.</span>
                   <button
                     type="button"
                     onClick={() => openNewLessonModal(mod.id)}
-                    className="text-xs font-semibold text-[#5B21B6] hover:underline"
+                    className="self-start sm:self-auto text-xs font-semibold text-[#5B21B6] hover:underline whitespace-nowrap"
                   >
                     Add first lesson
                   </button>
@@ -423,7 +423,7 @@ export function AdminCourseManager({
                         )}
                       </div>
 
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0 pt-1 sm:pt-0 border-t sm:border-t-0 border-[#F2EFFA] w-full sm:w-auto justify-end">
                         <button
                           type="button"
                           disabled={idx === 0}
@@ -485,10 +485,10 @@ export function AdminCourseManager({
 
       {/* Module Create/Edit Modal */}
       {moduleModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/45 backdrop-blur-[2px]">
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-[#19122B]/45 backdrop-blur-[2px] overflow-y-auto">
           <form
             onSubmit={handleSaveModule}
-            className="w-full max-w-lg bg-white rounded-2xl border border-[#E5E0F2] shadow-xl p-6 space-y-4 animate-fade-in"
+            className="w-full max-w-lg bg-white rounded-2xl border border-[#E5E0F2] shadow-xl p-4 sm:p-6 space-y-4 my-3 sm:my-8 max-h-[90svh] overflow-y-auto animate-fade-in"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-semibold text-[#19122B]">
@@ -526,8 +526,8 @@ export function AdminCourseManager({
               />
             </div>
 
-            <div className="flex items-center justify-between gap-4">
-              <div className="w-28">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 sm:gap-4">
+              <div className="w-full sm:w-28">
                 <label className="block text-sm font-medium text-[#19122B] mb-1">Order</label>
                 <input
                   type="number"
@@ -537,29 +537,29 @@ export function AdminCourseManager({
                   className="w-full px-3 py-2 rounded-lg border border-[#DCD5EC] text-sm font-mono tabular-nums"
                 />
               </div>
-              <label className="flex items-center gap-2 text-sm text-[#19122B] cursor-pointer mt-5">
+              <label className="flex items-center gap-2 text-sm text-[#19122B] cursor-pointer sm:mt-5">
                 <input
                   type="checkbox"
                   checked={modPublished}
                   onChange={(e) => setModPublished(e.target.checked)}
-                  className="w-4 h-4 accent-[#4C1D95]"
+                  className="w-4 h-4 accent-[#4C1D95] shrink-0"
                 />
                 <span>Published (visible to students)</span>
               </label>
             </div>
 
-            <div className="flex items-center justify-end gap-3 pt-2">
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2.5 sm:gap-3 pt-2">
               <button
                 type="button"
                 onClick={() => setModuleModalOpen(false)}
-                className="px-4 py-2 text-sm font-medium text-[#5B5273] border border-[#E5E0F2] rounded-lg hover:bg-[#F5F2FF]"
+                className="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-sm font-medium text-[#5B5273] border border-[#E5E0F2] rounded-lg hover:bg-[#F5F2FF]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={savingModule}
-                className="px-5 py-2 text-sm font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 rounded-lg inline-flex items-center gap-2"
+                className="w-full sm:w-auto px-5 py-2.5 sm:py-2 text-sm font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 rounded-lg inline-flex items-center justify-center gap-2"
               >
                 {savingModule && <Loader2 className="w-4 h-4 animate-spin" />}
                 <span>{editingModule ? 'Save Module' : 'Create Module'}</span>
@@ -571,10 +571,10 @@ export function AdminCourseManager({
 
       {/* Lesson Create/Edit Modal */}
       {lessonModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/45 backdrop-blur-[2px] overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-[#19122B]/45 backdrop-blur-[2px] overflow-y-auto">
           <form
             onSubmit={handleSaveLesson}
-            className="w-full max-w-2xl bg-white rounded-2xl border border-[#E5E0F2] shadow-xl p-6 space-y-4 my-8 animate-fade-in"
+            className="w-full max-w-2xl bg-white rounded-2xl border border-[#E5E0F2] shadow-xl p-4 sm:p-6 space-y-4 my-3 sm:my-8 max-h-[90svh] overflow-y-auto animate-fade-in"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-lg font-semibold text-[#19122B]">
@@ -740,18 +740,18 @@ export function AdminCourseManager({
               <span>Published (visible to approved students)</span>
             </label>
 
-            <div className="flex items-center justify-end gap-3 pt-2">
+            <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2.5 sm:gap-3 pt-2">
               <button
                 type="button"
                 onClick={() => setLessonModalOpen(false)}
-                className="px-4 py-2 text-sm font-medium text-[#5B5273] border border-[#E5E0F2] rounded-lg hover:bg-[#F5F2FF]"
+                className="w-full sm:w-auto px-4 py-2.5 sm:py-2 text-sm font-medium text-[#5B5273] border border-[#E5E0F2] rounded-lg hover:bg-[#F5F2FF]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={savingLesson}
-                className="px-5 py-2 text-sm font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 rounded-lg inline-flex items-center gap-2"
+                className="w-full sm:w-auto px-5 py-2.5 sm:py-2 text-sm font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 rounded-lg inline-flex items-center justify-center gap-2"
               >
                 {savingLesson && <Loader2 className="w-4 h-4 animate-spin" />}
                 <span>{editingLesson ? 'Save Lesson' : 'Add Lesson'}</span>

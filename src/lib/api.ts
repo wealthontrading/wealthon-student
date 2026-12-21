@@ -12,11 +12,13 @@ export function getAuthToken(): string | null {
 export class ApiError extends Error {
   status: number;
   code?: string;
+  data?: unknown;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, data?: unknown) {
     super(message);
     this.status = status;
     this.code = code;
+    this.data = data;
   }
 }
 
@@ -52,7 +54,8 @@ export async function apiRequest<T>(
     throw new ApiError(
       errObj.error || `Request failed (${response.status})`,
       response.status,
-      errObj.code
+      errObj.code,
+      data
     );
   }
 

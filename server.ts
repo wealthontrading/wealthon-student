@@ -11,6 +11,7 @@ import {
   isValidEmail,
   isValidMobile,
   parseBearerToken,
+  parseDeviceLabel,
   verifyPassword,
 } from './src/server/auth.js';
 import { db, getAcademySettings, initDatabase, UPLOADS_DIR } from './src/server/db.js';
@@ -20,6 +21,8 @@ import {
   getAdminStats,
   getAdminStudentDetail,
   getAdminStudentsList,
+  getAllNoticesAdmin,
+  getNoticesForStudent,
   mapStudentProfile,
 } from './src/server/progress.js';
 import { defaultYouTubeThumbnail, isSafeMediaUrl, parseVideoSource } from './src/server/youtube.js';
@@ -29,6 +32,7 @@ initDatabase();
 const app = express();
 const PORT = 3000;
 const SEGMENT_SECONDS = 5;
+const MAX_STUDENT_DEVICES = 2;
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '4mb' }));
@@ -65,7 +69,45 @@ interface AuthenticatedRequest extends Request {
     userType: 'student' | 'admin';
     userId: number;
     tokenHash: string;
+    expiresAt: string;
   };
+}
+
+function getActiveStudentDevices(studentId: number): Array<{
+  id: string;
+  deviceLabel: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+}> {
+  const nowIso = new Date().toISOString();
+  // Prune expired sessions for this student first
+  db.prepare(
+    "DELETE FROM sessions WHERE user_type = 'student' AND user_id = ? AND expires_at <= ?"
+  ).run(studentId, nowIso);
+
+  const rows = db
+    .prepare(
+      `SELECT session_id, device_label, created_at, last_seen_at, expires_at
+       FROM sessions
+       WHERE user_type = 'student' AND user_id = ? AND expires_at > ?
+       ORDER BY created_at ASC`
+    )
+    .all(studentId, nowIso) as unknown as Array<{
+    session_id: string;
+    device_label: string;
+    created_at: string;
+    last_seen_at: string | null;
+    expires_at: string;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.session_id,
+    deviceLabel: r.device_label || 'Web Browser',
+    createdAt: r.created_at,
+    lastSeenAt: r.last_seen_at || r.created_at,
+    expiresAt: r.expires_at,
+  }));
 }
 
 function lookupSession(req: Request): AuthenticatedRequest['sessionUser'] | null {
@@ -73,14 +115,24 @@ function lookupSession(req: Request): AuthenticatedRequest['sessionUser'] | null
   if (!raw) return null;
   const tokenHash = hashToken(raw);
   const row = db
-    .prepare('SELECT user_type, user_id, expires_at FROM sessions WHERE token_hash = ?')
-    .get(tokenHash) as { user_type: 'student' | 'admin'; user_id: number; expires_at: string } | undefined;
+    .prepare('SELECT user_type, user_id, expires_at, last_seen_at FROM sessions WHERE token_hash = ?')
+    .get(tokenHash) as
+    | { user_type: 'student' | 'admin'; user_id: number; expires_at: string; last_seen_at: string | null }
+    | undefined;
   if (!row) return null;
-  if (new Date(row.expires_at).getTime() <= Date.now()) {
+  const nowMs = Date.now();
+  if (new Date(row.expires_at).getTime() <= nowMs) {
     db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
     return null;
   }
-  return { userType: row.user_type, userId: row.user_id, tokenHash };
+  const lastSeenMs = row.last_seen_at ? new Date(row.last_seen_at).getTime() : 0;
+  if (!lastSeenMs || nowMs - lastSeenMs > 60_000) {
+    db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?').run(
+      new Date(nowMs).toISOString(),
+      tokenHash
+    );
+  }
+  return { userType: row.user_type, userId: row.user_id, tokenHash, expiresAt: row.expires_at };
 }
 
 function requireStudent(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
@@ -291,17 +343,104 @@ app.post('/api/auth/student/login', (req: Request, res: Response) => {
     return;
   }
 
+  const activeDevices = getActiveStudentDevices(student.id);
+  if (activeDevices.length >= MAX_STUDENT_DEVICES) {
+    res.status(409).json({
+      error: `Login limit reached. This student ID is already signed in on ${MAX_STUDENT_DEVICES} devices. Sign out one device below to continue.`,
+      code: 'DEVICE_LIMIT_REACHED',
+      maxDevices: MAX_STUDENT_DEVICES,
+      devices: activeDevices,
+    });
+    return;
+  }
+
   const now = new Date().toISOString();
   db.prepare('UPDATE students SET last_login_at = ? WHERE id = ?').run(now, student.id);
 
-  const { rawToken, tokenHash, expiresAt } = generateSessionToken();
+  const { rawToken, tokenHash, sessionId, expiresAt } = generateSessionToken('student');
+  const deviceLabel = parseDeviceLabel(req.headers['user-agent']);
   db.prepare(
-    "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at) VALUES (?, 'student', ?, ?, ?)"
-  ).run(tokenHash, student.id, now, expiresAt);
+    "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at, session_id, device_label, last_seen_at) VALUES (?, 'student', ?, ?, ?, ?, ?, ?)"
+  ).run(tokenHash, student.id, now, expiresAt, sessionId, deviceLabel, now);
 
   res.json({
     token: rawToken,
     role: 'student',
+    expiresAt,
+    student: mapStudentProfile({ ...student, last_login_at: now }),
+  });
+});
+
+app.post('/api/auth/student/signout-device', (req: Request, res: Response) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const targetSessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId.trim() : '';
+
+  if (!email || !password || !targetSessionId) {
+    res.status(400).json({ error: 'Missing required credentials or device selection.' });
+    return;
+  }
+
+  const student = db
+    .prepare(
+      `SELECT id, name, email, mobile, password_hash, password_salt, approval_status, plan_tier, is_active, created_at, last_login_at
+       FROM students WHERE LOWER(email) = ?`
+    )
+    .get(email) as
+    | {
+        id: number;
+        name: string;
+        email: string;
+        mobile: string;
+        password_hash: string;
+        password_salt: string;
+        approval_status: 'pending' | 'approved' | 'rejected';
+        plan_tier: 'basic' | 'premium';
+        is_active: number;
+        created_at: string;
+        last_login_at: string | null;
+      }
+    | undefined;
+
+  if (!student || !verifyPassword(password, student.password_hash, student.password_salt)) {
+    res.status(401).json({ error: 'Invalid email address or password.' });
+    return;
+  }
+
+  if (student.approval_status !== 'approved' || student.is_active !== 1) {
+    res.status(403).json({ error: 'This student account is not currently active.' });
+    return;
+  }
+
+  // Delete strictly the chosen active session belonging to this student
+  db.prepare(
+    "DELETE FROM sessions WHERE user_type = 'student' AND user_id = ? AND session_id = ?"
+  ).run(student.id, targetSessionId);
+
+  const remaining = getActiveStudentDevices(student.id);
+  if (remaining.length >= MAX_STUDENT_DEVICES) {
+    res.status(409).json({
+      error: `Please sign out another active device to free a slot (maximum ${MAX_STUDENT_DEVICES} devices).`,
+      code: 'DEVICE_LIMIT_REACHED',
+      maxDevices: MAX_STUDENT_DEVICES,
+      devices: remaining,
+    });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  db.prepare('UPDATE students SET last_login_at = ? WHERE id = ?').run(now, student.id);
+
+  const { rawToken, tokenHash, sessionId, expiresAt } = generateSessionToken('student');
+  const deviceLabel = parseDeviceLabel(req.headers['user-agent']);
+  db.prepare(
+    "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at, session_id, device_label, last_seen_at) VALUES (?, 'student', ?, ?, ?, ?, ?, ?)"
+  ).run(tokenHash, student.id, now, expiresAt, sessionId, deviceLabel, now);
+
+  res.json({
+    token: rawToken,
+    role: 'student',
+    expiresAt,
     student: mapStudentProfile({ ...student, last_login_at: now }),
   });
 });
@@ -370,14 +509,16 @@ app.post('/api/auth/admin/setup', (req: Request, res: Response) => {
     .run(adminId, hash, salt, now);
 
   const userId = Number(result.lastInsertRowid);
-  const { rawToken, tokenHash, expiresAt } = generateSessionToken();
+  const { rawToken, tokenHash, sessionId, expiresAt } = generateSessionToken('admin');
+  const deviceLabel = parseDeviceLabel(req.headers['user-agent']);
   db.prepare(
-    "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at) VALUES (?, 'admin', ?, ?, ?)"
-  ).run(tokenHash, userId, now, expiresAt);
+    "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at, session_id, device_label, last_seen_at) VALUES (?, 'admin', ?, ?, ?, ?, ?, ?)"
+  ).run(tokenHash, userId, now, expiresAt, sessionId, deviceLabel, now);
 
   res.status(201).json({
     token: rawToken,
     role: 'admin',
+    expiresAt,
     admin: { id: userId, adminId, updatedAt: now },
   });
 });
@@ -405,14 +546,16 @@ app.post('/api/auth/admin/login', (req: Request, res: Response) => {
   }
 
   const now = new Date().toISOString();
-  const { rawToken, tokenHash, expiresAt } = generateSessionToken();
+  const { rawToken, tokenHash, sessionId, expiresAt } = generateSessionToken('admin');
+  const deviceLabel = parseDeviceLabel(req.headers['user-agent']);
   db.prepare(
-    "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at) VALUES (?, 'admin', ?, ?, ?)"
-  ).run(tokenHash, admin.id, now, expiresAt);
+    "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at, session_id, device_label, last_seen_at) VALUES (?, 'admin', ?, ?, ?, ?, ?, ?)"
+  ).run(tokenHash, admin.id, now, expiresAt, sessionId, deviceLabel, now);
 
   res.json({
     token: rawToken,
     role: 'admin',
+    expiresAt,
     admin: { id: admin.id, adminId: admin.admin_id, updatedAt: admin.updated_at },
   });
 });
@@ -440,7 +583,11 @@ app.get('/api/auth/me', (req: Request, res: Response) => {
       res.status(401).json({ error: 'Not authenticated' });
       return;
     }
-    res.json({ role: 'admin', admin: { id: admin.id, adminId: admin.admin_id, updatedAt: admin.updated_at } });
+    res.json({
+      role: 'admin',
+      expiresAt: session.expiresAt,
+      admin: { id: admin.id, adminId: admin.admin_id, updatedAt: admin.updated_at },
+    });
     return;
   }
 
@@ -467,7 +614,7 @@ app.get('/api/auth/me', (req: Request, res: Response) => {
     return;
   }
 
-  res.json({ role: 'student', student: mapStudentProfile(student) });
+  res.json({ role: 'student', expiresAt: session.expiresAt, student: mapStudentProfile(student) });
 });
 
 // ==========================================
@@ -481,6 +628,37 @@ app.get('/api/student/dashboard', requireStudent, (req: AuthenticatedRequest, re
     return;
   }
   res.json(dashboard);
+});
+
+app.get('/api/student/notices', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  res.json(getNoticesForStudent(req.sessionUser!.userId));
+});
+
+app.post('/api/student/notices/mark-read', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  const now = new Date().toISOString();
+  const specificId = req.body?.noticeId ? parsePositiveInt(req.body.noticeId) : null;
+
+  if (specificId) {
+    const exists = db.prepare('SELECT id FROM notices WHERE id = ?').get(specificId) as
+      | { id: number }
+      | undefined;
+    if (exists) {
+      db.prepare(
+        'INSERT OR IGNORE INTO notice_reads (student_id, notice_id, read_at) VALUES (?, ?, ?)'
+      ).run(studentId, specificId, now);
+    }
+  } else {
+    const allIds = db.prepare('SELECT id FROM notices').all() as Array<{ id: number }>;
+    const insertRead = db.prepare(
+      'INSERT OR IGNORE INTO notice_reads (student_id, notice_id, read_at) VALUES (?, ?, ?)'
+    );
+    for (const row of allIds) {
+      insertRead.run(studentId, row.id, now);
+    }
+  }
+
+  res.json(getNoticesForStudent(studentId));
 });
 
 app.put('/api/student/profile', requireStudent, (req: AuthenticatedRequest, res: Response) => {
@@ -820,6 +998,105 @@ app.delete('/api/admin/students/:id', requireAdmin, (req: AuthenticatedRequest, 
     return;
   }
   res.json({ ok: true });
+});
+
+app.post('/api/admin/students/:id/logout-devices', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid student ID.' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM students WHERE id = ?').get(id) as { id: number } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+  const result = db.prepare("DELETE FROM sessions WHERE user_type = 'student' AND user_id = ?").run(id);
+  res.json({
+    ok: true,
+    cleared: Number(result.changes || 0),
+    message: 'All active student devices have been signed out.',
+  });
+});
+
+// Notices Management
+app.get('/api/admin/notices', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ notices: getAllNoticesAdmin() });
+});
+
+app.post('/api/admin/notices', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+  const isImportant = req.body?.isImportant === true;
+
+  if (title.length < 2 || title.length > 160) {
+    res.status(400).json({ error: 'Notice title must be between 2 and 160 characters.' });
+    return;
+  }
+  if (message.length < 2 || message.length > 2000) {
+    res.status(400).json({ error: 'Notice message must be between 2 and 2000 characters.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(
+    'INSERT INTO notices (title, message, is_important, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
+  ).run(title, message, isImportant ? 1 : 0, now, now);
+
+  res.status(201).json({ notices: getAllNoticesAdmin(), message: 'Notice published to all students.' });
+});
+
+app.put('/api/admin/notices/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid notice ID.' });
+    return;
+  }
+  const existing = db
+    .prepare('SELECT id, title, message, is_important FROM notices WHERE id = ?')
+    .get(id) as { id: number; title: string; message: string; is_important: number } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Notice not found.' });
+    return;
+  }
+
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : existing.title;
+  const message = typeof req.body?.message === 'string' ? req.body.message.trim() : existing.message;
+  const isImportant =
+    typeof req.body?.isImportant === 'boolean' ? (req.body.isImportant ? 1 : 0) : existing.is_important;
+
+  if (title.length < 2 || title.length > 160) {
+    res.status(400).json({ error: 'Notice title must be between 2 and 160 characters.' });
+    return;
+  }
+  if (message.length < 2 || message.length > 2000) {
+    res.status(400).json({ error: 'Notice message must be between 2 and 2000 characters.' });
+    return;
+  }
+
+  db.prepare('UPDATE notices SET title = ?, message = ?, is_important = ?, updated_at = ? WHERE id = ?').run(
+    title,
+    message,
+    isImportant,
+    new Date().toISOString(),
+    id
+  );
+
+  res.json({ notices: getAllNoticesAdmin(), message: 'Notice updated.' });
+});
+
+app.delete('/api/admin/notices/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid notice ID.' });
+    return;
+  }
+  const result = db.prepare('DELETE FROM notices WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Notice not found.' });
+    return;
+  }
+  res.json({ notices: getAllNoticesAdmin(), message: 'Notice deleted.' });
 });
 
 // Course Management — Modules & Lessons

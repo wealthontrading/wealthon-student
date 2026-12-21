@@ -5,19 +5,24 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  Laptop,
   Loader2,
   Lock,
+  LogOut,
   ShieldCheck,
+  Smartphone,
   UserPlus,
 } from 'lucide-react';
-import type { PublicCoursePreview, StudentProfile } from '../shared/types';
-import { ApiError, apiRequest, setAuthToken } from '../lib/api';
+import type { ActiveDeviceSession, PublicCoursePreview, StudentProfile } from '../shared/types';
+import { ApiError, apiRequest, formatDateTime, setAuthToken } from '../lib/api';
 import { AcademyLogo } from './BrandUI';
 
-type AuthMode = 'student-login' | 'student-register' | 'forgot-password' | 'admin-login';
+type AuthMode = 'student-login' | 'student-register' | 'forgot-password' | 'admin-login' | 'device-limit';
+
+const REMEMBER_EMAIL_KEY = 'wealthon_remember_email';
 
 interface AuthPortalProps {
-  onStudentLogin: (student: StudentProfile) => void;
+  onStudentLogin: (student: StudentProfile, expiresAt?: string) => void;
   onAdminLogin: (admin: { id: number; adminId: string; updatedAt: string }) => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
@@ -28,10 +33,27 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
   const [adminSetupRequired, setAdminSetupRequired] = useState(false);
   const [suggestedAdminId, setSuggestedAdminId] = useState('Wealthonadmin');
 
-  // Student login
-  const [loginEmail, setLoginEmail] = useState('');
+  // Student login (Remember Me stores email ID only — never plaintext passwords)
+  const [loginEmail, setLoginEmail] = useState(() => {
+    try {
+      return window.localStorage.getItem(REMEMBER_EMAIL_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [loginPassword, setLoginPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(() => {
+    try {
+      return Boolean(window.localStorage.getItem(REMEMBER_EMAIL_KEY));
+    } catch {
+      return false;
+    }
+  });
   const [showPassword, setShowPassword] = useState(false);
+
+  // Active device limit state (max 2 devices per student account)
+  const [activeDevices, setActiveDevices] = useState<ActiveDeviceSession[]>([]);
+  const [signingOutDeviceId, setSigningOutDeviceId] = useState<string | null>(null);
 
   // Student registration
   const [regName, setRegName] = useState('');
@@ -88,25 +110,78 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
     }
   }
 
+  function persistRememberedEmail(emailValue: string, shouldRemember: boolean) {
+    try {
+      if (shouldRemember && emailValue.trim()) {
+        window.localStorage.setItem(REMEMBER_EMAIL_KEY, emailValue.trim().toLowerCase());
+      } else {
+        window.localStorage.removeItem(REMEMBER_EMAIL_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
   async function handleStudentLogin(e: React.FormEvent) {
     e.preventDefault();
     setFormError(null);
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ token: string; role: 'student'; student: StudentProfile }>(
-        '/api/auth/student/login',
-        {
-          method: 'POST',
-          json: { email: loginEmail, password: loginPassword },
-        }
-      );
+      const res = await apiRequest<{
+        token: string;
+        role: 'student';
+        expiresAt?: string;
+        student: StudentProfile;
+      }>('/api/auth/student/login', {
+        method: 'POST',
+        json: { email: loginEmail, password: loginPassword },
+      });
+      persistRememberedEmail(loginEmail, rememberMe);
       setAuthToken(res.token);
       onNotify('success', `Welcome back, ${res.student.name}.`);
-      onStudentLogin(res.student);
+      onStudentLogin(res.student, res.expiresAt);
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'DEVICE_LIMIT_REACHED') {
+        const payload = err.data as { devices?: ActiveDeviceSession[] } | undefined;
+        persistRememberedEmail(loginEmail, rememberMe);
+        setActiveDevices(Array.isArray(payload?.devices) ? payload.devices : []);
+        setMode('device-limit');
+        return;
+      }
       setFormError(err instanceof ApiError ? err.message : 'Unable to sign in right now.');
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleSignOutDeviceAndLogin(sessionId: string) {
+    setFormError(null);
+    setSigningOutDeviceId(sessionId);
+    try {
+      const res = await apiRequest<{
+        token: string;
+        role: 'student';
+        expiresAt?: string;
+        student: StudentProfile;
+      }>('/api/auth/student/signout-device', {
+        method: 'POST',
+        json: { email: loginEmail, password: loginPassword, sessionId },
+      });
+      persistRememberedEmail(loginEmail, rememberMe);
+      setAuthToken(res.token);
+      setActiveDevices([]);
+      onNotify('success', `Signed out the other device. Welcome back, ${res.student.name}.`);
+      onStudentLogin(res.student, res.expiresAt);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'DEVICE_LIMIT_REACHED') {
+        const payload = err.data as { devices?: ActiveDeviceSession[] } | undefined;
+        setActiveDevices(Array.isArray(payload?.devices) ? payload.devices : []);
+        setFormError(err.message);
+        return;
+      }
+      setFormError(err instanceof ApiError ? err.message : 'Unable to sign out that device.');
+    } finally {
+      setSigningOutDeviceId(null);
     }
   }
 
@@ -223,7 +298,7 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
 
           <div className="w-full bg-white rounded-2xl border border-[#E5E0F2] p-5 sm:p-8 shadow-sm">
             {/* Student Login / Register toggle (no Admin Portal tab shown) */}
-            {mode !== 'admin-login' && (
+            {mode !== 'admin-login' && mode !== 'device-limit' && (
               <div className="grid grid-cols-2 gap-1 p-1 bg-[#F2EFFA] rounded-xl mb-6">
                 <button
                   type="button"
@@ -275,9 +350,10 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                   </label>
                   <input
                     id="s-email"
+                    name="username"
                     type="email"
                     required
-                    autoComplete="email"
+                    autoComplete="username"
                     value={loginEmail}
                     onChange={(e) => setLoginEmail(e.target.value)}
                     className="w-full px-3.5 py-2.5 rounded-lg border border-[#DCD5EC] bg-white text-sm text-[#19122B] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
@@ -300,6 +376,7 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                   <div className="relative">
                     <input
                       id="s-pass"
+                      name="password"
                       type={showPassword ? 'text' : 'password'}
                       required
                       autoComplete="current-password"
@@ -317,6 +394,22 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                     </button>
                   </div>
                 </div>
+
+                <label className="flex items-center gap-2.5 cursor-pointer select-none pt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={rememberMe}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setRememberMe(next);
+                      if (!next) persistRememberedEmail('', false);
+                    }}
+                    className="w-4 h-4 rounded accent-[#4C1D95]"
+                  />
+                  <span className="text-xs sm:text-sm text-[#5B5273]">
+                    Remember me on this device
+                  </span>
+                </label>
 
                 <button
                   type="submit"
@@ -344,6 +437,82 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                   </button>
                 </p>
               </form>
+            )}
+
+            {/* LOGIN LIMIT REACHED (Max 2 active devices per student account) */}
+            {mode === 'device-limit' && (
+              <div className="space-y-4 animate-fade-in">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-[#FEF3C7] text-[#B45309] flex items-center justify-center shrink-0">
+                    <ShieldCheck className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h1 className="text-lg sm:text-xl font-bold text-[#19122B]">
+                      Login Limit Reached
+                    </h1>
+                    <p className="text-xs sm:text-sm text-[#5B5273] mt-1 leading-relaxed">
+                      For account safety, each student ID can be signed in on up to 2 devices at the
+                      same time. Sign out one device below to continue on this device.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 pt-1">
+                  {activeDevices.map((dev) => {
+                    const isMobile = /iphone|ipad|android/i.test(dev.deviceLabel);
+                    const DeviceIcon = isMobile ? Smartphone : Laptop;
+                    const busy = signingOutDeviceId === dev.id;
+                    return (
+                      <div
+                        key={dev.id}
+                        className="rounded-xl border border-[#E5E0F2] bg-[#FAF9FE] p-3.5 space-y-2.5"
+                      >
+                        <div className="flex items-start gap-3">
+                          <div className="w-9 h-9 rounded-lg bg-white border border-[#E5E0F2] text-[#4C1D95] flex items-center justify-center shrink-0">
+                            <DeviceIcon className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-semibold text-[#19122B] truncate">
+                              {dev.deviceLabel}
+                            </p>
+                            <p className="text-[11px] text-[#7C7394] mt-0.5">
+                              Signed in: {formatDateTime(dev.createdAt)}
+                            </p>
+                            <p className="text-[11px] text-[#7C7394]">
+                              Last active: {formatDateTime(dev.lastSeenAt)}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={signingOutDeviceId !== null}
+                          onClick={() => void handleSignOutDeviceAndLogin(dev.id)}
+                          className="w-full py-2 px-3 bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 text-white text-xs font-semibold rounded-lg transition-colors flex items-center justify-center gap-1.5"
+                        >
+                          {busy ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <LogOut className="w-3.5 h-3.5" />
+                          )}
+                          <span>Sign Out This Device &amp; Login Here</span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveDevices([]);
+                    switchMode('student-login');
+                  }}
+                  className="w-full py-2.5 px-4 border border-[#E5E0F2] hover:bg-[#F5F2FF] text-[#19122B] text-xs sm:text-sm font-medium rounded-lg transition-colors flex items-center justify-center gap-1.5"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Back to Login</span>
+                </button>
+              </div>
             )}
 
             {/* STUDENT REGISTER */}

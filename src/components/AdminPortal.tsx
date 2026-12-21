@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
+  Bell,
   BookOpen,
   Check,
   KeyRound,
@@ -8,9 +9,12 @@ import {
   Loader2,
   LogOut,
   Menu,
+  Pencil,
+  Plus,
   Printer,
   Search,
   Settings,
+  Smartphone,
   Trash2,
   UserCheck,
   UserX,
@@ -23,13 +27,14 @@ import type {
   AdminStats,
   AdminStudentDetail,
   AdminStudentRow,
+  NoticeItem,
   PlanTier,
 } from '../shared/types';
 import { ApiError, apiRequest, formatDate, formatDateTime, formatDuration } from '../lib/api';
 import { AcademyLogo, ConfirmModal, ProgressBar } from './BrandUI';
 import { AdminCourseManager } from './AdminCourseManager';
 
-type AdminTab = 'dashboard' | 'students' | 'courses' | 'progress' | 'settings';
+type AdminTab = 'dashboard' | 'students' | 'courses' | 'notices' | 'progress' | 'settings';
 
 interface AdminPortalProps {
   initialAdmin: { id: number; adminId: string; updatedAt: string };
@@ -63,6 +68,15 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
 
   // Delete student modal
   const [deleteStudentTarget, setDeleteStudentTarget] = useState<AdminStudentRow | null>(null);
+
+  // Notices management state
+  const [notices, setNotices] = useState<NoticeItem[]>([]);
+  const [editingNotice, setEditingNotice] = useState<NoticeItem | null>(null);
+  const [noticeTitle, setNoticeTitle] = useState('');
+  const [noticeMessage, setNoticeMessage] = useState('');
+  const [noticeImportant, setNoticeImportant] = useState(false);
+  const [savingNotice, setSavingNotice] = useState(false);
+  const [deleteNoticeTarget, setDeleteNoticeTarget] = useState<NoticeItem | null>(null);
 
   // Account settings forms
   const [newAdminId, setNewAdminId] = useState(initialAdmin.adminId);
@@ -148,10 +162,23 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
     }
   }, [handleAuthFail]);
 
+  const loadNotices = useCallback(async () => {
+    try {
+      const data = await apiRequest<{ notices: NoticeItem[] }>('/api/admin/notices');
+      setNotices(data.notices);
+    } catch (err) {
+      handleAuthFail(err);
+    }
+  }, [handleAuthFail]);
+
   useEffect(() => {
-    Promise.all([loadOverview(), loadStudents('', 'all'), loadCourses(), loadSettings()]).finally(
-      () => setLoading(false)
-    );
+    Promise.all([
+      loadOverview(),
+      loadStudents('', 'all'),
+      loadCourses(),
+      loadNotices(),
+      loadSettings(),
+    ]).finally(() => setLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -242,6 +269,91 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
     }
   }
 
+  async function handleLogoutStudentDevices(student: AdminStudentRow) {
+    try {
+      const res = await apiRequest<{ cleared: number; message: string }>(
+        `/api/admin/students/${student.id}/logout-devices`,
+        { method: 'POST' }
+      );
+      await loadStudents();
+      onNotify(
+        'success',
+        res.cleared > 0
+          ? `Signed out ${res.cleared} active device(s) for ${student.name}.`
+          : `${student.name} has no active devices signed in.`
+      );
+    } catch (err) {
+      if (!handleAuthFail(err)) {
+        onNotify('error', err instanceof ApiError ? err.message : 'Could not sign out devices.');
+      }
+    }
+  }
+
+  function startEditNotice(notice: NoticeItem) {
+    setEditingNotice(notice);
+    setNoticeTitle(notice.title);
+    setNoticeMessage(notice.message);
+    setNoticeImportant(notice.isImportant);
+  }
+
+  function resetNoticeForm() {
+    setEditingNotice(null);
+    setNoticeTitle('');
+    setNoticeMessage('');
+    setNoticeImportant(false);
+  }
+
+  async function handleSaveNotice(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingNotice(true);
+    try {
+      const payload = {
+        title: noticeTitle,
+        message: noticeMessage,
+        isImportant: noticeImportant,
+      };
+      const res = editingNotice
+        ? await apiRequest<{ notices: NoticeItem[]; message: string }>(
+            `/api/admin/notices/${editingNotice.id}`,
+            { method: 'PUT', json: payload }
+          )
+        : await apiRequest<{ notices: NoticeItem[]; message: string }>('/api/admin/notices', {
+            method: 'POST',
+            json: payload,
+          });
+      setNotices(res.notices);
+      resetNoticeForm();
+      void loadOverview();
+      onNotify('success', res.message);
+    } catch (err) {
+      if (!handleAuthFail(err)) {
+        onNotify('error', err instanceof ApiError ? err.message : 'Failed to save notice.');
+      }
+    } finally {
+      setSavingNotice(false);
+    }
+  }
+
+  async function handleConfirmDeleteNotice() {
+    if (!deleteNoticeTarget) return;
+    try {
+      const res = await apiRequest<{ notices: NoticeItem[]; message: string }>(
+        `/api/admin/notices/${deleteNoticeTarget.id}`,
+        { method: 'DELETE' }
+      );
+      setNotices(res.notices);
+      if (editingNotice?.id === deleteNoticeTarget.id) resetNoticeForm();
+      void loadOverview();
+      onNotify('success', res.message);
+    } catch (err) {
+      if (!handleAuthFail(err)) {
+        onNotify('error', err instanceof ApiError ? err.message : 'Failed to delete notice.');
+      }
+    } finally {
+      setDeleteNoticeTarget(null);
+    }
+  }
+
   async function handleSaveAdminCredentials(e: React.FormEvent) {
     e.preventDefault();
     if (newAdminPass && newAdminPass !== confirmAdminPass) {
@@ -310,24 +422,30 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
       count: stats?.pendingStudents ? stats.pendingStudents : undefined,
     },
     { id: 'courses', label: 'Course Content', icon: BookOpen },
+    {
+      id: 'notices',
+      label: 'Notices',
+      icon: Bell,
+      count: notices.length ? notices.length : undefined,
+    },
     { id: 'progress', label: 'Progress Reports', icon: BarChart3 },
     { id: 'settings', label: 'Account Settings', icon: Settings },
   ];
 
   return (
     <div className="min-h-screen flex bg-[#F8F7FC] text-[#19122B]">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 bg-[#250B52] text-white shrink-0">
-        <div className="h-[72px] px-5 flex items-center bg-white border-b border-[#E5E0F2]">
+      {/* Desktop Sidebar — sticky full-viewport height so Sign Out stays visible without scrolling */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:sticky lg:top-0 lg:h-screen bg-[#250B52] text-white shrink-0">
+        <div className="h-[72px] px-5 flex items-center bg-white border-b border-[#E5E0F2] shrink-0">
           <AcademyLogo heightClass="h-10 max-w-[205px]" />
         </div>
 
-        <div className="px-5 pt-5 pb-2">
+        <div className="px-5 pt-5 pb-2 shrink-0">
           <p className="text-xs font-medium text-[#DDD6FE]">Admin Portal</p>
           <p className="text-sm font-semibold truncate mt-0.5">{adminUser.adminId}</p>
         </div>
 
-        <nav className="flex-1 px-3 py-3 space-y-1">
+        <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -455,6 +573,7 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
               void loadOverview();
               void loadStudents();
               void loadCourses();
+              void loadNotices();
               onNotify('info', 'Dashboard data refreshed.');
             }}
             className="px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold text-[#4C1D95] border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg transition-colors whitespace-nowrap shrink-0"
@@ -774,10 +893,26 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                                 <ProgressBar value={s.overallProgressPercentage} showLabel size="sm" />
                               </td>
                               <td className="py-3.5 px-4 text-xs text-[#5B5273] whitespace-nowrap">
-                                {formatDateTime(s.lastLoginAt)}
+                                <div>{formatDateTime(s.lastLoginAt)}</div>
+                                {typeof s.activeDevicesCount === 'number' && s.activeDevicesCount > 0 && (
+                                  <div className="text-[11px] font-semibold text-[#4C1D95] mt-0.5">
+                                    {s.activeDevicesCount}/2 devices active
+                                  </div>
+                                )}
                               </td>
                               <td className="py-3.5 px-4">
                                 <div className="flex items-center justify-end gap-1.5">
+                                  {(s.activeDevicesCount ?? 0) > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleLogoutStudentDevices(s)}
+                                      className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] rounded-lg border border-[#E5E0F2]"
+                                      title="Sign out all active devices"
+                                      aria-label="Sign out all active devices"
+                                    >
+                                      <Smartphone className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
                                   {s.approvalStatus !== 'approved' && (
                                     <button
                                       type="button"
@@ -883,6 +1018,158 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                   onRefreshStats={() => void loadOverview()}
                   onNotify={onNotify}
                 />
+              )}
+
+              {/* ========= C2. STUDENT NOTICES MANAGEMENT ========= */}
+              {tab === 'notices' && (
+                <div className="space-y-6 animate-fade-in">
+                  <div>
+                    <h1 className="text-xl sm:text-2xl font-bold text-[#19122B]">
+                      Student Notices
+                    </h1>
+                    <p className="text-sm text-[#5B5273] mt-1">
+                      Post announcements, class schedules, and important reminders. Students see an
+                      unread indicator until they open the Notices page.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                    <form
+                      onSubmit={handleSaveNotice}
+                      className="lg:col-span-5 bg-white rounded-2xl border border-[#E5E0F2] p-5 sm:p-6 space-y-4"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h2 className="text-base font-semibold text-[#19122B]">
+                          {editingNotice ? 'Edit Notice' : 'Publish New Notice'}
+                        </h2>
+                        {editingNotice && (
+                          <button
+                            type="button"
+                            onClick={resetNoticeForm}
+                            className="text-xs font-medium text-[#5B5273] hover:text-[#4C1D95]"
+                          >
+                            Cancel edit
+                          </button>
+                        )}
+                      </div>
+
+                      <div>
+                        <label className="block text-sm font-medium text-[#19122B] mb-1">
+                          Notice Title
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          minLength={2}
+                          maxLength={160}
+                          value={noticeTitle}
+                          onChange={(e) => setNoticeTitle(e.target.value)}
+                          placeholder="e.g. Live Q&A Session This Sunday"
+                          className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#5B21B6]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-sm font-medium text-[#19122B] mb-1">
+                          Message
+                        </label>
+                        <textarea
+                          rows={5}
+                          required
+                          minLength={2}
+                          maxLength={2000}
+                          value={noticeMessage}
+                          onChange={(e) => setNoticeMessage(e.target.value)}
+                          placeholder="Write your notice for all students..."
+                          className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#5B21B6]"
+                        />
+                      </div>
+
+                      <label className="flex items-center gap-2.5 text-sm text-[#19122B] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={noticeImportant}
+                          onChange={(e) => setNoticeImportant(e.target.checked)}
+                          className="w-4 h-4 accent-[#4C1D95]"
+                        />
+                        <span>Mark as Important (pinned at top)</span>
+                      </label>
+
+                      <button
+                        type="submit"
+                        disabled={savingNotice}
+                        className="w-full py-2.5 px-4 bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 text-white text-sm font-semibold rounded-lg inline-flex items-center justify-center gap-2"
+                      >
+                        {savingNotice ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : editingNotice ? (
+                          <Check className="w-4 h-4" />
+                        ) : (
+                          <Plus className="w-4 h-4" />
+                        )}
+                        <span>{editingNotice ? 'Update Notice' : 'Publish Notice'}</span>
+                      </button>
+                    </form>
+
+                    <div className="lg:col-span-7 space-y-3">
+                      {notices.length === 0 ? (
+                        <div className="bg-white rounded-2xl border border-[#E5E0F2] p-10 text-center text-sm text-[#7C7394]">
+                          No notices published yet.
+                        </div>
+                      ) : (
+                        notices.map((notice) => (
+                          <article
+                            key={notice.id}
+                            className={`rounded-2xl border p-5 space-y-2.5 ${
+                              notice.isImportant
+                                ? 'bg-[#F5F2FF] border-[#C4B5FD]'
+                                : 'bg-white border-[#E5E0F2]'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="text-sm sm:text-base font-bold text-[#19122B]">
+                                    {notice.title}
+                                  </h3>
+                                  {notice.isImportant && (
+                                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-[#4C1D95] text-white">
+                                      Important
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-xs text-[#7C7394] mt-0.5">
+                                  {formatDateTime(notice.createdAt)}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => startEditNotice(notice)}
+                                  className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] bg-white border border-[#E5E0F2] rounded-lg"
+                                  aria-label="Edit notice"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteNoticeTarget(notice)}
+                                  className="p-1.5 text-[#5B5273] hover:text-[#B91C1C] bg-white border border-[#E5E0F2] rounded-lg"
+                                  aria-label="Delete notice"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <p className="text-sm text-[#3F3752] leading-relaxed whitespace-pre-line">
+                              {notice.message}
+                            </p>
+                          </article>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                </div>
               )}
 
               {/* ========= D. PROGRESS MONITORING ========= */}
@@ -1322,6 +1609,16 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
         danger
         onConfirm={() => void handleDeleteStudent()}
         onCancel={() => setDeleteStudentTarget(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(deleteNoticeTarget)}
+        title="Delete Notice?"
+        message={`Remove "${deleteNoticeTarget?.title}" from the student Notices page?`}
+        confirmLabel="Delete Notice"
+        danger
+        onConfirm={() => void handleConfirmDeleteNotice()}
+        onCancel={() => setDeleteNoticeTarget(null)}
       />
     </div>
   );

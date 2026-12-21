@@ -2,28 +2,27 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Bell,
   BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Clock,
   Headphones,
   LayoutDashboard,
   Loader2,
   LogOut,
   Menu,
   Play,
-  PlayCircle,
   Search,
   User,
   X,
 } from 'lucide-react';
-import type { StudentDashboardSummary, StudentLesson, StudentProfile } from '../shared/types';
+import type { NoticeItem, StudentDashboardSummary, StudentLesson, StudentProfile } from '../shared/types';
 import { ApiError, apiRequest, formatDate, formatDateTime, formatDuration } from '../lib/api';
 import { AcademyLogo, ProgressBar, SafeThumbnail } from './BrandUI';
 import { YouTubeLessonPlayer } from './YouTubeLessonPlayer';
 
-type StudentTab = 'dashboard' | 'classroom' | 'curriculum' | 'profile';
+type StudentTab = 'dashboard' | 'course' | 'notices' | 'profile';
 
 const PREMIUM_SUPPORT_PHONE = '8547742160';
 const PREMIUM_SUPPORT_WA = 'https://wa.me/918547742160';
@@ -46,6 +45,11 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
   // Exclusive accordion: only one module stays open at a time
   const [expandedModuleId, setExpandedModuleId] = useState<number | null>(null);
 
+  // Notices state
+  const [notices, setNotices] = useState<NoticeItem[]>([]);
+  const [loadingNotices, setLoadingNotices] = useState(false);
+  const [unreadNoticeCount, setUnreadNoticeCount] = useState(0);
+
   // Profile state
   const [profileName, setProfileName] = useState(initialStudent.name);
   const [profileMobile, setProfileMobile] = useState(initialStudent.mobile);
@@ -62,6 +66,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
       setError(null);
       const data = await apiRequest<StudentDashboardSummary>('/api/student/dashboard');
       setDashboard(data);
+      setUnreadNoticeCount(data.unreadNoticeCount ?? 0);
       setProfileName(data.student.name);
       setProfileMobile(data.student.mobile);
       const initialLessonId = data.continueLessonId ?? null;
@@ -91,6 +96,34 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
   useEffect(() => {
     void fetchDashboard();
   }, [fetchDashboard]);
+
+  const loadNotices = useCallback(async (markRead = false) => {
+    setLoadingNotices(true);
+    try {
+      const data = markRead
+        ? await apiRequest<{ notices: NoticeItem[]; unreadCount: number }>('/api/student/notices/mark-read', {
+            method: 'POST',
+            json: {},
+          })
+        : await apiRequest<{ notices: NoticeItem[]; unreadCount: number }>('/api/student/notices');
+      setNotices(data.notices);
+      setUnreadNoticeCount(data.unreadCount);
+      setDashboard((prev) => (prev ? { ...prev, unreadNoticeCount: data.unreadCount } : prev));
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        onNotify('error', err.message);
+        onLogout();
+      }
+    } finally {
+      setLoadingNotices(false);
+    }
+  }, [onLogout, onNotify]);
+
+  useEffect(() => {
+    if (tab === 'notices') {
+      void loadNotices(true);
+    }
+  }, [tab, loadNotices]);
 
   const flatLessons = useMemo(() => {
     if (!dashboard) return [] as Array<{ lesson: StudentLesson; moduleId: number; moduleTitle: string }>;
@@ -135,8 +168,9 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
       const ownerMod = dashboard.modules.find((m) => m.lessons.some((l) => l.id === lessonId));
       if (ownerMod) setExpandedModuleId(ownerMod.id);
     }
-    setTab('classroom');
+    setTab('course');
     setMobileMenuOpen(false);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
   function handleToggleModule(moduleId: number) {
@@ -195,22 +229,34 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
         ? `https://wa.me/${supportDigits}`
         : PREMIUM_SUPPORT_WA;
 
-  const navItems: Array<{ id: StudentTab; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }> = [
+  const navItems: Array<{
+    id: StudentTab;
+    label: string;
+    shortLabel: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badgeCount?: number;
+  }> = [
     { id: 'dashboard', label: 'Dashboard', shortLabel: 'Home', icon: LayoutDashboard },
-    { id: 'classroom', label: 'Video Classes', shortLabel: 'Classes', icon: PlayCircle },
-    { id: 'curriculum', label: 'Course Modules', shortLabel: 'Modules', icon: BookOpen },
+    { id: 'course', label: 'Course', shortLabel: 'Course', icon: BookOpen },
+    {
+      id: 'notices',
+      label: 'Notices',
+      shortLabel: 'Notices',
+      icon: Bell,
+      badgeCount: unreadNoticeCount > 0 ? unreadNoticeCount : undefined,
+    },
     { id: 'profile', label: 'My Profile', shortLabel: 'Profile', icon: User },
   ];
 
   return (
     <div className="min-h-screen flex bg-[#F8F7FC] text-[#19122B]">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 bg-white border-r border-[#E5E0F2] shrink-0">
-        <div className="h-[72px] px-5 flex items-center border-b border-[#E5E0F2]">
+      {/* Desktop Sidebar — sticky full-viewport height so Progress % and Sign Out stay visible without scrolling */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:sticky lg:top-0 lg:h-screen bg-white border-r border-[#E5E0F2] shrink-0">
+        <div className="h-[72px] px-5 flex items-center border-b border-[#E5E0F2] shrink-0">
           <AcademyLogo heightClass="h-10 max-w-[205px]" />
         </div>
 
-        <nav className="flex-1 p-4 space-y-1">
+        <nav className="flex-1 overflow-y-auto p-4 space-y-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -219,14 +265,21 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
+                className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
                   active
                     ? 'bg-[#F3EFFE] text-[#4C1D95] font-semibold'
                     : 'text-[#5B5273] hover:bg-[#F8F7FC] hover:text-[#19122B]'
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{item.label}</span>
+                <span className="flex items-center gap-3">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                </span>
+                {item.badgeCount !== undefined && (
+                  <span className="font-mono text-[11px] font-bold tabular-nums text-white bg-[#7C3AED] px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
+                    {item.badgeCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -244,7 +297,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
           )}
         </nav>
 
-        <div className="p-4 border-t border-[#E5E0F2] space-y-3">
+        <div className="p-4 border-t border-[#E5E0F2] space-y-3 shrink-0 bg-white">
           <div className="px-1">
             <p className="text-xs text-[#7C7394]">Overall Progress</p>
             <p className="text-sm font-mono font-semibold text-[#4C1D95] tabular-nums mt-0.5">
@@ -282,7 +335,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="flex-1 p-4 space-y-1">
+            <nav className="flex-1 overflow-y-auto p-4 space-y-1">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = tab === item.id;
@@ -294,14 +347,21 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                       setTab(item.id);
                       setMobileMenuOpen(false);
                     }}
-                    className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
+                    className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
                       active
                         ? 'bg-[#F3EFFE] text-[#4C1D95] font-semibold'
                         : 'text-[#5B5273] hover:bg-[#F8F7FC]'
                     }`}
                   >
-                    <Icon className="w-4 h-4" />
-                    <span>{item.label}</span>
+                    <span className="flex items-center gap-3">
+                      <Icon className="w-4 h-4" />
+                      <span>{item.label}</span>
+                    </span>
+                    {item.badgeCount !== undefined && (
+                      <span className="font-mono text-[11px] font-bold tabular-nums text-white bg-[#7C3AED] px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
+                        {item.badgeCount}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -318,7 +378,14 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                 </a>
               )}
             </nav>
-            <div className="p-4 border-t border-[#E5E0F2]">
+            <div className="p-4 border-t border-[#E5E0F2] space-y-3 shrink-0 bg-white">
+              <div className="px-1">
+                <p className="text-xs text-[#7C7394]">Overall Progress</p>
+                <p className="text-sm font-mono font-semibold text-[#4C1D95] tabular-nums mt-0.5">
+                  {dashboard?.overallProgressPercentage ?? 0}% Completed
+                </p>
+                <ProgressBar value={dashboard?.overallProgressPercentage ?? 0} size="sm" className="mt-2" />
+              </div>
               <button
                 type="button"
                 onClick={onLogout}
@@ -348,10 +415,10 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
               <p className="text-sm font-semibold text-[#19122B] truncate">
                 {tab === 'dashboard'
                   ? 'Dashboard'
-                  : tab === 'classroom'
-                    ? 'Classes'
-                    : tab === 'curriculum'
-                      ? 'Modules'
+                  : tab === 'course'
+                    ? 'Course'
+                    : tab === 'notices'
+                      ? 'Notices'
                       : 'Profile'}
               </p>
               <p className="text-xs text-[#7C7394] truncate hidden sm:block">
@@ -388,7 +455,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
               </a>
             )}
 
-            {dashboard?.continueLessonId && tab !== 'classroom' && (
+            {dashboard?.continueLessonId && tab !== 'course' && (
               <button
                 type="button"
                 onClick={() => openLesson(dashboard.continueLessonId!)}
@@ -403,7 +470,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
 
         <main
           className={`flex-1 pb-24 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto min-w-0 ${
-            tab === 'classroom' ? 'px-3 pt-0 sm:pt-6' : 'px-3 pt-4 sm:pt-6'
+            tab === 'course' ? 'px-3 pt-0 sm:pt-6' : 'px-3 pt-4 sm:pt-6'
           }`}
         >
           {loading ? (
@@ -478,6 +545,34 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                     </div>
                   </section>
 
+                  {/* First-login / unread notice indicator banner */}
+                  {unreadNoticeCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setTab('notices')}
+                      className="w-full text-left bg-[#F3EFFE] hover:bg-[#EDE9FE] border border-[#C4B5FD] rounded-2xl p-4 flex items-center justify-between gap-3 transition-colors"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-xl bg-[#4C1D95] text-white flex items-center justify-center shrink-0 relative">
+                          <Bell className="w-4 h-4" />
+                          <span className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-[#DC2626] border-2 border-[#F3EFFE]" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-[#250B52]">
+                            You have {unreadNoticeCount}{' '}
+                            {unreadNoticeCount === 1 ? 'unread notice' : 'unread notices'}
+                          </p>
+                          <p className="text-xs text-[#5B5273] truncate">
+                            Tap to read important academy updates and portal guidelines.
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-xs font-semibold text-[#4C1D95] whitespace-nowrap shrink-0">
+                        View →
+                      </span>
+                    </button>
+                  )}
+
                   {/* 4 KPI Summary Strip */}
                   <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
                     <div className="bg-white rounded-2xl border border-[#E5E0F2] p-4 sm:p-5">
@@ -519,10 +614,10 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                         </div>
                         <button
                           type="button"
-                          onClick={() => setTab('curriculum')}
+                          onClick={() => setTab('course')}
                           className="text-xs font-semibold text-[#5B21B6] hover:text-[#3B0764] whitespace-nowrap shrink-0"
                         >
-                          View All
+                          Open Course
                         </button>
                       </div>
 
@@ -688,8 +783,8 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                 </div>
               )}
 
-              {/* ========= CLASSROOM TAB ========= */}
-              {tab === 'classroom' && (
+              {/* ========= UNIFIED COURSE TAB (Player + Modules Accordion with Thumbnails) ========= */}
+              {tab === 'course' && (
                 <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 sm:gap-6 items-start animate-fade-in">
                   {/* Left: Responsive Video Player & Lesson Info */}
                   <div className="xl:col-span-8 space-y-3 sm:space-y-5 min-w-0">
@@ -769,13 +864,13 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                     )}
                   </div>
 
-                  {/* Right: Exclusive Accordion Lesson Navigation Sidebar */}
+                  {/* Right / Below: Exclusive Accordion Module & Lesson List with Thumbnails */}
                   <aside className="xl:col-span-4 bg-white rounded-xl sm:rounded-2xl border border-[#E5E0F2] overflow-hidden flex flex-col xl:max-h-[calc(100vh-7rem)] xl:sticky xl:top-20">
                     <div className="p-4 border-b border-[#E5E0F2] space-y-3">
                       <div className="flex items-center justify-between">
-                        <h2 className="text-sm font-semibold text-[#19122B]">Course Lessons</h2>
+                        <h2 className="text-sm font-semibold text-[#19122B]">Course Modules</h2>
                         <span className="text-xs font-mono text-[#5B21B6] tabular-nums">
-                          {dashboard.totalModules} modules
+                          {dashboard.totalModules} modules · {dashboard.totalLessons} lessons
                         </span>
                       </div>
                       <div className="relative">
@@ -804,11 +899,12 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                               }`}
                             >
                               <div className="min-w-0">
-                                <p className="text-xs font-semibold text-[#19122B] truncate">
+                                <p className="text-xs font-semibold text-[#19122B] leading-snug">
                                   {mod.title}
                                 </p>
                                 <p className="text-[11px] text-[#7C7394] font-mono tabular-nums mt-0.5">
                                   {mod.totalLessons} {mod.totalLessons === 1 ? 'lesson' : 'lessons'}
+                                  {mod.progressPercentage > 0 ? ` · ${mod.progressPercentage}%` : ''}
                                 </p>
                               </div>
                               {isOpen ? (
@@ -827,32 +923,40 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                                       key={lesson.id}
                                       type="button"
                                       onClick={() => openLesson(lesson.id)}
-                                      className={`w-full px-4 py-3 text-left flex items-start gap-3 transition-colors ${
+                                      className={`w-full p-3 text-left flex items-start gap-3 transition-colors ${
                                         isSelected
                                           ? 'bg-[#F5F2FF] text-[#250B52]'
                                           : 'hover:bg-[#FAF9FE] text-[#19122B]'
                                       }`}
                                     >
-                                      <div className="mt-0.5 shrink-0">
-                                        {lesson.progress.isCompleted ? (
-                                          <CheckCircle2 className="w-4 h-4 text-[#15803D]" />
-                                        ) : (
-                                          <PlayCircle
-                                            className={`w-4 h-4 ${
-                                              isSelected ? 'text-[#4C1D95]' : 'text-[#7C7394]'
-                                            }`}
-                                          />
+                                      <div className="relative w-24 shrink-0">
+                                        <SafeThumbnail
+                                          src={lesson.thumbnailUrl}
+                                          alt={lesson.title}
+                                          showPlayOverlay={isSelected}
+                                          className={`w-full aspect-video rounded-lg border ${
+                                            isSelected ? 'border-[#6D28D9]' : 'border-[#E5E0F2]'
+                                          }`}
+                                        />
+                                        {lesson.progress.isCompleted && (
+                                          <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-white flex items-center justify-center shadow-sm">
+                                            <CheckCircle2 className="w-4 h-4 text-[#15803D]" />
+                                          </span>
                                         )}
                                       </div>
-                                      <div className="min-w-0 flex-1">
+                                      <div className="min-w-0 flex-1 pt-0.5">
                                         <p
-                                          className={`text-xs leading-snug ${
-                                            isSelected ? 'font-semibold' : 'font-medium'
+                                          className={`text-xs leading-snug line-clamp-2 ${
+                                            isSelected ? 'font-semibold text-[#4C1D95]' : 'font-medium'
                                           }`}
                                         >
                                           {lesson.title}
                                         </p>
-                                        {lesson.durationSeconds > 0 && (
+                                        {lesson.progress.isCompleted ? (
+                                          <p className="text-[11px] font-semibold text-[#15803D] mt-1">
+                                            Completed
+                                          </p>
+                                        ) : lesson.durationSeconds > 0 ? (
                                           <>
                                             <div className="flex items-center justify-between text-[11px] text-[#7C7394] mt-1 font-mono tabular-nums">
                                               <span>{formatDuration(lesson.durationSeconds)}</span>
@@ -866,7 +970,11 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                                               className="mt-1.5"
                                             />
                                           </>
-                                        )}
+                                        ) : isSelected ? (
+                                          <p className="text-[11px] font-medium text-[#5B21B6] mt-1">
+                                            Now playing
+                                          </p>
+                                        ) : null}
                                       </div>
                                     </button>
                                   );
@@ -886,97 +994,67 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                 </div>
               )}
 
-              {/* ========= CURRICULUM TAB ========= */}
-              {tab === 'curriculum' && (
-                <div className="space-y-6 animate-fade-in">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div>
-                      <h1 className="text-2xl font-bold text-[#19122B]">Course Modules</h1>
-                      <p className="text-sm text-[#5B5273] mt-1">
-                        {dashboard.courseName} · {dashboard.totalModules} modules
-                      </p>
-                    </div>
-                    <div className="relative w-full sm:w-72">
-                      <Search className="w-4 h-4 text-[#7C7394] absolute left-3 top-1/2 -translate-y-1/2" />
-                      <input
-                        type="search"
-                        value={lessonSearch}
-                        onChange={(e) => setLessonSearch(e.target.value)}
-                        placeholder="Search modules and lessons..."
-                        className="w-full pl-9 pr-3 py-2 text-sm rounded-lg border border-[#DCD5EC] bg-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#5B21B6]"
-                      />
-                    </div>
+              {/* ========= NOTICES TAB ========= */}
+              {tab === 'notices' && (
+                <div className="space-y-5 max-w-4xl animate-fade-in">
+                  <div>
+                    <h1 className="text-xl sm:text-2xl font-bold text-[#19122B]">
+                      Academy Notices
+                    </h1>
+                    <p className="text-xs sm:text-sm text-[#5B5273] mt-1">
+                      Important updates, schedule announcements, and student portal guidelines.
+                    </p>
                   </div>
 
-                  {filteredModules.map((mod) => (
-                    <section
-                      key={mod.id}
-                      className="bg-white rounded-2xl border border-[#E5E0F2] p-5 sm:p-6 space-y-5"
-                    >
-                      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                        <div className="max-w-2xl">
-                          <h2 className="text-lg font-semibold text-[#19122B]">{mod.title}</h2>
-                          <p className="text-sm text-[#5B5273] mt-1">{mod.description}</p>
-                        </div>
-                        <div className="md:w-44 shrink-0 text-left md:text-right">
-                          <span className="text-xs font-mono font-semibold text-[#4C1D95] tabular-nums">
-                            {mod.totalLessons} {mod.totalLessons === 1 ? 'lesson' : 'lessons'}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 pt-2 border-t border-[#EFEBF7]">
-                        {mod.lessons.map((lesson) => (
-                          <button
-                            key={lesson.id}
-                            type="button"
-                            onClick={() => openLesson(lesson.id)}
-                            className="group text-left flex flex-col rounded-xl border border-[#E5E0F2] overflow-hidden bg-white hover:border-[#C4B5FD] transition-colors"
-                          >
-                            <SafeThumbnail
-                              src={lesson.thumbnailUrl}
-                              alt={lesson.title}
-                              showPlayOverlay
-                              className="w-full aspect-video"
-                            />
-                            <div className="p-4 flex-1 flex flex-col justify-between gap-2.5">
-                              <div>
-                                {(lesson.durationSeconds > 0 || lesson.progress.isCompleted) && (
-                                  <div className="flex items-center justify-between text-xs text-[#7C7394] mb-1">
-                                    {lesson.durationSeconds > 0 ? (
-                                      <span className="inline-flex items-center gap-1 font-mono tabular-nums">
-                                        <Clock className="w-3 h-3" />
-                                        {formatDuration(lesson.durationSeconds)}
-                                      </span>
-                                    ) : (
-                                      <span />
-                                    )}
-                                    {lesson.progress.isCompleted ? (
-                                      <span className="text-[#15803D] font-semibold">Completed</span>
-                                    ) : lesson.durationSeconds > 0 ? (
-                                      <span className="text-[#5B21B6] font-mono tabular-nums">
-                                        {lesson.progress.watchedPercentage}%
-                                      </span>
-                                    ) : null}
-                                  </div>
-                                )}
-                                <h3 className="text-sm font-semibold text-[#19122B] group-hover:text-[#4C1D95] line-clamp-2">
-                                  {lesson.title}
-                                </h3>
-                              </div>
-                              {lesson.durationSeconds > 0 && (
-                                <ProgressBar value={lesson.progress.watchedPercentage} size="sm" />
-                              )}
+                  {loadingNotices ? (
+                    <div className="bg-white rounded-2xl border border-[#E5E0F2] p-12 flex items-center justify-center gap-3 text-[#5B5273]">
+                      <Loader2 className="w-5 h-5 animate-spin text-[#5B21B6]" />
+                      <span className="text-sm">Loading notices…</span>
+                    </div>
+                  ) : notices.length === 0 ? (
+                    <div className="bg-white rounded-2xl border border-[#E5E0F2] p-12 text-center space-y-2">
+                      <Bell className="w-7 h-7 text-[#C4B5FD] mx-auto" />
+                      <p className="text-sm font-medium text-[#19122B]">No notices yet</p>
+                      <p className="text-xs text-[#7C7394]">
+                        Check back here for updates from WealthOn Trading Academy.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      {notices.map((notice) => (
+                        <article
+                          key={notice.id}
+                          className={`rounded-2xl border p-5 sm:p-6 space-y-2.5 ${
+                            notice.isImportant
+                              ? 'bg-[#F5F2FF] border-[#C4B5FD]'
+                              : 'bg-white border-[#E5E0F2]'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Bell
+                                className={`w-4 h-4 shrink-0 ${
+                                  notice.isImportant ? 'text-[#4C1D95]' : 'text-[#7C7394]'
+                                }`}
+                              />
+                              <h2 className="text-base font-bold text-[#19122B] leading-snug">
+                                {notice.title}
+                              </h2>
                             </div>
-                          </button>
-                        ))}
-                      </div>
-                    </section>
-                  ))}
-
-                  {filteredModules.length === 0 && (
-                    <div className="bg-white rounded-2xl border border-[#E5E0F2] p-12 text-center text-sm text-[#5B5273]">
-                      No matching modules or lessons found.
+                            {notice.isImportant && (
+                              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-[#4C1D95] text-white shrink-0">
+                                Important
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-sm text-[#3F3752] leading-relaxed whitespace-pre-line">
+                            {notice.message}
+                          </p>
+                          <p className="text-xs text-[#7C7394] pt-1">
+                            Posted {formatDateTime(notice.createdAt)}
+                          </p>
+                        </article>
+                      ))}
                     </div>
                   )}
                 </div>
@@ -1138,29 +1216,61 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
           ) : null}
         </main>
 
-        {/* Thumb-friendly Mobile Bottom Navigation Bar */}
+        {/* Simple Mobile Bottom Navigation Bar — Course, Notices, Profile (+ Support for Premium) */}
         <nav
           aria-label="Mobile navigation"
           className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-[#E5E0F2] pb-[env(safe-area-inset-bottom)]"
         >
-          <div className="grid grid-cols-4 h-16">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const active = tab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setTab(item.id)}
-                  className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
-                    active ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
-                  }`}
-                >
-                  <Icon className="w-5 h-5" />
-                  <span>{item.shortLabel}</span>
-                </button>
-              );
-            })}
+          <div className={`grid ${isPremium ? 'grid-cols-4' : 'grid-cols-3'} h-16`}>
+            <button
+              type="button"
+              onClick={() => setTab('course')}
+              className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
+                tab === 'course' ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
+              }`}
+            >
+              <BookOpen className="w-5 h-5" />
+              <span>Course</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTab('notices')}
+              className={`relative flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
+                tab === 'notices' ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
+              }`}
+            >
+              <span className="relative">
+                <Bell className="w-5 h-5" />
+                {unreadNoticeCount > 0 && (
+                  <span className="absolute -top-0.5 -right-1 w-2.5 h-2.5 rounded-full bg-[#DC2626] border-2 border-white" />
+                )}
+              </span>
+              <span>Notices</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTab('profile')}
+              className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
+                tab === 'profile' ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
+              }`}
+            >
+              <User className="w-5 h-5" />
+              <span>Profile</span>
+            </button>
+
+            {isPremium && (
+              <a
+                href={supportWaUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-[#4C1D95] transition-colors"
+              >
+                <Headphones className="w-5 h-5" />
+                <span>Support</span>
+              </a>
+            )}
           </div>
         </nav>
       </div>

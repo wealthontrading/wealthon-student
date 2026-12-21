@@ -1,16 +1,26 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Loader2,
   Maximize2,
   Minimize2,
+  Pause,
+  Play,
   RotateCcw,
   RotateCw,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { StudentDashboardSummary, StudentLesson } from '../shared/types';
 import { apiRequest, formatDuration, sendProgressKeepalive } from '../lib/api';
 
 interface YTPlayerInstance {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  mute?: () => void;
+  unMute?: () => void;
+  isMuted?: () => boolean;
   getCurrentTime: () => number;
   getDuration: () => number;
   getPlayerState: () => number;
@@ -77,7 +87,7 @@ function loadYouTubeIframeApi(): Promise<YTNamespace> {
       script.async = true;
       script.onerror = () => {
         ytApiPromise = null;
-        reject(new Error('Could not load YouTube player script.'));
+        reject(new Error('Could not load video player script.'));
       };
       document.head.appendChild(script);
     }
@@ -101,49 +111,76 @@ interface FullscreenDoc extends Document {
   webkitExitFullscreen?: () => Promise<void> | void;
 }
 
-function requestPlayerFullscreen(el: HTMLElement | null) {
-  if (!el) return;
+function canNativeFullscreen(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  const target = el as FullscreenEl;
+  return Boolean(target.requestFullscreen || target.webkitRequestFullscreen);
+}
+
+function requestPlayerFullscreen(el: HTMLElement | null, onFallback: () => void) {
+  if (!canNativeFullscreen(el)) {
+    onFallback();
+    return;
+  }
   const target = el as FullscreenEl;
   const req = target.requestFullscreen?.bind(target) ?? target.webkitRequestFullscreen?.bind(target);
-  if (req) {
-    Promise.resolve(req())
-      .then(() => {
-        const ori = (screen as Screen & { orientation?: { lock?: (m: string) => Promise<void> } })
-          .orientation;
-        ori?.lock?.('landscape').catch(() => {});
-      })
-      .catch(() => {});
+  if (!req) {
+    onFallback();
+    return;
   }
+  Promise.resolve(req())
+    .then(() => {
+      const ori = (screen as Screen & { orientation?: { lock?: (m: string) => Promise<void> } })
+        .orientation;
+      ori?.lock?.('landscape').catch(() => {});
+    })
+    .catch(() => {
+      onFallback();
+    });
 }
 
 function exitPlayerFullscreen() {
   const doc = document as FullscreenDoc;
-  if (doc.exitFullscreen) {
+  if (doc.fullscreenElement && doc.exitFullscreen) {
     void doc.exitFullscreen().catch(() => {});
-  } else if (doc.webkitExitFullscreen) {
+  } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
     void doc.webkitExitFullscreen();
+  }
+  const ori = (screen as Screen & { orientation?: { unlock?: () => void } }).orientation;
+  try {
+    ori?.unlock?.();
+  } catch {
+    // ignore
   }
 }
 
-// Memoized Drive iframe prevents parent progress ticks from re-rendering the video stream (eliminates lag)
+const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2] as const;
+const CONTROLS_AUTO_HIDE_MS = 3000;
+
+// Memoized Drive iframe prevents parent progress ticks from re-rendering the video stream
 const DrivePreviewFrame = React.memo(function DrivePreviewFrame({
   fileId,
   title,
   frameRef,
   isFullscreen,
+  isPseudoFullscreen,
 }: {
   fileId: string;
   title: string;
   frameRef: React.RefObject<HTMLDivElement | null>;
   isFullscreen: boolean;
+  isPseudoFullscreen: boolean;
 }) {
+  const fsActive = isFullscreen || isPseudoFullscreen;
   return (
     <div
       ref={frameRef}
       className={`relative w-full bg-[#111114] overflow-hidden select-none transform-gpu ${
-        isFullscreen
-          ? 'h-screen w-screen'
-          : 'h-[62vw] min-h-[250px] max-h-[55svh] sm:h-auto sm:min-h-0 sm:max-h-none sm:aspect-video sm:rounded-xl'
+        isPseudoFullscreen
+          ? 'fixed inset-0 z-50 w-screen h-[100dvh]'
+          : isFullscreen
+            ? 'h-screen w-screen'
+            : 'aspect-video sm:rounded-xl'
       }`}
       onContextMenu={(e) => e.preventDefault()}
     >
@@ -157,13 +194,14 @@ const DrivePreviewFrame = React.memo(function DrivePreviewFrame({
         referrerPolicy="no-referrer"
         className="absolute inset-0 w-full h-full border-0 block"
       />
-      {/* Compact top-right shield blocks pop-out button without covering bottom/side controls */}
+      {/* Top-right shield blocks pop-out / share button */}
       <div
-        className="absolute top-0 right-0 w-10 h-9 sm:w-14 sm:h-12 z-10 bg-[#111114]/95 pointer-events-auto"
+        className="absolute top-0 right-0 w-12 h-10 sm:w-14 sm:h-12 z-10 bg-[#111114]/95 pointer-events-auto"
         aria-hidden="true"
         onClick={(e) => e.stopPropagation()}
         onContextMenu={(e) => e.preventDefault()}
       />
+      {fsActive && <span className="sr-only">Fullscreen active</span>}
     </div>
   );
 });
@@ -177,6 +215,9 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
   const hostRef = useRef<HTMLDivElement | null>(null);
   const frameWrapperRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
+  const hideTimerRef = useRef<number | null>(null);
+  const pendingPlayRef = useRef<boolean>(false);
+
   const lastSampleTimeRef = useRef<number>(lesson.progress.lastPositionSeconds || 0);
   const lastSyncedTimeRef = useRef<number>(lesson.progress.lastPositionSeconds || 0);
   const knownDurationRef = useRef<number>(lesson.progress.videoDurationSeconds || lesson.durationSeconds || 0);
@@ -188,14 +229,50 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [resumedFrom, setResumedFrom] = useState<number | null>(null);
   const [liveTime, setLiveTime] = useState<number>(lesson.progress.lastPositionSeconds || 0);
+  const [durationSec, setDurationSec] = useState<number>(
+    lesson.progress.videoDurationSeconds || lesson.durationSeconds || 0
+  );
   const [playerReady, setPlayerReady] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [hasStarted, setHasStarted] = useState(false);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [isEnded, setIsEnded] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(false);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const isSeekingRef = useRef<boolean>(false);
+
+  const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
+
+  const clearHideTimer = useCallback(() => {
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleControlsHide = useCallback(() => {
+    clearHideTimer();
+    hideTimerRef.current = window.setTimeout(() => {
+      setControlsVisible(false);
+    }, CONTROLS_AUTO_HIDE_MS);
+  }, [clearHideTimer]);
+
+  const revealControlsTemporarily = useCallback(() => {
+    setControlsVisible(true);
+    scheduleControlsHide();
+  }, [scheduleControlsHide]);
+
+  useEffect(() => {
+    return () => clearHideTimer();
+  }, [clearHideTimer]);
 
   useEffect(() => {
     const onFsChange = () => {
       const doc = document as FullscreenDoc;
-      setIsFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
+      setIsNativeFullscreen(Boolean(doc.fullscreenElement || doc.webkitFullscreenElement));
     };
     document.addEventListener('fullscreenchange', onFsChange);
     document.addEventListener('webkitfullscreenchange', onFsChange);
@@ -205,13 +282,23 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     };
   }, []);
 
+  // Lock body scroll in CSS fallback fullscreen mode on iOS
+  useEffect(() => {
+    if (!isPseudoFullscreen) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, [isPseudoFullscreen]);
+
   lessonIdRef.current = lesson.id;
   onDashboardUpdatedRef.current = onDashboardUpdated;
 
   const isGoogleDrive = lesson.youtubeVideoId.startsWith('gdrive:');
   const googleDriveId = isGoogleDrive ? lesson.youtubeVideoId.slice(7) : '';
 
-  // Silent background sync for Drive lessons — every 15s (zero UI re-render lag on iframe)
+  // Silent background sync for Drive lessons — every 15s
   useEffect(() => {
     if (!isGoogleDrive) return;
     setPlayerError(null);
@@ -253,9 +340,7 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
         .then((res) => {
           if (res.dashboard) onDashboardUpdatedRef.current(res.dashboard);
         })
-        .catch(() => {
-          // Silent background sync
-        });
+        .catch(() => {});
     };
 
     const tickTimer = window.setInterval(() => {
@@ -291,7 +376,7 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
         knownDurationRef.current = d;
       }
     } catch {
-      // Ignore if player already destroyed
+      // Player already destroyed
     }
 
     const prev = lastSyncedTimeRef.current;
@@ -339,8 +424,17 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     let sampleInterval: number | null = null;
     let syncInterval: number | null = null;
 
+    clearHideTimer();
+    pendingPlayRef.current = false;
     setPlayerError(null);
     setPlayerReady(false);
+    setHasStarted(false);
+    setIsPlaying(false);
+    setIsBuffering(false);
+    setIsEnded(false);
+    setIsMuted(false);
+    setControlsVisible(false);
+    setPlaybackRate(1);
 
     const startPos = lesson.progress.lastPositionSeconds || 0;
     const dur = lesson.progress.videoDurationSeconds || lesson.durationSeconds || 0;
@@ -348,6 +442,7 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     lastSyncedTimeRef.current = startPos;
     knownDurationRef.current = dur;
     setLiveTime(startPos);
+    setDurationSec(dur);
     setResumedFrom(dur > 0 && startPos >= 5 && startPos < dur - 5 ? startPos : null);
 
     const mountContainer = hostRef.current;
@@ -368,12 +463,14 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
           width: '100%',
           height: '100%',
           playerVars: {
+            controls: 0,
+            disablekb: 1,
+            fs: 0,
             rel: 0,
             modestbranding: 1,
             iv_load_policy: 3,
+            cc_load_policy: 0,
             playsinline: 1,
-            controls: 1,
-            fs: 1,
             origin: window.location.origin,
           },
           events: {
@@ -381,42 +478,75 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
               if (cancelled) return;
               setPlayerReady(true);
               try {
+                const iframe = mountContainer.querySelector('iframe');
+                if (iframe) {
+                  iframe.setAttribute('tabindex', '-1');
+                  iframe.style.pointerEvents = 'none';
+                  iframe.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture');
+                }
                 const realDuration = ev.target.getDuration();
                 if (Number.isFinite(realDuration) && realDuration >= 10) {
                   knownDurationRef.current = realDuration;
+                  setDurationSec(realDuration);
                 }
                 if (startPos >= 5 && knownDurationRef.current > 0 && startPos < knownDurationRef.current - 5) {
                   ev.target.seekTo(startPos, true);
                 }
+                if (pendingPlayRef.current) {
+                  pendingPlayRef.current = false;
+                  ev.target.playVideo();
+                }
               } catch {
-                // ignore seek error
+                // ignore ready error
               }
             },
             onStateChange: (ev) => {
               if (cancelled) return;
               if (ev.data === YT.PlayerState.PLAYING) {
                 isPlayingRef.current = true;
+                setHasStarted(true);
+                setIsPlaying(true);
+                setIsBuffering(false);
+                setIsEnded(false);
                 try {
                   const t = ev.target.getCurrentTime();
+                  const d = ev.target.getDuration();
                   if (Number.isFinite(t)) {
                     lastSampleTimeRef.current = t;
                     lastSyncedTimeRef.current = t;
+                    setLiveTime(t);
+                  }
+                  if (Number.isFinite(d) && d >= 10) {
+                    knownDurationRef.current = d;
+                    setDurationSec(d);
                   }
                 } catch {
                   // ignore
                 }
+                scheduleControlsHide();
+              } else if (ev.data === YT.PlayerState.BUFFERING) {
+                setIsBuffering(true);
               } else if (ev.data === YT.PlayerState.PAUSED) {
                 isPlayingRef.current = false;
+                setIsPlaying(false);
+                setIsBuffering(false);
+                setControlsVisible(true);
+                scheduleControlsHide();
                 void syncYouTubeProgress('pause');
               } else if (ev.data === YT.PlayerState.ENDED) {
                 isPlayingRef.current = false;
+                setIsPlaying(false);
+                setIsBuffering(false);
+                setIsEnded(true);
+                setControlsVisible(false);
+                clearHideTimer();
                 void syncYouTubeProgress('ended');
-              } else {
-                isPlayingRef.current = false;
               }
             },
             onError: (ev) => {
               if (cancelled) return;
+              setIsBuffering(false);
+              setIsPlaying(false);
               if (ev.data === 101 || ev.data === 150) {
                 setPlayerError(
                   'This video cannot be embedded right now. Please contact the academy administrator.'
@@ -424,7 +554,7 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
               } else if (ev.data === 100) {
                 setPlayerError('This lesson video is currently unavailable.');
               } else {
-                setPlayerError('Unable to load this lesson video. Please try again later.');
+                setPlayerError('Unable to load this lesson video. Please try again.');
               }
             },
           },
@@ -445,15 +575,16 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
         const d = player.getDuration();
         if (Number.isFinite(t) && t >= 0) {
           lastSampleTimeRef.current = t;
-          setLiveTime(t);
+          if (!isSeekingRef.current) setLiveTime(t);
         }
         if (Number.isFinite(d) && d >= 10) {
           knownDurationRef.current = d;
+          setDurationSec(d);
         }
       } catch {
         // ignore
       }
-    }, 1000);
+    }, 500);
 
     // Silent server sync every 10s during playback
     syncInterval = window.setInterval(() => {
@@ -477,6 +608,7 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     return () => {
       cancelled = true;
       isPlayingRef.current = false;
+      clearHideTimer();
       if (sampleInterval !== null) window.clearInterval(sampleInterval);
       if (syncInterval !== null) window.clearInterval(syncInterval);
       document.removeEventListener('visibilitychange', handleVisibility);
@@ -500,6 +632,105 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isGoogleDrive, lesson.id, lesson.youtubeVideoId]);
 
+  function handleInitialPlay(e: React.MouseEvent) {
+    e.stopPropagation();
+    setHasStarted(true);
+    setIsEnded(false);
+    setIsBuffering(true);
+    if (playerReady && playerRef.current) {
+      try {
+        playerRef.current.playVideo();
+      } catch {
+        // ignore
+      }
+    } else {
+      pendingPlayRef.current = true;
+    }
+    revealControlsTemporarily();
+  }
+
+  function handleTogglePlayPause(e: React.MouseEvent) {
+    e.stopPropagation();
+    const player = playerRef.current;
+    if (!player) return;
+    try {
+      if (isPlaying) {
+        player.pauseVideo();
+      } else {
+        if (isEnded) {
+          player.seekTo(0, true);
+          setLiveTime(0);
+          setIsEnded(false);
+        }
+        player.playVideo();
+      }
+    } catch {
+      // ignore
+    }
+    revealControlsTemporarily();
+  }
+
+  function handleSeekDelta(e: React.MouseEvent, deltaSeconds: number) {
+    e.stopPropagation();
+    const player = playerRef.current;
+    if (!player) return;
+    try {
+      const current = player.getCurrentTime();
+      const dur = knownDurationRef.current || player.getDuration() || 0;
+      const target = Math.max(0, dur > 0 ? Math.min(dur - 0.5, current + deltaSeconds) : current + deltaSeconds);
+      player.seekTo(target, true);
+      lastSampleTimeRef.current = target;
+      setLiveTime(target);
+    } catch {
+      // ignore
+    }
+    revealControlsTemporarily();
+  }
+
+  function handleSeekBarChange(e: React.ChangeEvent<HTMLInputElement>) {
+    e.stopPropagation();
+    const val = Number(e.target.value);
+    setLiveTime(val);
+    lastSampleTimeRef.current = val;
+    try {
+      playerRef.current?.seekTo(val, true);
+    } catch {
+      // ignore
+    }
+    revealControlsTemporarily();
+  }
+
+  function handleCycleSpeed(e: React.MouseEvent) {
+    e.stopPropagation();
+    const idx = SPEED_OPTIONS.indexOf(playbackRate as (typeof SPEED_OPTIONS)[number]);
+    const next = SPEED_OPTIONS[(idx + 1) % SPEED_OPTIONS.length];
+    setPlaybackRate(next);
+    try {
+      playerRef.current?.setPlaybackRate?.(next);
+    } catch {
+      // ignore
+    }
+    revealControlsTemporarily();
+  }
+
+  function handleToggleMute(e: React.MouseEvent) {
+    e.stopPropagation();
+    const player = playerRef.current;
+    if (!player) return;
+    try {
+      if (isMuted) {
+        player.unMute?.();
+        setIsMuted(false);
+      } else {
+        player.mute?.();
+        setIsMuted(true);
+      }
+    } catch {
+      // ignore
+    }
+    revealControlsTemporarily();
+  }
+
   function handleRestart() {
     const player = playerRef.current;
     if (!player) return;
@@ -509,51 +740,48 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
       lastSyncedTimeRef.current = 0;
       setLiveTime(0);
       setResumedFrom(null);
+      setIsEnded(false);
+      player.playVideo();
     } catch {
       // ignore
     }
+    revealControlsTemporarily();
   }
 
-  function handleSeekDelta(deltaSeconds: number) {
-    const player = playerRef.current;
-    if (!player) return;
-    try {
-      const current = player.getCurrentTime();
-      const dur = knownDurationRef.current || player.getDuration() || 0;
-      const target = Math.max(0, dur > 0 ? Math.min(dur - 1, current + deltaSeconds) : current + deltaSeconds);
-      player.seekTo(target, true);
-      lastSampleTimeRef.current = target;
-      setLiveTime(target);
-    } catch {
-      // ignore
-    }
-  }
-
-  function handleSpeedChange(rate: number) {
-    setPlaybackRate(rate);
-    try {
-      playerRef.current?.setPlaybackRate?.(rate);
-    } catch {
-      // ignore
-    }
-  }
-
-  function toggleFullscreen() {
-    if (isFullscreen) {
+  function toggleFullscreen(e?: React.MouseEvent) {
+    e?.stopPropagation();
+    if (isPseudoFullscreen) {
+      setIsPseudoFullscreen(false);
+    } else if (isNativeFullscreen) {
       exitPlayerFullscreen();
     } else {
-      requestPlayerFullscreen(frameWrapperRef.current);
+      requestPlayerFullscreen(frameWrapperRef.current, () => setIsPseudoFullscreen(true));
+    }
+    if (!isGoogleDrive && hasStarted) {
+      revealControlsTemporarily();
+    }
+  }
+
+  // Tapping the video area toggles controls; when shown they auto-hide after 3 seconds
+  function handleScreenTap() {
+    if (!hasStarted || isEnded || playerError) return;
+    if (controlsVisible) {
+      clearHideTimer();
+      setControlsVisible(false);
+    } else {
+      revealControlsTemporarily();
     }
   }
 
   if (isGoogleDrive) {
     return (
-      <div className="w-full">
+      <div className="w-full" onContextMenu={(e) => e.preventDefault()}>
         <DrivePreviewFrame
           fileId={googleDriveId}
           title={lesson.title}
           frameRef={frameWrapperRef}
-          isFullscreen={isFullscreen}
+          isFullscreen={isNativeFullscreen}
+          isPseudoFullscreen={isPseudoFullscreen}
         />
         <div className="flex items-center justify-between gap-2 px-3 sm:px-1 py-2 bg-[#FAF9FE] sm:bg-transparent border-t border-[#EFEBF7] sm:border-t-0">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#5B5273] min-w-0">
@@ -587,7 +815,7 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
           </div>
           <button
             type="button"
-            onClick={toggleFullscreen}
+            onClick={(e) => toggleFullscreen(e)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#4C1D95] bg-[#F3EFFE] hover:bg-[#EDE9FE] border border-[#DDD6FE] rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
             {isFullscreen ? (
@@ -608,18 +836,209 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
   }
 
   return (
-    <div className="w-full">
+    <div className="w-full select-none" onContextMenu={(e) => e.preventDefault()}>
       <div
         ref={frameWrapperRef}
-        className={`relative w-full bg-[#111114] overflow-hidden transform-gpu ${
-          isFullscreen
-            ? 'h-screen w-screen'
-            : 'h-[62vw] min-h-[250px] max-h-[55svh] sm:h-auto sm:min-h-0 sm:max-h-none sm:aspect-video sm:rounded-xl'
+        onClick={handleScreenTap}
+        onContextMenu={(e) => e.preventDefault()}
+        className={`relative w-full bg-[#0E0A1A] overflow-hidden select-none touch-manipulation transform-gpu ${
+          isPseudoFullscreen
+            ? 'fixed inset-0 z-50 w-screen h-[100dvh]'
+            : isNativeFullscreen
+              ? 'h-screen w-screen'
+              : 'aspect-video sm:rounded-xl'
         }`}
       >
-        <div ref={hostRef} className="absolute inset-0 w-full h-full" />
+        {/* Hardened YouTube iframe — pointer events disabled so Share, Logo, Title & Redirects cannot be clicked */}
+        <div
+          ref={hostRef}
+          className="absolute inset-0 w-full h-full pointer-events-none scale-[1.01]"
+          aria-hidden="true"
+        />
+
+        {/* Transparent security shield prevents long-press/right-click/copying YouTube URL */}
+        <div
+          className="absolute inset-0 z-10 bg-transparent"
+          onContextMenu={(e) => e.preventDefault()}
+          aria-hidden="true"
+        />
+
+        {/* Pre-play poster overlay — hides YouTube title bar & Share icon before playback starts */}
+        {!hasStarted && !playerError && (
+          <div className="absolute inset-0 z-20 bg-[#0E0A1A] flex items-center justify-center">
+            {lesson.thumbnailUrl && (
+              <img
+                src={lesson.thumbnailUrl}
+                alt={lesson.title}
+                draggable={false}
+                className="absolute inset-0 w-full h-full object-cover opacity-90"
+              />
+            )}
+            <div className="absolute inset-0 bg-[#19122B]/30" />
+            <button
+              type="button"
+              onClick={handleInitialPlay}
+              aria-label="Play video"
+              className="relative z-10 w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#4C1D95]/95 hover:bg-[#3B0764] text-white shadow-2xl border-2 border-white/80 flex items-center justify-center transition-transform active:scale-95"
+            >
+              <Play className="w-7 h-7 sm:w-9 sm:h-9 fill-white ml-1" />
+            </button>
+          </div>
+        )}
+
+        {/* Buffering indicator */}
+        {hasStarted && isBuffering && !playerError && !isEnded && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center pointer-events-none">
+            <div className="w-12 h-12 rounded-full bg-black/60 flex items-center justify-center">
+              <Loader2 className="w-6 h-6 text-white animate-spin" />
+            </div>
+          </div>
+        )}
+
+        {/* Dark shield when paused — covers YouTube's "More videos / Watch on YouTube" overlay */}
+        {hasStarted && !isPlaying && !isBuffering && !isEnded && !playerError && (
+          <div className="absolute inset-0 z-[15] bg-[#0E0A1A]/70 pointer-events-none" />
+        )}
+
+        {/* Auto-hiding custom controls overlay (appears ONLY on touch/tap, hides after 3 seconds) */}
+        {hasStarted && !isEnded && !playerError && (
+          <div
+            className={`absolute inset-0 z-30 flex flex-col justify-between transition-opacity duration-200 ${
+              controlsVisible
+                ? 'opacity-100 pointer-events-auto bg-gradient-to-t from-black/85 via-black/25 to-black/45'
+                : 'opacity-0 pointer-events-none'
+            }`}
+          >
+            {/* Top spacer with protected title only (no YouTube links or share button) */}
+            <div className="px-3 sm:px-4 pt-2.5 sm:pt-3 flex items-center justify-between gap-2">
+              <p className="text-xs sm:text-sm font-semibold text-white/95 truncate drop-shadow">
+                {lesson.title}
+              </p>
+            </div>
+
+            {/* Center: Backward 10s, Play/Pause, Forward 10s */}
+            <div className="flex items-center justify-center gap-6 sm:gap-10">
+              <button
+                type="button"
+                onClick={(e) => handleSeekDelta(e, -10)}
+                aria-label="Back 10 seconds"
+                className="w-11 h-11 sm:w-13 sm:h-13 rounded-full bg-black/55 hover:bg-black/75 border border-white/25 text-white flex flex-col items-center justify-center active:scale-95 transition-transform"
+              >
+                <RotateCcw className="w-4 h-4 sm:w-5 sm:h-5" />
+                <span className="text-[9px] font-bold leading-none mt-0.5">10s</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleTogglePlayPause}
+                aria-label={isPlaying ? 'Pause' : 'Play'}
+                className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-[#4C1D95]/95 hover:bg-[#5B21B6] border-2 border-white/80 text-white shadow-xl flex items-center justify-center active:scale-95 transition-transform"
+              >
+                {isPlaying ? (
+                  <Pause className="w-6 h-6 sm:w-7 sm:h-7 fill-white" />
+                ) : (
+                  <Play className="w-6 h-6 sm:w-7 sm:h-7 fill-white ml-0.5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={(e) => handleSeekDelta(e, 10)}
+                aria-label="Forward 10 seconds"
+                className="w-11 h-11 sm:w-13 sm:h-13 rounded-full bg-black/55 hover:bg-black/75 border border-white/25 text-white flex flex-col items-center justify-center active:scale-95 transition-transform"
+              >
+                <RotateCw className="w-4 h-4 sm:w-5 sm:h-5" />
+                <span className="text-[9px] font-bold leading-none mt-0.5">10s</span>
+              </button>
+            </div>
+
+            {/* Bottom bar: Seek bar + time + speed + mute + fullscreen */}
+            <div
+              className="px-3 sm:px-4 pb-2.5 sm:pb-3 space-y-1.5"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <input
+                type="range"
+                aria-label="Seek video"
+                min={0}
+                max={durationSec > 0 ? durationSec : 100}
+                step={1}
+                value={Math.min(liveTime, durationSec > 0 ? durationSec : 100)}
+                onMouseDown={() => {
+                  isSeekingRef.current = true;
+                }}
+                onMouseUp={() => {
+                  isSeekingRef.current = false;
+                }}
+                onTouchStart={() => {
+                  isSeekingRef.current = true;
+                }}
+                onTouchEnd={() => {
+                  isSeekingRef.current = false;
+                }}
+                onChange={handleSeekBarChange}
+                className="w-full h-1.5 accent-[#A78BFA] cursor-pointer"
+              />
+              <div className="flex items-center justify-between gap-2 text-white">
+                <div className="flex items-center gap-2 text-[11px] sm:text-xs font-mono tabular-nums">
+                  <span>{formatDuration(liveTime)}</span>
+                  <span className="text-white/50">/</span>
+                  <span className="text-white/80">{durationSec > 0 ? formatDuration(durationSec) : '0:00'}</span>
+                </div>
+
+                <div className="flex items-center gap-1.5 sm:gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCycleSpeed}
+                    aria-label="Playback speed"
+                    className="px-2 py-1 rounded-md bg-white/15 hover:bg-white/25 text-[11px] font-mono font-semibold text-white whitespace-nowrap"
+                  >
+                    {playbackRate}×
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleToggleMute}
+                    aria-label={isMuted ? 'Unmute' : 'Mute'}
+                    className="p-1.5 rounded-md bg-white/15 hover:bg-white/25 text-white"
+                  >
+                    {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => toggleFullscreen(e)}
+                    aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                    className="p-1.5 rounded-md bg-white/15 hover:bg-white/25 text-white"
+                  >
+                    {isFullscreen ? (
+                      <Minimize2 className="w-4 h-4" />
+                    ) : (
+                      <Maximize2 className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* End-screen shield — completely blocks YouTube related videos & redirect links */}
+        {isEnded && !playerError && (
+          <div className="absolute inset-0 z-30 bg-[#19122B]/95 text-white flex flex-col items-center justify-center p-6 text-center gap-3">
+            <CheckCircle2 className="w-10 h-10 text-[#4ADE80]" />
+            <h3 className="text-base sm:text-lg font-bold">Lesson Finished</h3>
+            <button
+              type="button"
+              onClick={handleRestart}
+              className="mt-1 inline-flex items-center gap-2 px-5 py-2.5 bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold rounded-lg"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>Watch Again</span>
+            </button>
+          </div>
+        )}
+
         {playerError && (
-          <div className="absolute inset-0 bg-[#19122B]/95 text-white flex flex-col items-center justify-center p-6 text-center">
+          <div className="absolute inset-0 z-40 bg-[#19122B]/95 text-white flex flex-col items-center justify-center p-6 text-center">
             <AlertTriangle className="w-10 h-10 text-[#FCD34D] mb-3" />
             <h3 className="text-base font-semibold">Video Playback Unavailable</h3>
             <p className="text-sm text-[#E5E0F2] mt-2 max-w-md leading-relaxed">{playerError}</p>
@@ -627,100 +1046,42 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
         )}
       </div>
 
-      {/* Compact single-row controls toolbar (Back 10s, Forward 10s, Speed, Full Screen) */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 sm:px-1 py-2 bg-[#FAF9FE] sm:bg-transparent border-t border-[#EFEBF7] sm:border-t-0">
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => handleSeekDelta(-10)}
-            disabled={!playerReady}
-            aria-label="Back 10 seconds"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#19122B] bg-white hover:bg-[#F5F2FF] disabled:opacity-40 border border-[#DCD5EC] rounded-lg whitespace-nowrap shrink-0"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>10s</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSeekDelta(10)}
-            disabled={!playerReady}
-            aria-label="Forward 10 seconds"
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#19122B] bg-white hover:bg-[#F5F2FF] disabled:opacity-40 border border-[#DCD5EC] rounded-lg whitespace-nowrap shrink-0"
-          >
-            <span>10s</span>
-            <RotateCw className="w-3.5 h-3.5" />
-          </button>
-          <select
-            aria-label="Playback speed"
-            value={playbackRate}
-            disabled={!playerReady}
-            onChange={(e) => handleSpeedChange(Number(e.target.value))}
-            className="px-2 py-1.5 text-xs font-mono font-semibold text-[#4C1D95] bg-white border border-[#DCD5EC] rounded-lg disabled:opacity-40 cursor-pointer"
-          >
-            <option value={0.75}>0.75×</option>
-            <option value={1}>1×</option>
-            <option value={1.25}>1.25×</option>
-            <option value={1.5}>1.5×</option>
-            <option value={2}>2×</option>
-          </select>
-        </div>
-
-        <button
-          type="button"
-          onClick={toggleFullscreen}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#4C1D95] bg-[#F3EFFE] hover:bg-[#EDE9FE] border border-[#DDD6FE] rounded-lg transition-colors whitespace-nowrap shrink-0"
-        >
-          {isFullscreen ? (
-            <>
-              <Minimize2 className="w-3.5 h-3.5" />
-              <span>Exit Full</span>
-            </>
-          ) : (
-            <>
-              <Maximize2 className="w-3.5 h-3.5" />
-              <span>Full Screen</span>
-            </>
-          )}
-        </button>
-      </div>
-
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#5B5273] px-3 sm:px-1 pb-2 sm:pb-0">
-        {knownDurationRef.current > 0 && (
-          <span className="font-mono tabular-nums text-[#19122B] font-medium">
-            {formatDuration(liveTime)} / {formatDuration(knownDurationRef.current)}
-          </span>
-        )}
-        <span aria-hidden="true">·</span>
-        <span className="font-mono tabular-nums text-[#4C1D95] font-semibold">
-          {lesson.progress.watchedPercentage.toFixed(
-            Number.isInteger(lesson.progress.watchedPercentage) ? 0 : 1
-          )}
-          % watched
-        </span>
-        {lesson.progress.isCompleted && (
-          <>
-            <span aria-hidden="true">·</span>
-            <span className="inline-flex items-center gap-1 text-[#15803D] font-semibold">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              Completed
+      {/* Minimal status line only (NO permanent forward/pause/backward buttons below the video) */}
+      {(durationSec > 0 || lesson.progress.isCompleted || (resumedFrom !== null && playerReady)) && (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#5B5273] px-3 sm:px-1 py-2">
+          {durationSec > 0 && (
+            <span className="font-mono tabular-nums text-[#19122B] font-medium">
+              {formatDuration(durationSec)}
             </span>
-          </>
-        )}
-        {resumedFrom !== null && playerReady && (
-          <>
-            <span aria-hidden="true">·</span>
-            <span className="text-[#5B21B6]">Resumed from {formatDuration(resumedFrom)}</span>
-            <button
-              type="button"
-              onClick={handleRestart}
-              className="inline-flex items-center gap-1 text-[#4C1D95] hover:underline font-medium ml-1"
-            >
-              <RotateCcw className="w-3 h-3" />
-              Restart
-            </button>
-          </>
-        )}
-      </div>
+          )}
+          {durationSec > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums text-[#4C1D95] font-semibold">
+                {lesson.progress.watchedPercentage.toFixed(
+                  Number.isInteger(lesson.progress.watchedPercentage) ? 0 : 1
+                )}
+                % watched
+              </span>
+            </>
+          )}
+          {lesson.progress.isCompleted && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1 text-[#15803D] font-semibold">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Completed
+              </span>
+            </>
+          )}
+          {resumedFrom !== null && !hasStarted && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-[#5B21B6]">Resume at {formatDuration(resumedFrom)}</span>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }
