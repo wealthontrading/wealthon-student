@@ -1,0 +1,13 @@
+{
+  "error": {
+    "code": 403,
+    "message": "This file cannot be downloaded by the user.",
+    "errors": [
+      {
+        "message": "This file cannot be downloaded by the user.",
+        "domain": "global",
+        "reason": "cannotDownloadFile"
+      }
+    ]
+  }
+}

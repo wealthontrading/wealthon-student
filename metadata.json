@@ -1,0 +1,6 @@
+{
+  "name": "WealthOn Trading Academy",
+  "description": "Online recorded trading course student portal and admin LMS for WealthOn Trading Academy featuring student approval workflows, embedded YouTube video lessons, and automatic watch progress tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

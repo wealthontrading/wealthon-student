@@ -1,0 +1,1260 @@
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { createServer as createViteServer } from 'vite';
+import {
+  generateSessionToken,
+  hashPassword,
+  hashToken,
+  isValidEmail,
+  isValidMobile,
+  parseBearerToken,
+  verifyPassword,
+} from './src/server/auth.js';
+import { db, getAcademySettings, initDatabase, UPLOADS_DIR } from './src/server/db.js';
+import {
+  buildStudentDashboard,
+  getAdminModules,
+  getAdminStats,
+  getAdminStudentDetail,
+  getAdminStudentsList,
+  mapStudentProfile,
+} from './src/server/progress.js';
+import { defaultYouTubeThumbnail, isSafeMediaUrl, parseVideoSource } from './src/server/youtube.js';
+
+initDatabase();
+
+const app = express();
+const PORT = 3000;
+const SEGMENT_SECONDS = 5;
+
+app.disable('x-powered-by');
+app.use(express.json({ limit: '4mb' }));
+
+// Security response headers (keep framing allowed for AI Studio preview iframe)
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Serve uploaded lesson thumbnails safely with path confinement
+app.get('/uploads/thumbnails/:filename', (req: Request, res: Response) => {
+  const filename = path.basename(String(req.params.filename || ''));
+  if (!/^[a-zA-Z0-9_-]+\.(png|jpg|jpeg|webp)$/i.test(filename)) {
+    res.status(400).json({ error: 'Invalid filename' });
+    return;
+  }
+  const resolved = path.resolve(UPLOADS_DIR, filename);
+  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) {
+    res.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+  if (!fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'Not found' });
+    return;
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.sendFile(resolved);
+});
+
+interface AuthenticatedRequest extends Request {
+  sessionUser?: {
+    userType: 'student' | 'admin';
+    userId: number;
+    tokenHash: string;
+  };
+}
+
+function lookupSession(req: Request): AuthenticatedRequest['sessionUser'] | null {
+  const raw = parseBearerToken(req.headers.authorization);
+  if (!raw) return null;
+  const tokenHash = hashToken(raw);
+  const row = db
+    .prepare('SELECT user_type, user_id, expires_at FROM sessions WHERE token_hash = ?')
+    .get(tokenHash) as { user_type: 'student' | 'admin'; user_id: number; expires_at: string } | undefined;
+  if (!row) return null;
+  if (new Date(row.expires_at).getTime() <= Date.now()) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
+    return null;
+  }
+  return { userType: row.user_type, userId: row.user_id, tokenHash };
+}
+
+function requireStudent(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const session = lookupSession(req);
+  if (!session || session.userType !== 'student') {
+    res.status(401).json({ error: 'Student authentication required.' });
+    return;
+  }
+  const student = db
+    .prepare('SELECT approval_status, is_active FROM students WHERE id = ?')
+    .get(session.userId) as { approval_status: string; is_active: number } | undefined;
+  if (!student) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(session.tokenHash);
+    res.status(401).json({ error: 'Account not found.' });
+    return;
+  }
+  if (student.approval_status !== 'approved') {
+    res.status(403).json({
+      error:
+        student.approval_status === 'pending'
+          ? 'Your account is pending admin approval.'
+          : 'Your account registration was rejected.',
+    });
+    return;
+  }
+  if (student.is_active !== 1) {
+    res.status(403).json({ error: 'Your account has been deactivated. Contact the academy administrator.' });
+    return;
+  }
+  req.sessionUser = session;
+  next();
+}
+
+function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const session = lookupSession(req);
+  if (!session || session.userType !== 'admin') {
+    res.status(401).json({ error: 'Admin authentication required.' });
+    return;
+  }
+  const admin = db.prepare('SELECT id FROM admin_accounts WHERE id = ?').get(session.userId) as
+    | { id: number }
+    | undefined;
+  if (!admin) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(session.tokenHash);
+    res.status(401).json({ error: 'Admin session expired.' });
+    return;
+  }
+  req.sessionUser = session;
+  next();
+}
+
+function parsePositiveInt(val: unknown): number | null {
+  const n = Number(val);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  return n;
+}
+
+// ==========================================
+// PUBLIC ROUTES
+// ==========================================
+
+app.get('/api/public/overview', (_req: Request, res: Response) => {
+  const academy = getAcademySettings();
+  const modules = db
+    .prepare(
+      'SELECT id, title, description, sort_order FROM modules WHERE is_published = 1 ORDER BY sort_order ASC, id ASC'
+    )
+    .all() as unknown as Array<{ id: number; title: string; description: string; sort_order: number }>;
+
+  const lessons = db
+    .prepare(
+      `SELECT l.module_id, l.title
+       FROM lessons l
+       INNER JOIN modules m ON m.id = l.module_id
+       WHERE m.is_published = 1 AND l.is_published = 1
+       ORDER BY l.sort_order ASC, l.id ASC`
+    )
+    .all() as unknown as Array<{ module_id: number; title: string }>;
+
+  const lessonsByMod = new Map<number, string[]>();
+  for (const l of lessons) {
+    const arr = lessonsByMod.get(l.module_id) ?? [];
+    arr.push(l.title);
+    lessonsByMod.set(l.module_id, arr);
+  }
+
+  res.json({
+    academy,
+    totalModules: modules.length,
+    totalLessons: lessons.length,
+    modules: modules.map((m) => ({
+      id: m.id,
+      title: m.title,
+      description: m.description,
+      sortOrder: m.sort_order,
+      lessonCount: (lessonsByMod.get(m.id) ?? []).length,
+      lessonTitles: lessonsByMod.get(m.id) ?? [],
+    })),
+  });
+});
+
+// ==========================================
+// AUTH ROUTES (STUDENT & ADMIN)
+// ==========================================
+
+app.post('/api/auth/student/register', (req: Request, res: Response) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const mobile = typeof req.body?.mobile === 'string' ? req.body.mobile.trim() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (name.length < 2 || name.length > 100) {
+    res.status(400).json({ error: 'Please enter your full name (2 to 100 characters).' });
+    return;
+  }
+  if (!isValidEmail(email)) {
+    res.status(400).json({ error: 'Please enter a valid email address.' });
+    return;
+  }
+  if (!isValidMobile(mobile)) {
+    res.status(400).json({ error: 'Please enter a valid mobile number (7 to 15 digits).' });
+    return;
+  }
+  if (password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'Password must be at least 6 characters long.' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT id FROM students WHERE LOWER(email) = ?').get(email) as
+    | { id: number }
+    | undefined;
+  if (existing) {
+    res.status(409).json({ error: 'An account with this email address is already registered.' });
+    return;
+  }
+
+  const { hash, salt } = hashPassword(password);
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO students (name, email, mobile, password_hash, password_salt, approval_status, is_active, created_at)
+     VALUES (?, ?, ?, ?, ?, 'pending', 1, ?)`
+  ).run(name, email, mobile, hash, salt, now);
+
+  res.status(201).json({
+    message:
+      'Registration submitted successfully. Your account status is Pending Approval. You can log in once the academy administrator approves your request.',
+    approvalStatus: 'pending',
+  });
+});
+
+app.post('/api/auth/student/login', (req: Request, res: Response) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!email || !password) {
+    res.status(400).json({ error: 'Please enter both your email address and password.' });
+    return;
+  }
+
+  const student = db
+    .prepare(
+      `SELECT id, name, email, mobile, password_hash, password_salt, approval_status, plan_tier, is_active, created_at, last_login_at
+       FROM students WHERE LOWER(email) = ?`
+    )
+    .get(email) as
+    | {
+        id: number;
+        name: string;
+        email: string;
+        mobile: string;
+        password_hash: string;
+        password_salt: string;
+        approval_status: 'pending' | 'approved' | 'rejected';
+        plan_tier: 'basic' | 'premium';
+        is_active: number;
+        created_at: string;
+        last_login_at: string | null;
+      }
+    | undefined;
+
+  if (!student || !verifyPassword(password, student.password_hash, student.password_salt)) {
+    res.status(401).json({ error: 'Invalid email address or password.' });
+    return;
+  }
+
+  if (student.approval_status === 'pending') {
+    res.status(403).json({
+      error:
+        'Your account is Pending Approval. Please wait for the WealthOn Trading Academy administrator to approve your registration.',
+      code: 'PENDING_APPROVAL',
+    });
+    return;
+  }
+
+  if (student.approval_status === 'rejected') {
+    res.status(403).json({
+      error: 'Your registration request was declined. Please contact the academy for assistance.',
+      code: 'REJECTED',
+    });
+    return;
+  }
+
+  if (student.is_active !== 1) {
+    res.status(403).json({
+      error: 'Your student account is currently deactivated. Please contact the academy administrator.',
+      code: 'DEACTIVATED',
+    });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  db.prepare('UPDATE students SET last_login_at = ? WHERE id = ?').run(now, student.id);
+
+  const { rawToken, tokenHash, expiresAt } = generateSessionToken();
+  db.prepare(
+    "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at) VALUES (?, 'student', ?, ?, ?)"
+  ).run(tokenHash, student.id, now, expiresAt);
+
+  res.json({
+    token: rawToken,
+    role: 'student',
+    student: mapStudentProfile({ ...student, last_login_at: now }),
+  });
+});
+
+app.post('/api/auth/forgot-password', (req: Request, res: Response) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!isValidEmail(email)) {
+    res.status(400).json({ error: 'Please enter a valid email address.' });
+    return;
+  }
+
+  const student = db.prepare('SELECT id, email FROM students WHERE LOWER(email) = ?').get(email) as
+    | { id: number; email: string }
+    | undefined;
+
+  if (student) {
+    const existingOpen = db
+      .prepare("SELECT id FROM password_reset_requests WHERE student_id = ? AND status = 'open'")
+      .get(student.id) as { id: number } | undefined;
+    if (!existingOpen) {
+      db.prepare(
+        "INSERT INTO password_reset_requests (student_id, email, status, requested_at) VALUES (?, ?, 'open', ?)"
+      ).run(student.id, student.email, new Date().toISOString());
+    }
+  }
+
+  res.json({
+    message:
+      'If an account matches that email address, a password reset request has been sent to the academy administrator.',
+  });
+});
+
+app.get('/api/auth/admin/status', (_req: Request, res: Response) => {
+  const countRow = db.prepare('SELECT COUNT(*) AS count FROM admin_accounts').get() as { count: number };
+  res.json({
+    setupRequired: countRow.count === 0,
+    suggestedAdminId: (process.env.ADMIN_ID || 'Wealthonadmin').trim(),
+  });
+});
+
+app.post('/api/auth/admin/setup', (req: Request, res: Response) => {
+  const adminId = typeof req.body?.adminId === 'string' ? req.body.adminId.trim() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (adminId.length < 4 || adminId.length > 64) {
+    res.status(400).json({ error: 'Admin ID must be between 4 and 64 characters.' });
+    return;
+  }
+  if (password.length < 8 || password.length > 128) {
+    res.status(400).json({ error: 'Admin password must be at least 8 characters long.' });
+    return;
+  }
+
+  const existingCount = db.prepare('SELECT COUNT(*) AS count FROM admin_accounts').get() as { count: number };
+  if (existingCount.count > 0) {
+    res.status(409).json({ error: 'Admin account is already configured. Please sign in.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const { hash, salt } = hashPassword(password);
+  const result = db
+    .prepare(
+      'INSERT INTO admin_accounts (admin_id, password_hash, password_salt, updated_at) VALUES (?, ?, ?, ?)'
+    )
+    .run(adminId, hash, salt, now);
+
+  const userId = Number(result.lastInsertRowid);
+  const { rawToken, tokenHash, expiresAt } = generateSessionToken();
+  db.prepare(
+    "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at) VALUES (?, 'admin', ?, ?, ?)"
+  ).run(tokenHash, userId, now, expiresAt);
+
+  res.status(201).json({
+    token: rawToken,
+    role: 'admin',
+    admin: { id: userId, adminId, updatedAt: now },
+  });
+});
+
+app.post('/api/auth/admin/login', (req: Request, res: Response) => {
+  const adminId = typeof req.body?.adminId === 'string' ? req.body.adminId.trim() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!adminId || !password) {
+    res.status(400).json({ error: 'Please enter both Admin ID and password.' });
+    return;
+  }
+
+  const admin = db
+    .prepare(
+      'SELECT id, admin_id, password_hash, password_salt, updated_at FROM admin_accounts WHERE LOWER(admin_id) = LOWER(?)'
+    )
+    .get(adminId) as
+    | { id: number; admin_id: string; password_hash: string; password_salt: string; updated_at: string }
+    | undefined;
+
+  if (!admin || !verifyPassword(password, admin.password_hash, admin.password_salt)) {
+    res.status(401).json({ error: 'Invalid Admin ID or password.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const { rawToken, tokenHash, expiresAt } = generateSessionToken();
+  db.prepare(
+    "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at) VALUES (?, 'admin', ?, ?, ?)"
+  ).run(tokenHash, admin.id, now, expiresAt);
+
+  res.json({
+    token: rawToken,
+    role: 'admin',
+    admin: { id: admin.id, adminId: admin.admin_id, updatedAt: admin.updated_at },
+  });
+});
+
+app.post('/api/auth/logout', (req: Request, res: Response) => {
+  const raw = parseBearerToken(req.headers.authorization);
+  if (raw) {
+    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(raw));
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', (req: Request, res: Response) => {
+  const session = lookupSession(req);
+  if (!session) {
+    res.status(401).json({ error: 'Not authenticated' });
+    return;
+  }
+
+  if (session.userType === 'admin') {
+    const admin = db
+      .prepare('SELECT id, admin_id, updated_at FROM admin_accounts WHERE id = ?')
+      .get(session.userId) as { id: number; admin_id: string; updated_at: string } | undefined;
+    if (!admin) {
+      res.status(401).json({ error: 'Not authenticated' });
+      return;
+    }
+    res.json({ role: 'admin', admin: { id: admin.id, adminId: admin.admin_id, updatedAt: admin.updated_at } });
+    return;
+  }
+
+  const student = db
+    .prepare(
+      'SELECT id, name, email, mobile, approval_status, plan_tier, is_active, created_at, last_login_at FROM students WHERE id = ?'
+    )
+    .get(session.userId) as
+    | {
+        id: number;
+        name: string;
+        email: string;
+        mobile: string;
+        approval_status: 'pending' | 'approved' | 'rejected';
+        plan_tier: 'basic' | 'premium';
+        is_active: number;
+        created_at: string;
+        last_login_at: string | null;
+      }
+    | undefined;
+
+  if (!student || student.approval_status !== 'approved' || student.is_active !== 1) {
+    res.status(401).json({ error: 'Session no longer active' });
+    return;
+  }
+
+  res.json({ role: 'student', student: mapStudentProfile(student) });
+});
+
+// ==========================================
+// STUDENT PROTECTED ROUTES
+// ==========================================
+
+app.get('/api/student/dashboard', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const dashboard = buildStudentDashboard(req.sessionUser!.userId);
+  if (!dashboard) {
+    res.status(404).json({ error: 'Student profile not found.' });
+    return;
+  }
+  res.json(dashboard);
+});
+
+app.put('/api/student/profile', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const mobile = typeof req.body?.mobile === 'string' ? req.body.mobile.trim() : '';
+
+  if (name.length < 2 || name.length > 100) {
+    res.status(400).json({ error: 'Please enter a valid full name.' });
+    return;
+  }
+  if (!isValidMobile(mobile)) {
+    res.status(400).json({ error: 'Please enter a valid mobile number.' });
+    return;
+  }
+
+  db.prepare('UPDATE students SET name = ?, mobile = ? WHERE id = ?').run(
+    name,
+    mobile,
+    req.sessionUser!.userId
+  );
+
+  const row = db
+    .prepare(
+      'SELECT id, name, email, mobile, approval_status, plan_tier, is_active, created_at, last_login_at FROM students WHERE id = ?'
+    )
+    .get(req.sessionUser!.userId) as unknown as Parameters<typeof mapStudentProfile>[0];
+
+  res.json({ student: mapStudentProfile(row) });
+});
+
+app.post('/api/student/change-password', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+
+  if (!currentPassword || newPassword.length < 6 || newPassword.length > 128) {
+    res.status(400).json({ error: 'New password must be at least 6 characters long.' });
+    return;
+  }
+
+  const row = db
+    .prepare('SELECT password_hash, password_salt FROM students WHERE id = ?')
+    .get(req.sessionUser!.userId) as { password_hash: string; password_salt: string } | undefined;
+
+  if (!row || !verifyPassword(currentPassword, row.password_hash, row.password_salt)) {
+    res.status(401).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+
+  const { hash, salt } = hashPassword(newPassword);
+  db.prepare('UPDATE students SET password_hash = ?, password_salt = ? WHERE id = ?').run(
+    hash,
+    salt,
+    req.sessionUser!.userId
+  );
+
+  res.json({ message: 'Your password has been updated successfully.' });
+});
+
+// Automatic server-authoritative video progress tracking
+app.post(
+  '/api/student/lessons/:lessonId/progress',
+  requireStudent,
+  (req: AuthenticatedRequest, res: Response) => {
+    const studentId = req.sessionUser!.userId;
+    const lessonId = parsePositiveInt(req.params.lessonId);
+    if (!lessonId) {
+      res.status(400).json({ error: 'Invalid lesson ID.' });
+      return;
+    }
+
+    const lesson = db
+      .prepare(
+        `SELECT l.id, l.duration_seconds
+         FROM lessons l
+         INNER JOIN modules m ON m.id = l.module_id
+         WHERE l.id = ? AND m.is_published = 1 AND l.is_published = 1`
+      )
+      .get(lessonId) as { id: number; duration_seconds: number } | undefined;
+
+    if (!lesson) {
+      res.status(404).json({ error: 'Lesson not found.' });
+      return;
+    }
+
+    const rawCurrentTime = Number(req.body?.currentTimeSeconds);
+    const rawPrevTime = Number(req.body?.previousTimeSeconds);
+    const rawDuration = Number(req.body?.durationSeconds);
+    const event = typeof req.body?.event === 'string' ? req.body.event : 'tick';
+
+    if (!Number.isFinite(rawCurrentTime) || rawCurrentTime < 0) {
+      res.status(400).json({ error: 'Invalid playback timestamp.' });
+      return;
+    }
+
+    const effectiveDuration =
+      Number.isFinite(rawDuration) && rawDuration >= 10 && rawDuration <= 36000
+        ? Math.round(rawDuration)
+        : lesson.duration_seconds;
+
+    // Keep the stored lesson duration accurate once the real YouTube player reports it
+    if (
+      Number.isFinite(rawDuration) &&
+      rawDuration >= 10 &&
+      rawDuration <= 36000 &&
+      Math.abs(Math.round(rawDuration) - lesson.duration_seconds) >= 3
+    ) {
+      db.prepare('UPDATE lessons SET duration_seconds = ? WHERE id = ?').run(
+        Math.round(rawDuration),
+        lessonId
+      );
+    }
+
+    const clampedPos = Math.min(effectiveDuration, Math.max(0, rawCurrentTime));
+    const existing = db
+      .prepare(
+        `SELECT last_position_seconds, max_watched_seconds, watched_seconds_total,
+                video_duration_seconds, watched_percentage, is_completed
+         FROM lesson_progress WHERE student_id = ? AND lesson_id = ?`
+      )
+      .get(studentId, lessonId) as
+      | {
+          last_position_seconds: number;
+          max_watched_seconds: number;
+          watched_seconds_total: number;
+          video_duration_seconds: number;
+          watched_percentage: number;
+          is_completed: number;
+        }
+      | undefined;
+
+    const now = new Date().toISOString();
+
+    // Only credit watched 5-second segments for realistic forward playback deltas when duration is known
+    const segCountRowPre = db
+      .prepare('SELECT COUNT(*) AS count FROM watch_segments WHERE student_id = ? AND lesson_id = ?')
+      .get(studentId, lessonId) as { count: number };
+
+    let computedPct = 0;
+    let coveredSeconds = segCountRowPre.count * SEGMENT_SECONDS;
+
+    if (effectiveDuration >= 10) {
+      if (event === 'tick' || event === 'pause' || event === 'ended') {
+        const insertSeg = db.prepare(
+          'INSERT OR IGNORE INTO watch_segments (student_id, lesson_id, segment_index) VALUES (?, ?, ?)'
+        );
+        const maxSegIndex = Math.max(0, Math.floor((effectiveDuration - 0.1) / SEGMENT_SECONDS));
+
+        if (Number.isFinite(rawPrevTime) && rawPrevTime >= 0) {
+          const delta = clampedPos - rawPrevTime;
+          if (delta >= 0 && delta <= 30) {
+            const startSeg = Math.max(0, Math.min(maxSegIndex, Math.floor(rawPrevTime / SEGMENT_SECONDS)));
+            const endSeg = Math.max(0, Math.min(maxSegIndex, Math.floor(clampedPos / SEGMENT_SECONDS)));
+            for (let seg = startSeg; seg <= endSeg; seg += 1) {
+              insertSeg.run(studentId, lessonId, seg);
+            }
+          } else {
+            const curSeg = Math.max(0, Math.min(maxSegIndex, Math.floor(clampedPos / SEGMENT_SECONDS)));
+            if (Math.abs(clampedPos - (existing?.last_position_seconds ?? 0)) <= 30) {
+              insertSeg.run(studentId, lessonId, curSeg);
+            }
+          }
+        }
+      }
+
+      const segCountRow = db
+        .prepare('SELECT COUNT(*) AS count FROM watch_segments WHERE student_id = ? AND lesson_id = ?')
+        .get(studentId, lessonId) as { count: number };
+
+      const totalPossibleSegments = Math.max(1, Math.ceil(effectiveDuration / SEGMENT_SECONDS));
+      coveredSeconds = Math.min(effectiveDuration, segCountRow.count * SEGMENT_SECONDS);
+      computedPct = Math.min(100, Math.round((segCountRow.count / totalPossibleSegments) * 1000) / 10);
+
+      if (event === 'ended' && computedPct >= 90) {
+        computedPct = 100;
+      }
+    }
+
+    const persistedPct = Math.max(existing?.watched_percentage ?? 0, computedPct);
+    const isCompleted = existing?.is_completed === 1 || persistedPct >= 90 ? 1 : 0;
+    const maxWatched = Math.max(existing?.max_watched_seconds ?? 0, clampedPos);
+
+    if (existing) {
+      db.prepare(
+        `UPDATE lesson_progress
+         SET last_position_seconds = ?,
+             max_watched_seconds = ?,
+             watched_seconds_total = ?,
+             video_duration_seconds = ?,
+             watched_percentage = ?,
+             is_completed = ?,
+             last_watched_at = ?
+         WHERE student_id = ? AND lesson_id = ?`
+      ).run(
+        clampedPos,
+        maxWatched,
+        Math.max(existing.watched_seconds_total, coveredSeconds),
+        effectiveDuration,
+        persistedPct,
+        isCompleted,
+        now,
+        studentId,
+        lessonId
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO lesson_progress
+          (student_id, lesson_id, last_position_seconds, max_watched_seconds, watched_seconds_total, video_duration_seconds, watched_percentage, is_completed, last_watched_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(studentId, lessonId, clampedPos, maxWatched, coveredSeconds, effectiveDuration, persistedPct, isCompleted, now);
+    }
+
+    const dashboard = buildStudentDashboard(studentId);
+    res.json({
+      lessonProgress: {
+        lessonId,
+        lastPositionSeconds: clampedPos,
+        watchedSecondsTotal: Math.max(existing?.watched_seconds_total ?? 0, coveredSeconds),
+        videoDurationSeconds: effectiveDuration,
+        watchedPercentage: persistedPct,
+        isCompleted: isCompleted === 1,
+        lastWatchedAt: now,
+      },
+      dashboard,
+    });
+  }
+);
+
+// ==========================================
+// ADMIN PROTECTED ROUTES
+// ==========================================
+
+app.get('/api/admin/overview', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({
+    stats: getAdminStats(),
+    academy: getAcademySettings(),
+  });
+});
+
+app.get('/api/admin/students', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const search = typeof req.query.search === 'string' ? req.query.search : '';
+  const status = typeof req.query.status === 'string' ? req.query.status : 'all';
+  res.json({ students: getAdminStudentsList(search, status) });
+});
+
+app.get('/api/admin/students/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid student ID.' });
+    return;
+  }
+  const detail = getAdminStudentDetail(id);
+  if (!detail) {
+    res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+  res.json(detail);
+});
+
+app.patch('/api/admin/students/:id/status', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid student ID.' });
+    return;
+  }
+
+  const approvalStatus = req.body?.approvalStatus;
+  const planTier = req.body?.planTier;
+  const isActive = req.body?.isActive;
+
+  const existing = db.prepare('SELECT id FROM students WHERE id = ?').get(id) as { id: number } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+
+  if (approvalStatus === 'pending' || approvalStatus === 'approved' || approvalStatus === 'rejected') {
+    db.prepare('UPDATE students SET approval_status = ? WHERE id = ?').run(approvalStatus, id);
+    if (approvalStatus !== 'approved') {
+      db.prepare("DELETE FROM sessions WHERE user_type = 'student' AND user_id = ?").run(id);
+    }
+  }
+
+  if (planTier === 'basic' || planTier === 'premium') {
+    db.prepare('UPDATE students SET plan_tier = ? WHERE id = ?').run(planTier, id);
+  }
+
+  if (typeof isActive === 'boolean') {
+    db.prepare('UPDATE students SET is_active = ? WHERE id = ?').run(isActive ? 1 : 0, id);
+    if (!isActive) {
+      db.prepare("DELETE FROM sessions WHERE user_type = 'student' AND user_id = ?").run(id);
+    }
+  }
+
+  res.json({ student: getAdminStudentDetail(id) });
+});
+
+app.post('/api/admin/students/:id/reset-password', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  if (!id) {
+    res.status(400).json({ error: 'Invalid student ID.' });
+    return;
+  }
+  if (newPassword.length < 6 || newPassword.length > 128) {
+    res.status(400).json({ error: 'Temporary password must be at least 6 characters long.' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT id FROM students WHERE id = ?').get(id) as { id: number } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+
+  const { hash, salt } = hashPassword(newPassword);
+  const now = new Date().toISOString();
+  db.prepare('UPDATE students SET password_hash = ?, password_salt = ? WHERE id = ?').run(hash, salt, id);
+  db.prepare("UPDATE password_reset_requests SET status = 'resolved', resolved_at = ? WHERE student_id = ? AND status = 'open'").run(
+    now,
+    id
+  );
+  db.prepare("DELETE FROM sessions WHERE user_type = 'student' AND user_id = ?").run(id);
+
+  res.json({ message: 'Student password reset successfully. All previous sessions have been signed out.' });
+});
+
+app.delete('/api/admin/students/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid student ID.' });
+    return;
+  }
+  db.prepare("DELETE FROM sessions WHERE user_type = 'student' AND user_id = ?").run(id);
+  const result = db.prepare('DELETE FROM students WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+// Course Management — Modules & Lessons
+app.get('/api/admin/course', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ modules: getAdminModules() });
+});
+
+app.post('/api/admin/modules', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+  const isPublished = req.body?.isPublished !== false;
+
+  if (title.length < 2 || title.length > 160) {
+    res.status(400).json({ error: 'Module title must be 2 to 160 characters.' });
+    return;
+  }
+
+  const maxOrderRow = db.prepare('SELECT MAX(sort_order) AS max_order FROM modules').get() as {
+    max_order: number | null;
+  };
+  const sortOrder = Number.isInteger(Number(req.body?.sortOrder)) && Number(req.body?.sortOrder) > 0
+    ? Number(req.body.sortOrder)
+    : (maxOrderRow.max_order ?? 0) + 1;
+
+  const now = new Date().toISOString();
+  const result = db
+    .prepare(
+      'INSERT INTO modules (title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+    )
+    .run(title, description.slice(0, 800), sortOrder, isPublished ? 1 : 0, now, now);
+
+  res.status(201).json({ id: Number(result.lastInsertRowid), modules: getAdminModules() });
+});
+
+app.put('/api/admin/modules/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid module ID.' });
+    return;
+  }
+  const existing = db.prepare('SELECT id, title, description, sort_order, is_published FROM modules WHERE id = ?').get(id) as
+    | { id: number; title: string; description: string; sort_order: number; is_published: number }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Module not found.' });
+    return;
+  }
+
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : existing.title;
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : existing.description;
+  const sortOrder =
+    req.body?.sortOrder !== undefined && Number.isInteger(Number(req.body.sortOrder))
+      ? Math.max(1, Number(req.body.sortOrder))
+      : existing.sort_order;
+  const isPublished =
+    typeof req.body?.isPublished === 'boolean' ? (req.body.isPublished ? 1 : 0) : existing.is_published;
+
+  if (title.length < 2 || title.length > 160) {
+    res.status(400).json({ error: 'Module title must be 2 to 160 characters.' });
+    return;
+  }
+
+  db.prepare(
+    'UPDATE modules SET title = ?, description = ?, sort_order = ?, is_published = ?, updated_at = ? WHERE id = ?'
+  ).run(title, description.slice(0, 800), sortOrder, isPublished, new Date().toISOString(), id);
+
+  res.json({ modules: getAdminModules() });
+});
+
+app.delete('/api/admin/modules/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid module ID.' });
+    return;
+  }
+  const result = db.prepare('DELETE FROM modules WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Module not found.' });
+    return;
+  }
+  res.json({ modules: getAdminModules() });
+});
+
+app.post('/api/admin/lessons', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const moduleId = parsePositiveInt(req.body?.moduleId);
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+  const youtubeUrl = typeof req.body?.youtubeUrl === 'string' ? req.body.youtubeUrl.trim() : '';
+  const thumbnailUrl = typeof req.body?.thumbnailUrl === 'string' ? req.body.thumbnailUrl.trim() : '';
+  const isPublished = req.body?.isPublished !== false;
+  const durationSecondsRaw = Number(req.body?.durationSeconds);
+  const durationSeconds =
+    Number.isFinite(durationSecondsRaw) && durationSecondsRaw >= 0 && durationSecondsRaw <= 36000
+      ? Math.round(durationSecondsRaw)
+      : 0;
+
+  if (!moduleId) {
+    res.status(400).json({ error: 'Please select a valid module.' });
+    return;
+  }
+  const modExists = db.prepare('SELECT id FROM modules WHERE id = ?').get(moduleId) as { id: number } | undefined;
+  if (!modExists) {
+    res.status(404).json({ error: 'Selected module not found.' });
+    return;
+  }
+  if (title.length < 2 || title.length > 180) {
+    res.status(400).json({ error: 'Lesson title must be 2 to 180 characters.' });
+    return;
+  }
+
+  const parsedVideo = parseVideoSource(youtubeUrl);
+  if (!parsedVideo) {
+    res.status(400).json({
+      error: 'Please enter a valid YouTube video URL or Google Drive video share link.',
+    });
+    return;
+  }
+  if (!isSafeMediaUrl(thumbnailUrl)) {
+    res.status(400).json({ error: 'Thumbnail URL must use http, https, or an uploaded academy image path.' });
+    return;
+  }
+
+  const maxOrderRow = db
+    .prepare('SELECT MAX(sort_order) AS max_order FROM lessons WHERE module_id = ?')
+    .get(moduleId) as { max_order: number | null };
+  const sortOrder =
+    req.body?.sortOrder !== undefined && Number.isInteger(Number(req.body.sortOrder))
+      ? Math.max(1, Number(req.body.sortOrder))
+      : (maxOrderRow.max_order ?? 0) + 1;
+
+  const finalThumb = thumbnailUrl || defaultYouTubeThumbnail(parsedVideo.storedId);
+  const now = new Date().toISOString();
+
+  const result = db
+    .prepare(
+      `INSERT INTO lessons
+        (module_id, title, description, youtube_url, youtube_video_id, thumbnail_url, duration_seconds, sort_order, is_published, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      moduleId,
+      title,
+      description.slice(0, 1500),
+      parsedVideo.canonicalUrl,
+      parsedVideo.storedId,
+      finalThumb,
+      durationSeconds,
+      sortOrder,
+      isPublished ? 1 : 0,
+      now,
+      now
+    );
+
+  res.status(201).json({ id: Number(result.lastInsertRowid), modules: getAdminModules() });
+});
+
+app.put('/api/admin/lessons/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid lesson ID.' });
+    return;
+  }
+
+  const existing = db
+    .prepare(
+      `SELECT id, module_id, title, description, youtube_url, youtube_video_id, thumbnail_url, duration_seconds, sort_order, is_published
+       FROM lessons WHERE id = ?`
+    )
+    .get(id) as
+    | {
+        id: number;
+        module_id: number;
+        title: string;
+        description: string;
+        youtube_url: string;
+        youtube_video_id: string;
+        thumbnail_url: string;
+        duration_seconds: number;
+        sort_order: number;
+        is_published: number;
+      }
+    | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: 'Lesson not found.' });
+    return;
+  }
+
+  const moduleId =
+    req.body?.moduleId !== undefined ? parsePositiveInt(req.body.moduleId) ?? existing.module_id : existing.module_id;
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : existing.title;
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : existing.description;
+  const rawYt = typeof req.body?.youtubeUrl === 'string' ? req.body.youtubeUrl.trim() : existing.youtube_url;
+  const parsedVideo = parseVideoSource(rawYt);
+  if (!parsedVideo) {
+    res.status(400).json({
+      error: 'Please provide a valid YouTube video URL or Google Drive video share link.',
+    });
+    return;
+  }
+
+  const rawThumb =
+    typeof req.body?.thumbnailUrl === 'string' ? req.body.thumbnailUrl.trim() : existing.thumbnail_url;
+  if (!isSafeMediaUrl(rawThumb)) {
+    res.status(400).json({ error: 'Invalid thumbnail URL.' });
+    return;
+  }
+
+  const durRaw = Number(req.body?.durationSeconds);
+  const durationSeconds =
+    req.body?.durationSeconds !== undefined && Number.isFinite(durRaw) && durRaw >= 0 && durRaw <= 36000
+      ? Math.round(durRaw)
+      : existing.duration_seconds;
+
+  const sortOrder =
+    req.body?.sortOrder !== undefined && Number.isInteger(Number(req.body.sortOrder))
+      ? Math.max(1, Number(req.body.sortOrder))
+      : existing.sort_order;
+
+  const isPublished =
+    typeof req.body?.isPublished === 'boolean' ? (req.body.isPublished ? 1 : 0) : existing.is_published;
+
+  db.prepare(
+    `UPDATE lessons
+     SET module_id = ?, title = ?, description = ?, youtube_url = ?, youtube_video_id = ?,
+         thumbnail_url = ?, duration_seconds = ?, sort_order = ?, is_published = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(
+    moduleId,
+    title.slice(0, 180),
+    description.slice(0, 1500),
+    parsedVideo.canonicalUrl,
+    parsedVideo.storedId,
+    rawThumb || defaultYouTubeThumbnail(parsedVideo.storedId),
+    durationSeconds,
+    sortOrder,
+    isPublished,
+    new Date().toISOString(),
+    id
+  );
+
+  res.json({ modules: getAdminModules() });
+});
+
+app.post('/api/admin/lessons/reorder', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const lessonId = parsePositiveInt(req.body?.lessonId);
+  const direction = req.body?.direction;
+  if (!lessonId || (direction !== 'up' && direction !== 'down')) {
+    res.status(400).json({ error: 'Invalid reorder request.' });
+    return;
+  }
+
+  const current = db
+    .prepare('SELECT id, module_id, sort_order FROM lessons WHERE id = ?')
+    .get(lessonId) as { id: number; module_id: number; sort_order: number } | undefined;
+  if (!current) {
+    res.status(404).json({ error: 'Lesson not found.' });
+    return;
+  }
+
+  const siblings = db
+    .prepare('SELECT id, sort_order FROM lessons WHERE module_id = ? ORDER BY sort_order ASC, id ASC')
+    .all(current.module_id) as unknown as Array<{ id: number; sort_order: number }>;
+
+  const idx = siblings.findIndex((s) => s.id === lessonId);
+  const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+  if (idx >= 0 && swapIdx >= 0 && swapIdx < siblings.length) {
+    const temp = siblings[idx];
+    siblings[idx] = siblings[swapIdx];
+    siblings[swapIdx] = temp;
+    const upd = db.prepare('UPDATE lessons SET sort_order = ?, updated_at = ? WHERE id = ?');
+    const now = new Date().toISOString();
+    siblings.forEach((s, i) => upd.run(i + 1, now, s.id));
+  }
+
+  res.json({ modules: getAdminModules() });
+});
+
+app.delete('/api/admin/lessons/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid lesson ID.' });
+    return;
+  }
+  const result = db.prepare('DELETE FROM lessons WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Lesson not found.' });
+    return;
+  }
+  res.json({ modules: getAdminModules() });
+});
+
+app.post('/api/admin/upload-thumbnail', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+  const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/);
+  if (!match) {
+    res.status(400).json({ error: 'Please upload a valid PNG, JPEG, or WebP image file.' });
+    return;
+  }
+
+  const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length === 0 || buffer.length > 2 * 1024 * 1024) {
+    res.status(400).json({ error: 'Thumbnail image must be smaller than 2 MB.' });
+    return;
+  }
+
+  // Basic magic byte verification
+  const isPng = buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+  const isJpg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const isWebp =
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+
+  if (!isPng && !isJpg && !isWebp) {
+    res.status(400).json({ error: 'Uploaded file content does not match a valid image format.' });
+    return;
+  }
+
+  const verifiedExt = isPng ? 'png' : isWebp ? 'webp' : 'jpg';
+  const filename = `${crypto.randomUUID()}.${verifiedExt}`;
+  const target = path.resolve(UPLOADS_DIR, filename);
+  if (!target.startsWith(UPLOADS_DIR + path.sep)) {
+    res.status(403).json({ error: 'Invalid upload destination.' });
+    return;
+  }
+
+  fs.writeFileSync(target, buffer);
+  res.status(201).json({ url: `/uploads/thumbnails/${filename}`, ext });
+});
+
+// Admin Account & Academy Settings
+app.get('/api/admin/settings', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const admin = db
+    .prepare('SELECT id, admin_id, updated_at FROM admin_accounts WHERE id = ?')
+    .get(req.sessionUser!.userId) as { id: number; admin_id: string; updated_at: string } | undefined;
+  res.json({
+    academy: getAcademySettings(),
+    admin: admin ? { id: admin.id, adminId: admin.admin_id, updatedAt: admin.updated_at } : null,
+  });
+});
+
+app.put('/api/admin/settings/academy', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const allowedKeys = [
+    'academyName',
+    'courseName',
+    'tagline',
+    'supportEmail',
+    'supportPhone',
+    'courseOverview',
+    'announcement',
+  ] as const;
+
+  const now = new Date().toISOString();
+  const upsert = db.prepare(
+    `INSERT INTO academy_settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+  );
+
+  for (const key of allowedKeys) {
+    if (typeof req.body?.[key] === 'string') {
+      upsert.run(key, req.body[key].trim().slice(0, 1200), now);
+    }
+  }
+
+  res.json({ academy: getAcademySettings(), message: 'Academy information updated successfully.' });
+});
+
+app.post('/api/admin/settings/password', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+  const newAdminId = typeof req.body?.newAdminId === 'string' ? req.body.newAdminId.trim() : '';
+
+  if (newPassword && (newPassword.length < 8 || newPassword.length > 128)) {
+    res.status(400).json({ error: 'New admin password must be at least 8 characters long.' });
+    return;
+  }
+
+  const admin = db
+    .prepare('SELECT id, admin_id, password_hash, password_salt FROM admin_accounts WHERE id = ?')
+    .get(req.sessionUser!.userId) as
+    | { id: number; admin_id: string; password_hash: string; password_salt: string }
+    | undefined;
+
+  if (!admin || !verifyPassword(currentPassword, admin.password_hash, admin.password_salt)) {
+    res.status(401).json({ error: 'Current admin password is incorrect.' });
+    return;
+  }
+
+  const finalAdminId = newAdminId.length >= 4 && newAdminId.length <= 64 ? newAdminId : admin.admin_id;
+  const now = new Date().toISOString();
+
+  if (newPassword) {
+    const { hash, salt } = hashPassword(newPassword);
+    db.prepare(
+      'UPDATE admin_accounts SET admin_id = ?, password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?'
+    ).run(finalAdminId, hash, salt, now, admin.id);
+  } else {
+    db.prepare('UPDATE admin_accounts SET admin_id = ?, updated_at = ? WHERE id = ?').run(
+      finalAdminId,
+      now,
+      admin.id
+    );
+  }
+
+  res.json({
+    admin: { id: admin.id, adminId: finalAdminId, updatedAt: now },
+    message: 'Admin account credentials updated securely.',
+  });
+});
+
+// ==========================================
+// VITE MIDDLEWARE (DEV) / STATIC SERVE (PROD)
+// ==========================================
+
+async function startServer(): Promise<void> {
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`WealthOn Trading Academy server running on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

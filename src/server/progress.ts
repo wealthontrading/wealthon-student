@@ -1,0 +1,544 @@
+import type {
+  AdminLesson,
+  AdminModule,
+  AdminStats,
+  AdminStudentDetail,
+  AdminStudentRow,
+  LessonProgressView,
+  StudentDashboardSummary,
+  StudentLesson,
+  StudentModule,
+  StudentProfile,
+} from '../shared/types.js';
+import { db, getAcademySettings } from './db.js';
+import { defaultYouTubeThumbnail } from './youtube.js';
+
+interface DbStudentRow {
+  id: number;
+  name: string;
+  email: string;
+  mobile: string;
+  approval_status: 'pending' | 'approved' | 'rejected';
+  plan_tier?: 'basic' | 'premium';
+  is_active: number;
+  created_at: string;
+  last_login_at: string | null;
+}
+
+interface DbModuleRow {
+  id: number;
+  title: string;
+  description: string;
+  sort_order: number;
+  is_published: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface DbLessonRow {
+  id: number;
+  module_id: number;
+  title: string;
+  description: string;
+  youtube_url: string;
+  youtube_video_id: string;
+  thumbnail_url: string;
+  duration_seconds: number;
+  sort_order: number;
+  is_published: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface DbProgressRow {
+  student_id: number;
+  lesson_id: number;
+  last_position_seconds: number;
+  max_watched_seconds: number;
+  watched_seconds_total: number;
+  video_duration_seconds: number;
+  watched_percentage: number;
+  is_completed: number;
+  last_watched_at: string | null;
+}
+
+export function mapStudentProfile(row: DbStudentRow): StudentProfile {
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    mobile: row.mobile,
+    approvalStatus: row.approval_status,
+    planTier: row.plan_tier === 'premium' ? 'premium' : 'basic',
+    isActive: row.is_active === 1,
+    createdAt: row.created_at,
+    lastLoginAt: row.last_login_at,
+  };
+}
+
+function roundOneDecimal(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+export function buildStudentDashboard(studentId: number): StudentDashboardSummary | null {
+  const studentRow = db
+    .prepare(
+      'SELECT id, name, email, mobile, approval_status, plan_tier, is_active, created_at, last_login_at FROM students WHERE id = ?'
+    )
+    .get(studentId) as DbStudentRow | undefined;
+
+  if (!studentRow) return null;
+
+  const moduleRows = db
+    .prepare(
+      'SELECT id, title, description, sort_order, is_published, created_at, updated_at FROM modules WHERE is_published = 1 ORDER BY sort_order ASC, id ASC'
+    )
+    .all() as unknown as DbModuleRow[];
+
+  const lessonRows = db
+    .prepare(
+      `SELECT l.id, l.module_id, l.title, l.description, l.youtube_url, l.youtube_video_id,
+              l.thumbnail_url, l.duration_seconds, l.sort_order, l.is_published, l.created_at, l.updated_at
+       FROM lessons l
+       INNER JOIN modules m ON m.id = l.module_id
+       WHERE m.is_published = 1 AND l.is_published = 1
+       ORDER BY l.sort_order ASC, l.id ASC`
+    )
+    .all() as unknown as DbLessonRow[];
+
+  const progressRows = db
+    .prepare(
+      `SELECT student_id, lesson_id, last_position_seconds, max_watched_seconds,
+              watched_seconds_total, video_duration_seconds, watched_percentage,
+              is_completed, last_watched_at
+       FROM lesson_progress WHERE student_id = ?`
+    )
+    .all(studentId) as unknown as DbProgressRow[];
+
+  const progressByLesson = new Map<number, DbProgressRow>(progressRows.map((p) => [p.lesson_id, p]));
+  const lessonsByModule = new Map<number, DbLessonRow[]>();
+  for (const lesson of lessonRows) {
+    const arr = lessonsByModule.get(lesson.module_id) ?? [];
+    arr.push(lesson);
+    lessonsByModule.set(lesson.module_id, arr);
+  }
+
+  let totalLessons = 0;
+  let completedLessons = 0;
+  let totalLessonPctSum = 0;
+
+  let lastWatched: StudentDashboardSummary['lastWatchedLesson'] = null;
+  let firstIncompleteLessonId: number | null = null;
+  let firstLessonId: number | null = null;
+
+  const modules: StudentModule[] = moduleRows.map((mod) => {
+    const mLessons = lessonsByModule.get(mod.id) ?? [];
+    let modCompleted = 0;
+    let modPctSum = 0;
+
+    const lessons: StudentLesson[] = mLessons.map((lesson) => {
+      const p = progressByLesson.get(lesson.id);
+      const effectiveDuration =
+        p && p.video_duration_seconds > 0 ? p.video_duration_seconds : lesson.duration_seconds;
+      const progress: LessonProgressView = {
+        lessonId: lesson.id,
+        lastPositionSeconds: p ? p.last_position_seconds : 0,
+        watchedSecondsTotal: p ? p.watched_seconds_total : 0,
+        videoDurationSeconds: effectiveDuration,
+        watchedPercentage: p ? roundOneDecimal(Math.min(100, Math.max(0, p.watched_percentage))) : 0,
+        isCompleted: p ? p.is_completed === 1 : false,
+        lastWatchedAt: p ? p.last_watched_at : null,
+      };
+
+      if (firstLessonId === null) firstLessonId = lesson.id;
+      if (firstIncompleteLessonId === null && !progress.isCompleted) {
+        firstIncompleteLessonId = lesson.id;
+      }
+
+      if (progress.isCompleted) modCompleted += 1;
+      modPctSum += progress.watchedPercentage;
+      totalLessonPctSum += progress.watchedPercentage;
+      totalLessons += 1;
+      if (progress.isCompleted) completedLessons += 1;
+
+      if (progress.lastWatchedAt) {
+        if (!lastWatched || progress.lastWatchedAt > lastWatched.lastWatchedAt) {
+          lastWatched = {
+            lessonId: lesson.id,
+            lessonTitle: lesson.title,
+            moduleId: mod.id,
+            moduleTitle: mod.title,
+            thumbnailUrl: lesson.thumbnail_url || defaultYouTubeThumbnail(lesson.youtube_video_id),
+            watchedPercentage: progress.watchedPercentage,
+            lastPositionSeconds: progress.lastPositionSeconds,
+            durationSeconds: effectiveDuration,
+            lastWatchedAt: progress.lastWatchedAt,
+          };
+        }
+      }
+
+      return {
+        id: lesson.id,
+        moduleId: lesson.module_id,
+        title: lesson.title,
+        description: lesson.description,
+        youtubeUrl: lesson.youtube_url,
+        youtubeVideoId: lesson.youtube_video_id,
+        thumbnailUrl: lesson.thumbnail_url || defaultYouTubeThumbnail(lesson.youtube_video_id),
+        durationSeconds: effectiveDuration,
+        sortOrder: lesson.sort_order,
+        isPublished: lesson.is_published === 1,
+        progress,
+      };
+    });
+
+    const modPct = mLessons.length > 0 ? roundOneDecimal(modPctSum / mLessons.length) : 0;
+
+    return {
+      id: mod.id,
+      title: mod.title,
+      description: mod.description,
+      sortOrder: mod.sort_order,
+      isPublished: mod.is_published === 1,
+      totalLessons: mLessons.length,
+      completedLessons: modCompleted,
+      progressPercentage: modPct,
+      lessons,
+    };
+  });
+
+  const lastWatchedLesson = lastWatched as StudentDashboardSummary['lastWatchedLesson'];
+  const overallPct = totalLessons > 0 ? roundOneDecimal(totalLessonPctSum / totalLessons) : 0;
+  const academy = getAcademySettings();
+
+  return {
+    courseName: academy.courseName,
+    totalModules: modules.length,
+    totalLessons,
+    completedLessons,
+    pendingLessons: Math.max(0, totalLessons - completedLessons),
+    overallProgressPercentage: overallPct,
+    courseCompleted: totalLessons > 0 && completedLessons === totalLessons,
+    lastWatchedLesson,
+    continueLessonId: lastWatchedLesson?.lessonId ?? firstIncompleteLessonId ?? firstLessonId,
+    modules,
+    student: mapStudentProfile(studentRow),
+    academy,
+  };
+}
+
+export function getAdminModules(): AdminModule[] {
+  const moduleRows = db
+    .prepare(
+      'SELECT id, title, description, sort_order, is_published, created_at, updated_at FROM modules ORDER BY sort_order ASC, id ASC'
+    )
+    .all() as unknown as DbModuleRow[];
+
+  const lessonRows = db
+    .prepare(
+      `SELECT id, module_id, title, description, youtube_url, youtube_video_id, thumbnail_url,
+              duration_seconds, sort_order, is_published, created_at, updated_at
+       FROM lessons ORDER BY sort_order ASC, id ASC`
+    )
+    .all() as unknown as DbLessonRow[];
+
+  const byMod = new Map<number, AdminLesson[]>();
+  for (const l of lessonRows) {
+    const arr = byMod.get(l.module_id) ?? [];
+    arr.push({
+      id: l.id,
+      moduleId: l.module_id,
+      title: l.title,
+      description: l.description,
+      youtubeUrl: l.youtube_url,
+      youtubeVideoId: l.youtube_video_id,
+      thumbnailUrl: l.thumbnail_url || defaultYouTubeThumbnail(l.youtube_video_id),
+      durationSeconds: l.duration_seconds,
+      sortOrder: l.sort_order,
+      isPublished: l.is_published === 1,
+      createdAt: l.created_at,
+      updatedAt: l.updated_at,
+    });
+    byMod.set(l.module_id, arr);
+  }
+
+  return moduleRows.map((m) => ({
+    id: m.id,
+    title: m.title,
+    description: m.description,
+    sortOrder: m.sort_order,
+    isPublished: m.is_published === 1,
+    createdAt: m.created_at,
+    updatedAt: m.updated_at,
+    lessons: byMod.get(m.id) ?? [],
+  }));
+}
+
+export function getAdminStudentsList(search?: string, statusFilter?: string): AdminStudentRow[] {
+  const conditions: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (search && search.trim()) {
+    const q = `%${search.trim().toLowerCase()}%`;
+    conditions.push('(LOWER(name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(mobile) LIKE ?)');
+    params.push(q, q, q);
+  }
+
+  if (statusFilter === 'pending' || statusFilter === 'approved' || statusFilter === 'rejected') {
+    conditions.push('approval_status = ?');
+    params.push(statusFilter);
+  } else if (statusFilter === 'active') {
+    conditions.push('is_active = 1');
+  } else if (statusFilter === 'inactive') {
+    conditions.push('is_active = 0');
+  } else if (statusFilter === 'basic' || statusFilter === 'premium') {
+    conditions.push('plan_tier = ?');
+    params.push(statusFilter);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const rows = db
+    .prepare(
+      `SELECT id, name, email, mobile, approval_status, plan_tier, is_active, created_at, last_login_at
+       FROM students ${whereClause}
+       ORDER BY created_at DESC, id DESC`
+    )
+    .all(...params) as unknown as DbStudentRow[];
+
+  const publishedLessonCountRow = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM lessons l
+       INNER JOIN modules m ON m.id = l.module_id
+       WHERE m.is_published = 1 AND l.is_published = 1`
+    )
+    .get() as { count: number };
+  const totalLessons = publishedLessonCountRow.count;
+
+  const openResets = db
+    .prepare("SELECT DISTINCT student_id FROM password_reset_requests WHERE status = 'open'")
+    .all() as Array<{ student_id: number }>;
+  const openResetSet = new Set(openResets.map((r) => r.student_id));
+
+  const progressStmt = db.prepare(
+    `SELECT lp.watched_percentage, lp.is_completed, lp.last_watched_at, l.title AS lesson_title
+     FROM lesson_progress lp
+     INNER JOIN lessons l ON l.id = lp.lesson_id
+     INNER JOIN modules m ON m.id = l.module_id
+     WHERE lp.student_id = ? AND m.is_published = 1 AND l.is_published = 1`
+  );
+
+  return rows.map((row) => {
+    const pRows = progressStmt.all(row.id) as unknown as Array<{
+      watched_percentage: number;
+      is_completed: number;
+      last_watched_at: string | null;
+      lesson_title: string;
+    }>;
+
+    let completed = 0;
+    let pctSum = 0;
+    let lastWatchedAt: string | null = null;
+    let lastWatchedLessonTitle: string | null = null;
+
+    for (const p of pRows) {
+      if (p.is_completed === 1) completed += 1;
+      pctSum += Math.min(100, Math.max(0, p.watched_percentage));
+      if (p.last_watched_at && (!lastWatchedAt || p.last_watched_at > lastWatchedAt)) {
+        lastWatchedAt = p.last_watched_at;
+        lastWatchedLessonTitle = p.lesson_title;
+      }
+    }
+
+    const overallPct = totalLessons > 0 ? roundOneDecimal(pctSum / totalLessons) : 0;
+
+    return {
+      ...mapStudentProfile(row),
+      completedLessons: completed,
+      totalLessons,
+      pendingLessons: Math.max(0, totalLessons - completed),
+      overallProgressPercentage: overallPct,
+      lastWatchedLessonTitle,
+      lastWatchedAt,
+      hasOpenResetRequest: openResetSet.has(row.id),
+    };
+  });
+}
+
+export function getAdminStudentDetail(studentId: number): AdminStudentDetail | null {
+  const row = db
+    .prepare(
+      'SELECT id, name, email, mobile, approval_status, plan_tier, is_active, created_at, last_login_at FROM students WHERE id = ?'
+    )
+    .get(studentId) as DbStudentRow | undefined;
+
+  if (!row) return null;
+
+  const openResetRow = db
+    .prepare("SELECT COUNT(*) AS count FROM password_reset_requests WHERE student_id = ? AND status = 'open'")
+    .get(studentId) as { count: number };
+
+  const allModules = getAdminModules();
+  const progressRows = db
+    .prepare(
+      `SELECT lesson_id, last_position_seconds, watched_percentage, is_completed, last_watched_at, video_duration_seconds
+       FROM lesson_progress WHERE student_id = ?`
+    )
+    .all(studentId) as unknown as Array<{
+    lesson_id: number;
+    last_position_seconds: number;
+    watched_percentage: number;
+    is_completed: number;
+    last_watched_at: string | null;
+    video_duration_seconds: number;
+  }>;
+
+  const progressMap = new Map(progressRows.map((p) => [p.lesson_id, p]));
+
+  let totalLessons = 0;
+  let completedLessons = 0;
+  let overallPctSum = 0;
+  let lastWatchedAt: string | null = null;
+  let lastWatchedLessonTitle: string | null = null;
+
+  const modules = allModules.map((mod) => {
+    let modCompleted = 0;
+    let modPctSum = 0;
+    let countedInMod = 0;
+
+    const lessons = mod.lessons.map((lesson) => {
+      const p = progressMap.get(lesson.id);
+      const pct = p ? roundOneDecimal(Math.min(100, Math.max(0, p.watched_percentage))) : 0;
+      const isCompleted = p ? p.is_completed === 1 : false;
+      const lastAt = p ? p.last_watched_at : null;
+
+      if (mod.isPublished && lesson.isPublished) {
+        totalLessons += 1;
+        if (isCompleted) completedLessons += 1;
+        overallPctSum += pct;
+      }
+
+      if (lesson.isPublished) {
+        countedInMod += 1;
+        if (isCompleted) modCompleted += 1;
+        modPctSum += pct;
+      }
+
+      if (lastAt && (!lastWatchedAt || lastAt > lastWatchedAt)) {
+        lastWatchedAt = lastAt;
+        lastWatchedLessonTitle = lesson.title;
+      }
+
+      return {
+        lessonId: lesson.id,
+        title: lesson.title,
+        sortOrder: lesson.sortOrder,
+        isPublished: lesson.isPublished,
+        durationSeconds: p && p.video_duration_seconds > 0 ? p.video_duration_seconds : lesson.durationSeconds,
+        watchedPercentage: pct,
+        lastPositionSeconds: p ? p.last_position_seconds : 0,
+        isCompleted,
+        lastWatchedAt: lastAt,
+      };
+    });
+
+    return {
+      moduleId: mod.id,
+      moduleTitle: mod.title,
+      sortOrder: mod.sortOrder,
+      isPublished: mod.isPublished,
+      totalLessons: countedInMod,
+      completedLessons: modCompleted,
+      progressPercentage: countedInMod > 0 ? roundOneDecimal(modPctSum / countedInMod) : 0,
+      lessons,
+    };
+  });
+
+  return {
+    student: mapStudentProfile(row),
+    overallProgressPercentage: totalLessons > 0 ? roundOneDecimal(overallPctSum / totalLessons) : 0,
+    completedLessons,
+    totalLessons,
+    pendingLessons: Math.max(0, totalLessons - completedLessons),
+    lastWatchedLessonTitle,
+    lastWatchedAt,
+    hasOpenResetRequest: openResetRow.count > 0,
+    modules,
+  };
+}
+
+export function getAdminStats(): AdminStats {
+  const counts = db
+    .prepare(
+      `SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN approval_status = 'approved' THEN 1 ELSE 0 END) AS approved,
+        SUM(CASE WHEN approval_status = 'pending' THEN 1 ELSE 0 END) AS pending,
+        SUM(CASE WHEN approval_status = 'rejected' THEN 1 ELSE 0 END) AS rejected,
+        SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active,
+        SUM(CASE WHEN is_active = 0 THEN 1 ELSE 0 END) AS inactive,
+        SUM(CASE WHEN plan_tier = 'basic' THEN 1 ELSE 0 END) AS basic_count,
+        SUM(CASE WHEN plan_tier = 'premium' THEN 1 ELSE 0 END) AS premium_count
+       FROM students`
+    )
+    .get() as {
+    total: number;
+    approved: number | null;
+    pending: number | null;
+    rejected: number | null;
+    active: number | null;
+    inactive: number | null;
+    basic_count: number | null;
+    premium_count: number | null;
+  };
+
+  const modCounts = db
+    .prepare(
+      `SELECT COUNT(*) AS total, SUM(CASE WHEN is_published = 1 THEN 1 ELSE 0 END) AS published FROM modules`
+    )
+    .get() as { total: number; published: number | null };
+
+  const lessonCounts = db
+    .prepare(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN l.is_published = 1 AND m.is_published = 1 THEN 1 ELSE 0 END) AS published
+       FROM lessons l
+       INNER JOIN modules m ON m.id = l.module_id`
+    )
+    .get() as { total: number; published: number | null };
+
+  const resetRow = db
+    .prepare("SELECT COUNT(*) AS count FROM password_reset_requests WHERE status = 'open'")
+    .get() as { count: number };
+
+  const approvedStudentsList = getAdminStudentsList(undefined, 'approved');
+  const avgProgress =
+    approvedStudentsList.length > 0
+      ? roundOneDecimal(
+          approvedStudentsList.reduce((acc, s) => acc + s.overallProgressPercentage, 0) /
+            approvedStudentsList.length
+        )
+      : 0;
+  const totalCompleted = approvedStudentsList.filter(
+    (s) => s.totalLessons > 0 && s.completedLessons === s.totalLessons
+  ).length;
+
+  return {
+    totalStudents: counts.total,
+    approvedStudents: counts.approved ?? 0,
+    pendingStudents: counts.pending ?? 0,
+    rejectedStudents: counts.rejected ?? 0,
+    activeStudents: counts.active ?? 0,
+    inactiveStudents: counts.inactive ?? 0,
+    basicStudents: counts.basic_count ?? 0,
+    premiumStudents: counts.premium_count ?? 0,
+    totalModules: modCounts.total,
+    publishedModules: modCounts.published ?? 0,
+    totalLessons: lessonCounts.total,
+    publishedLessons: lessonCounts.published ?? 0,
+    averageCourseProgress: avgProgress,
+    totalCompletedEnrollments: totalCompleted,
+    openResetRequests: resetRow.count,
+  };
+}

@@ -1,0 +1,513 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { AcademyInfo } from '../shared/types.js';
+import { hashPassword } from './auth.js';
+
+const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DB_PATH = path.join(DATA_DIR, 'wealthon.sqlite');
+
+export const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads', 'thumbnails');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+export const db = new DatabaseSync(DB_PATH);
+
+db.exec('PRAGMA foreign_keys = ON;');
+db.exec('PRAGMA journal_mode = WAL;');
+
+export function initDatabase(): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS admin_accounts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      admin_id TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      password_hash TEXT NOT NULL,
+      password_salt TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS students (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      mobile TEXT NOT NULL,
+      password_hash TEXT NOT NULL,
+      password_salt TEXT NOT NULL,
+      approval_status TEXT NOT NULL DEFAULT 'pending' CHECK (approval_status IN ('pending', 'approved', 'rejected')),
+      plan_tier TEXT NOT NULL DEFAULT 'basic' CHECK (plan_tier IN ('basic', 'premium')),
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      last_login_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_type TEXT NOT NULL CHECK (user_type IN ('student', 'admin')),
+      user_id INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS modules (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 1,
+      is_published INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS lessons (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      youtube_url TEXT NOT NULL,
+      youtube_video_id TEXT NOT NULL,
+      thumbnail_url TEXT NOT NULL DEFAULT '',
+      duration_seconds INTEGER NOT NULL DEFAULT 600,
+      sort_order INTEGER NOT NULL DEFAULT 1,
+      is_published INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS lesson_progress (
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+      last_position_seconds REAL NOT NULL DEFAULT 0,
+      max_watched_seconds REAL NOT NULL DEFAULT 0,
+      watched_seconds_total REAL NOT NULL DEFAULT 0,
+      video_duration_seconds REAL NOT NULL DEFAULT 0,
+      watched_percentage REAL NOT NULL DEFAULT 0,
+      is_completed INTEGER NOT NULL DEFAULT 0,
+      last_watched_at TEXT,
+      PRIMARY KEY (student_id, lesson_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS watch_segments (
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      lesson_id INTEGER NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+      segment_index INTEGER NOT NULL,
+      PRIMARY KEY (student_id, lesson_id, segment_index)
+    );
+
+    CREATE TABLE IF NOT EXISTS password_reset_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      email TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved')),
+      requested_at TEXT NOT NULL,
+      resolved_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS academy_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_lessons_module ON lessons(module_id, sort_order);
+    CREATE INDEX IF NOT EXISTS idx_progress_student ON lesson_progress(student_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_type, user_id);
+  `);
+
+  const now = new Date().toISOString();
+
+  // Safe migration for existing databases missing plan_tier
+  const studentCols = db.prepare('PRAGMA table_info(students)').all() as Array<{ name: string }>;
+  if (!studentCols.some((c) => c.name === 'plan_tier')) {
+    db.exec("ALTER TABLE students ADD COLUMN plan_tier TEXT NOT NULL DEFAULT 'basic'");
+  }
+
+  // Seed default academy settings if not present
+  const defaultSettings: Record<keyof AcademyInfo, string> = {
+    academyName: 'WealthOn Trading Academy',
+    courseName: 'Algo Trading Setup',
+    tagline: 'Structured algo trading education built for disciplined execution.',
+    supportEmail: 'help.wealthon@gmail.com',
+    supportPhone: '8547742160',
+    courseOverview:
+      'Step-by-step recorded video training covering market fundamentals, intraday structure, candlestick analysis, chart interfaces, option chains, and ready-made algo deployment setup.',
+    announcement:
+      'Welcome to WealthOn Trading Academy. Follow each module sequentially to complete your algo trading setup.',
+  };
+
+  const insertSetting = db.prepare(
+    'INSERT OR IGNORE INTO academy_settings (key, value, updated_at) VALUES (?, ?, ?)'
+  );
+  for (const [k, v] of Object.entries(defaultSettings)) {
+    insertSetting.run(k, v, now);
+  }
+
+  // Migrate legacy seeded placeholder contact & course name if unchanged
+  db.prepare(
+    "UPDATE academy_settings SET value = 'help.wealthon@gmail.com', updated_at = ? WHERE key = 'supportEmail' AND value = 'support@wealthonacademy.com'"
+  ).run(now);
+  db.prepare(
+    "UPDATE academy_settings SET value = '8547742160', updated_at = ? WHERE key = 'supportPhone' AND (value = '+91 98765 43210' OR value = '')"
+  ).run(now);
+  db.prepare(
+    "UPDATE academy_settings SET value = 'Algo Trading Setup', updated_at = ? WHERE key = 'courseName' AND value = 'Basic Of Stock Market And Option Trading'"
+  ).run(now);
+  db.prepare(
+    "UPDATE academy_settings SET value = 'Welcome to WealthOn Trading Academy. Follow each module sequentially to complete your algo trading setup.', updated_at = ? WHERE key = 'announcement' AND value LIKE 'Welcome to WealthOn Trading Academy. Complete at least 90%%'"
+  ).run(now);
+
+  // Optional environment-provided admin override (no hardcoded passwords in source code)
+  const envAdminId = (process.env.ADMIN_ID || 'Wealthonadmin').trim();
+  const envAdminPassword = (process.env.ADMIN_INITIAL_PASSWORD || '').trim();
+  if (envAdminPassword.length >= 6) {
+    const existing = db.prepare('SELECT id FROM admin_accounts WHERE admin_id = ?').get(envAdminId) as
+      | { id: number }
+      | undefined;
+    const { hash, salt } = hashPassword(envAdminPassword);
+    if (existing) {
+      db.prepare(
+        'UPDATE admin_accounts SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?'
+      ).run(hash, salt, now, existing.id);
+    } else {
+      db.prepare('DELETE FROM admin_accounts').run();
+      db.prepare(
+        'INSERT INTO admin_accounts (admin_id, password_hash, password_salt, updated_at) VALUES (?, ?, ?, ?)'
+      ).run(envAdminId, hash, salt, now);
+    }
+  }
+
+  // One-time import: load the exact 6 modules & 8 lessons from the WealthOn Course Google Drive folder
+  const importedFlag = db
+    .prepare("SELECT value FROM academy_settings WHERE key = 'seeded_wealthon_drive_v1'")
+    .get() as { value: string } | undefined;
+
+  if (!importedFlag) {
+    // Clear legacy empty starter or demo modules so only the real WealthOn course appears
+    db.prepare('DELETE FROM modules').run();
+
+    const wealthOnCourse = [
+      {
+        title: 'Module 01 - Basics of Stock Market (Beginner)',
+        description: 'Foundation classes covering stock market essentials for beginners.',
+        thumb: '/src/assets/images/thumb_stock_basics_1797873707364.jpg',
+        lessons: [
+          {
+            title: 'Class 1',
+            description: 'Basics of Stock Market — Recorded Class 1.',
+            driveId: '1PmdHdiGq_zkjIwlXJPVBmOcNeN6xg6nR',
+            durationSeconds: 1800,
+          },
+          {
+            title: 'Class 2',
+            description: 'Basics of Stock Market — Recorded Class 2.',
+            driveId: '1OO3sSafVEQgvP3bTtYHC_2EtHWwHx1Ov',
+            durationSeconds: 1800,
+          },
+          {
+            title: 'Class 3',
+            description: 'Basics of Stock Market — Recorded Class 3.',
+            driveId: '1E16p7FgjtnhE-7ieiHIpqm1xqP-XLDiL',
+            durationSeconds: 1800,
+          },
+        ],
+      },
+      {
+        title: 'Module 02 – Intraday Trading (Beginner)',
+        description: 'Core intraday trading concepts and beginner execution fundamentals.',
+        thumb: '/src/assets/images/thumb_live_strategies_1797873711252.jpg',
+        lessons: [
+          {
+            title: 'Class 1',
+            description: 'Intraday Trading (Beginner) — Recorded Class 1.',
+            driveId: '1jMK32RWhz2BqfgBstTLfuPpFRyCN3uIR',
+            durationSeconds: 1800,
+          },
+        ],
+      },
+      {
+        title: 'Module 03 - Candlestick Basics (Beginner)',
+        description: 'Learn candlestick anatomy, buyer/seller psychology, and key patterns.',
+        thumb: '/src/assets/images/thumb_technical_analysis_1797873708486.jpg',
+        lessons: [
+          {
+            title: 'Class 1',
+            description: 'Candlestick Basics (Beginner) — Recorded Class 1.',
+            driveId: '1Mn5Msou3FpgRsjHy5vtuwQvGWb9WD8cK',
+            durationSeconds: 1800,
+          },
+        ],
+      },
+      {
+        title: 'Module 4 – Understanding the Trading Chart Interface',
+        description: 'Navigate trading charts, timeframes, tools, and workspace layouts confidently.',
+        thumb: '/src/assets/images/thumb_technical_analysis_1797873708486.jpg',
+        lessons: [
+          {
+            title: 'Class 1',
+            description: 'Understanding the Trading Chart Interface — Recorded Class 1.',
+            driveId: '1kg104GyZehtt23G9vMmMqKJ-PSfU9A6N',
+            durationSeconds: 1800,
+          },
+        ],
+      },
+      {
+        title: 'Module 5 – Understanding the Option Chain (Beginner Level)',
+        description: 'Read calls, puts, strikes, moneyness, and option chain structure.',
+        thumb: '/src/assets/images/thumb_options_chain_1797873709283.jpg',
+        lessons: [
+          {
+            title: 'Class 1',
+            description: 'Understanding the Option Chain (Beginner Level) — Recorded Class 1.',
+            driveId: '1siDxwVeqANUdhCsG110M2axKkckjzvsd',
+            durationSeconds: 1800,
+          },
+        ],
+      },
+      {
+        title: 'Module 6 – Ready-Made Algo Deployment Guidance (Important)',
+        description: 'Step-by-step guidance for deploying the ready-made algorithmic setup safely.',
+        thumb: '/src/assets/images/thumb_greeks_risk_1797873708256.jpg',
+        lessons: [
+          {
+            title: 'Algo Deploy Guidance Video 1',
+            description: 'Ready-Made Algo Deployment Guidance — Video 1.',
+            driveId: '1XlU3_wsMn-V9ZFkGawBM0GcIzLxkEVNj',
+            durationSeconds: 1200,
+          },
+        ],
+      },
+    ];
+
+    const insertMod = db.prepare(
+      'INSERT INTO modules (title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)'
+    );
+    const insertLesson = db.prepare(
+      `INSERT INTO lessons
+        (module_id, title, description, youtube_url, youtube_video_id, thumbnail_url, duration_seconds, sort_order, is_published, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+    );
+
+    wealthOnCourse.forEach((mod, mIdx) => {
+      const modRes = insertMod.run(mod.title, mod.description, mIdx + 1, now, now);
+      const moduleId = Number(modRes.lastInsertRowid);
+      mod.lessons.forEach((lesson, lIdx) => {
+        insertLesson.run(
+          moduleId,
+          lesson.title,
+          lesson.description,
+          `https://drive.google.com/file/d/${lesson.driveId}/view`,
+          `gdrive:${lesson.driveId}`,
+          mod.thumb,
+          lesson.durationSeconds,
+          lIdx + 1,
+          now,
+          now
+        );
+      });
+    });
+
+    db.prepare(
+      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('seeded_wealthon_drive_v1', '1', ?)"
+    ).run(now);
+    db.prepare(
+      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('cleared_initial_demo_v1', '1', ?)"
+    ).run(now);
+  }
+
+  // One-time cleanup: clear placeholder 1800s/1200s Drive video durations so wrong minutes are not shown
+  const clearedDurFlag = db
+    .prepare("SELECT value FROM academy_settings WHERE key = 'cleared_drive_fake_dur_v1'")
+    .get() as { value: string } | undefined;
+  if (!clearedDurFlag) {
+    db.prepare(
+      "UPDATE lessons SET duration_seconds = 0 WHERE youtube_video_id LIKE 'gdrive:%' AND duration_seconds IN (1800, 1200)"
+    ).run();
+    db.prepare(
+      "UPDATE lesson_progress SET video_duration_seconds = 0 WHERE lesson_id IN (SELECT id FROM lessons WHERE youtube_video_id LIKE 'gdrive:%')"
+    ).run();
+    db.prepare(
+      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('cleared_drive_fake_dur_v1', '1', ?)"
+    ).run(now);
+  }
+
+  // One-time migration: assign custom color-coded instructor thumbnails for every video lesson
+  const thumbsFlag = db
+    .prepare("SELECT value FROM academy_settings WHERE key = 'assigned_custom_thumbs_v1'")
+    .get() as { value: string } | undefined;
+  if (!thumbsFlag) {
+    const thumbMap: Record<string, string> = {
+      'gdrive:1PmdHdiGq_zkjIwlXJPVBmOcNeN6xg6nR': '/assets/aistudio/thumbnails/m1_class1.jpg',
+      'gdrive:1OO3sSafVEQgvP3bTtYHC_2EtHWwHx1Ov': '/assets/aistudio/thumbnails/m1_class2.jpg',
+      'gdrive:1E16p7FgjtnhE-7ieiHIpqm1xqP-XLDiL': '/assets/aistudio/thumbnails/m1_class3.jpg',
+      'gdrive:1jMK32RWhz2BqfgBstTLfuPpFRyCN3uIR': '/assets/aistudio/thumbnails/m2_class1.jpg',
+      'gdrive:1Mn5Msou3FpgRsjHy5vtuwQvGWb9WD8cK': '/assets/aistudio/thumbnails/m3_class1.jpg',
+      'gdrive:1kg104GyZehtt23G9vMmMqKJ-PSfU9A6N': '/assets/aistudio/thumbnails/m4_class1.jpg',
+      'gdrive:1siDxwVeqANUdhCsG110M2axKkckjzvsd': '/assets/aistudio/thumbnails/m5_class1.jpg',
+      'gdrive:1XlU3_wsMn-V9ZFkGawBM0GcIzLxkEVNj': '/assets/aistudio/thumbnails/m6_video1.jpg',
+    };
+    const updateThumb = db.prepare(
+      'UPDATE lessons SET thumbnail_url = ?, updated_at = ? WHERE youtube_video_id = ?'
+    );
+    for (const [videoId, thumbUrl] of Object.entries(thumbMap)) {
+      updateThumb.run(thumbUrl, now, videoId);
+    }
+    db.prepare(
+      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('assigned_custom_thumbs_v1', '1', ?)"
+    ).run(now);
+  }
+}
+
+function seedInitialCurriculum(now: string): void {
+  const insertModule = db.prepare(
+    'INSERT INTO modules (title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)'
+  );
+  const insertLesson = db.prepare(
+    `INSERT INTO lessons
+      (module_id, title, description, youtube_url, youtube_video_id, thumbnail_url, duration_seconds, sort_order, is_published, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+  );
+
+  // Use clean educational YouTube videos as replaceable defaults; admin can paste unlisted YouTube URLs anytime.
+  const seedData = [
+    {
+      title: 'Module 1: Stock Market Foundations',
+      description: 'Understand how exchanges work, market participants, order types, and equity fundamentals.',
+      lessons: [
+        {
+          title: 'How the Stock Market & Exchanges Operate',
+          description:
+            'Learn the architecture of primary and secondary markets, clearing corporations, indices, and how equity prices form in real time.',
+          videoId: 'p7HKvqRI_Bo',
+          thumbnailUrl: '/src/assets/images/thumb_stock_basics_1797873707364.jpg',
+          durationSeconds: 268,
+        },
+        {
+          title: 'Order Types, Bid-Ask Spread & Liquidity',
+          description:
+            'Compare market, limit, stop-loss, and bracket orders while learning how liquidity and bid-ask spreads affect trade execution quality.',
+          videoId: 'ZCFkWDUGXG8',
+          thumbnailUrl: '/src/assets/images/thumb_stock_basics_1797873707364.jpg',
+          durationSeconds: 720,
+        },
+      ],
+    },
+    {
+      title: 'Module 2: Price Action & Technical Structure',
+      description: 'Read candlestick psychology, map key support and resistance zones, and identify trend structure.',
+      lessons: [
+        {
+          title: 'Candlestick Anatomy & Market Sentiment',
+          description:
+            'Decode open, high, low, and close signals to understand buyer and seller control across intraday and swing timeframes.',
+          videoId: 'eynxyoKgpng',
+          thumbnailUrl: '/src/assets/images/thumb_technical_analysis_1797873708486.jpg',
+          durationSeconds: 900,
+        },
+        {
+          title: 'Support, Resistance & Trendline Mapping',
+          description:
+            'Build high-probability horizontal zones, evaluate breakouts versus fakeouts, and align trades with higher-timeframe structure.',
+          videoId: '7PWkN9S4h2o',
+          thumbnailUrl: '/src/assets/images/thumb_technical_analysis_1797873708486.jpg',
+          durationSeconds: 840,
+        },
+        {
+          title: 'Moving Averages & Volume Confirmation',
+          description:
+            'Combine exponential moving averages with volume profiles to filter noisy chop and confirm institutional participation.',
+          videoId: 'J1M0H1zP8rY',
+          thumbnailUrl: '/src/assets/images/thumb_technical_analysis_1797873708486.jpg',
+          durationSeconds: 780,
+        },
+      ],
+    },
+    {
+      title: 'Module 3: Option Trading Essentials',
+      description: 'Master Calls, Puts, strike selection, moneyness, intrinsic value, and option chain reading.',
+      lessons: [
+        {
+          title: 'Calls vs. Puts & Contract Payoff Diagrams',
+          description:
+            'Break down the mechanics of buying and selling option contracts, breakeven levels, and asymmetric risk-reward payoffs.',
+          videoId: '7PM4rNDr4oI',
+          thumbnailUrl: '/src/assets/images/thumb_options_chain_1797873709283.jpg',
+          durationSeconds: 660,
+        },
+        {
+          title: 'Reading the Option Chain & Open Interest',
+          description:
+            'Interpret ATM, ITM, and OTM strikes, open interest buildup, put-call ratio shifts, and expiry dynamics.',
+          videoId: 'SD7L8k9B9kQ',
+          thumbnailUrl: '/src/assets/images/thumb_options_chain_1797873709283.jpg',
+          durationSeconds: 810,
+        },
+      ],
+    },
+    {
+      title: 'Module 4: Option Greeks & Risk Management',
+      description: 'Manage Delta, Theta, Vega, Gamma, position sizing, and structured trading discipline.',
+      lessons: [
+        {
+          title: 'Understanding Option Greeks in Plain Language',
+          description:
+            'Learn how directional sensitivity, time decay, and implied volatility directly shape your option premium.',
+          videoId: 'GxmIhlIJide',
+          thumbnailUrl: '/src/assets/images/thumb_greeks_risk_1797873708256.jpg',
+          durationSeconds: 750,
+        },
+        {
+          title: 'Position Sizing & Capital Preservation Rules',
+          description:
+            'Apply the fixed fractional risk model, daily drawdown limits, and structured stop placement to protect trading capital.',
+          videoId: 'c3S0n9f2h6M',
+          thumbnailUrl: '/src/assets/images/thumb_greeks_risk_1797873708256.jpg',
+          durationSeconds: 690,
+        },
+        {
+          title: 'Building Your Trading Journal & Routine',
+          description:
+            'Establish a pre-market checklist, post-trade review habit, and execution scorecard for steady long-term improvement.',
+          videoId: 'b8_K0f9X5aQ',
+          thumbnailUrl: '/src/assets/images/thumb_live_strategies_1797873711252.jpg',
+          durationSeconds: 600,
+        },
+      ],
+    },
+  ];
+
+  seedData.forEach((mod, mIdx) => {
+    const modResult = insertModule.run(mod.title, mod.description, mIdx + 1, now, now);
+    const moduleId = Number(modResult.lastInsertRowid);
+    mod.lessons.forEach((lesson, lIdx) => {
+      insertLesson.run(
+        moduleId,
+        lesson.title,
+        lesson.description,
+        `https://www.youtube.com/watch?v=${lesson.videoId}`,
+        lesson.videoId,
+        lesson.thumbnailUrl,
+        lesson.durationSeconds,
+        lIdx + 1,
+        now,
+        now
+      );
+    });
+  });
+}
+
+export function getAcademySettings(): AcademyInfo {
+  const rows = db.prepare('SELECT key, value FROM academy_settings').all() as Array<{
+    key: string;
+    value: string;
+  }>;
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  return {
+    academyName: map.get('academyName') ?? 'WealthOn Trading Academy',
+    courseName: map.get('courseName') ?? 'Algo Trading Setup',
+    tagline: map.get('tagline') ?? 'Structured algo trading education built for disciplined execution.',
+    supportEmail: map.get('supportEmail') ?? 'help.wealthon@gmail.com',
+    supportPhone: map.get('supportPhone') ?? '8547742160',
+    courseOverview: map.get('courseOverview') ?? '',
+    announcement: map.get('announcement') ?? '',
+  };
+}
