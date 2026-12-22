@@ -2,256 +2,201 @@
   "entities": {
     "AdminUser": {
       "title": "AdminUser",
-      "description": "Authorized academy administrator record controlling RBAC access.",
+      "description": "Authorized academy administrator role document keyed by Firebase Auth UID.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "email": {
-          "type": "string",
-          "format": "email",
-          "minLength": 5,
-          "maxLength": 160
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "createdAt"]
     },
+    "AcademySettings": {
+      "title": "AcademySettings",
+      "description": "Global academy branding, support contact, and student announcement.",
+      "type": "object",
+      "properties": {
+        "academyName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "courseName": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "tagline": { "type": "string", "maxLength": 240 },
+        "supportEmail": { "type": "string", "maxLength": 160 },
+        "supportPhone": { "type": "string", "maxLength": 30 },
+        "courseOverview": { "type": "string", "maxLength": 1200 },
+        "announcement": { "type": "string", "maxLength": 600 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["academyName", "courseName", "tagline", "supportEmail", "supportPhone", "courseOverview", "announcement", "updatedAt"]
+    },
+    "MigrationSentinel": {
+      "title": "MigrationSentinel",
+      "description": "One-time cloud seed marker ensuring initial academy content is created only once.",
+      "type": "object",
+      "properties": {
+        "seededV1": { "type": "boolean" },
+        "seededAt": { "type": "string", "format": "date-time" },
+        "seededBy": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["seededV1", "seededAt", "seededBy"]
+    },
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Private student account profile containing PII isolated per owner.",
+      "description": "Student account record keyed by Firebase Auth UID with approval, plan tier, and assigned course IDs.",
       "type": "object",
       "properties": {
-        "ownerId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "name": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 100
-        },
-        "email": {
-          "type": "string",
-          "format": "email",
-          "minLength": 5,
-          "maxLength": 160
-        },
-        "mobile": {
-          "type": "string",
-          "minLength": 7,
-          "maxLength": 20,
-          "pattern": "^[0-9+\\-\\s()]{7,20}$"
-        },
-        "planTier": {
-          "type": "string",
-          "enum": ["basic", "premium"]
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["ownerId", "name", "email", "mobile", "planTier", "createdAt", "updatedAt"]
-    },
-    "CourseModule": {
-      "title": "CourseModule",
-      "description": "Published or draft training module managed by academy admins.",
-      "type": "object",
-      "properties": {
-        "title": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 160
-        },
-        "description": {
-          "type": "string",
-          "maxLength": 800
-        },
-        "sortOrder": {
-          "type": "number"
-        },
-        "isPublished": {
-          "type": "boolean"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": ["title", "description", "sortOrder", "isPublished", "createdAt", "updatedAt"]
-    },
-    "Lesson": {
-      "title": "Lesson",
-      "description": "Individual video lesson record belonging to a course module.",
-      "type": "object",
-      "properties": {
-        "moduleId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "title": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 180
-        },
-        "description": {
-          "type": "string",
-          "maxLength": 1500
-        },
-        "videoSourceId": {
-          "type": "string",
-          "minLength": 3,
-          "maxLength": 160
-        },
-        "thumbnailUrl": {
-          "type": "string",
-          "maxLength": 500
-        },
-        "durationSeconds": {
-          "type": "number"
-        },
-        "sortOrder": {
-          "type": "number"
-        },
-        "isPublished": {
-          "type": "boolean"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "mobile": { "type": "string", "minLength": 7, "maxLength": 20, "pattern": "^[0-9+\\-\\s()]{7,20}$" },
+        "approvalStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "planTier": { "type": "string", "enum": ["basic", "premium"] },
+        "isActive": { "type": "boolean" },
+        "termsAccepted": { "type": "boolean" },
+        "termsAcceptedAt": { "type": ["string", "null"], "format": "date-time" },
+        "assignedCourseIds": { "type": "array", "maxItems": 50, "items": { "type": "string" } },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "lastLoginAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "moduleId",
-        "title",
-        "description",
-        "videoSourceId",
-        "thumbnailUrl",
-        "durationSeconds",
-        "sortOrder",
-        "isPublished",
-        "createdAt",
-        "updatedAt"
+        "ownerId", "name", "email", "mobile", "approvalStatus", "planTier",
+        "isActive", "termsAccepted", "termsAcceptedAt", "assignedCourseIds",
+        "createdAt", "updatedAt", "lastLoginAt"
       ]
     },
     "LessonProgress": {
       "title": "LessonProgress",
-      "description": "Per-student lesson playback progress isolated to the student owner.",
+      "description": "Per-student lesson watch progress synced across all devices.",
       "type": "object",
       "properties": {
-        "ownerId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "lessonId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "lastPositionSeconds": {
-          "type": "number"
-        },
-        "watchedPercentage": {
-          "type": "number"
-        },
-        "isCompleted": {
-          "type": "boolean"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lessonId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "moduleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lastPositionSeconds": { "type": "number", "minimum": 0, "maximum": 36000 },
+        "maxWatchedSeconds": { "type": "number", "minimum": 0, "maximum": 36000 },
+        "watchedSecondsTotal": { "type": "number", "minimum": 0, "maximum": 360000 },
+        "videoDurationSeconds": { "type": "number", "minimum": 0, "maximum": 36000 },
+        "watchedPercentage": { "type": "number", "minimum": 0, "maximum": 100 },
+        "isCompleted": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "ownerId",
-        "lessonId",
-        "lastPositionSeconds",
-        "watchedPercentage",
-        "isCompleted",
-        "updatedAt"
+        "ownerId", "lessonId", "courseId", "moduleId",
+        "lastPositionSeconds", "maxWatchedSeconds", "watchedSecondsTotal",
+        "videoDurationSeconds", "watchedPercentage", "isCompleted", "updatedAt"
       ]
     },
-    "AcademyNotice": {
-      "title": "AcademyNotice",
-      "description": "Announcement published by academy administrators for students.",
+    "NoticeReadMeta": {
+      "title": "NoticeReadMeta",
+      "description": "Tracks when the student last opened the Notices tab.",
       "type": "object",
       "properties": {
-        "title": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 160
-        },
-        "message": {
-          "type": "string",
-          "minLength": 2,
-          "maxLength": 2000
-        },
-        "isImportant": {
-          "type": "boolean"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "lastReadAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "lastReadAt"]
+    },
+    "Course": {
+      "title": "Course",
+      "description": "Course catalog record containing modules and video lessons.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "description": { "type": "string", "maxLength": 1200 },
+        "thumbnailUrl": { "type": "string", "maxLength": 500 },
+        "badge": { "type": "string", "maxLength": 40 },
+        "sortOrder": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "isPublished": { "type": "boolean" },
+        "totalModules": { "type": "number", "minimum": 0, "maximum": 500 },
+        "totalLessons": { "type": "number", "minimum": 0, "maximum": 5000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title", "description", "thumbnailUrl", "badge", "sortOrder",
+        "isPublished", "totalModules", "totalLessons", "createdAt", "updatedAt"
+      ]
+    },
+    "CourseModule": {
+      "title": "CourseModule",
+      "description": "Module belonging to a specific course.",
+      "type": "object",
+      "properties": {
+        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "sortOrder": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "isPublished": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["courseId", "title", "description", "sortOrder", "isPublished", "createdAt", "updatedAt"]
+    },
+    "Lesson": {
+      "title": "Lesson",
+      "description": "Individual video lesson within a course module.",
+      "type": "object",
+      "properties": {
+        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "moduleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1500 },
+        "youtubeUrl": { "type": "string", "minLength": 5, "maxLength": 600 },
+        "youtubeVideoId": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "thumbnailUrl": { "type": "string", "maxLength": 500 },
+        "durationSeconds": { "type": "number", "minimum": 0, "maximum": 36000 },
+        "sortOrder": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "isPublished": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "courseId", "moduleId", "title", "description", "youtubeUrl", "youtubeVideoId",
+        "thumbnailUrl", "durationSeconds", "sortOrder", "isPublished", "createdAt", "updatedAt"
+      ]
+    },
+    "QuickLink": {
+      "title": "QuickLink",
+      "description": "External broker, tool, or community card shown in Quick Links.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 500 },
+        "url": { "type": "string", "minLength": 5, "maxLength": 600 },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "badge": { "type": "string", "maxLength": 40 },
+        "sortOrder": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "isPublished": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "description", "url", "imageUrl", "badge", "sortOrder", "isPublished", "createdAt", "updatedAt"]
+    },
+    "Notice": {
+      "title": "Notice",
+      "description": "Academy announcement visible to signed-in students.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "message": { "type": "string", "minLength": 2, "maxLength": 2000 },
+        "isImportant": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["title", "message", "isImportant", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
-    "/admins/{adminUid}": {
-      "schema": { "$ref": "#/entities/AdminUser" },
-      "description": "Role lookup table granting admin permissions only to trusted administrators."
-    },
-    "/users/{userId}": {
-      "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Private student profiles isolated to the owner and verified admins."
-    },
-    "/users/{userId}/progress/{lessonId}": {
-      "schema": { "$ref": "#/entities/LessonProgress" },
-      "description": "Per-student lesson progress records strictly owned by userId."
-    },
-    "/modules/{moduleId}": {
-      "schema": { "$ref": "#/entities/CourseModule" },
-      "description": "Course modules managed exclusively by academy administrators."
-    },
-    "/modules/{moduleId}/lessons/{lessonId}": {
-      "schema": { "$ref": "#/entities/Lesson" },
-      "description": "Lessons belonging to a module, readable by signed-in verified users and writable only by admins."
-    },
-    "/notices/{noticeId}": {
-      "schema": { "$ref": "#/entities/AcademyNotice" },
-      "description": "Academy notices published by administrators and readable by signed-in verified users."
-    }
+    "/admins/{adminUid}": { "schema": "#/entities/AdminUser", "description": "Admin role documents" },
+    "/settings/academy": { "schema": "#/entities/AcademySettings", "description": "Academy branding and support settings" },
+    "/settings/migrations": { "schema": "#/entities/MigrationSentinel", "description": "One-time initial seed sentinel" },
+    "/users/{userId}": { "schema": "#/entities/UserProfile", "description": "Private student profiles" },
+    "/users/{userId}/progress/{lessonId}": { "schema": "#/entities/LessonProgress", "description": "Cross-device lesson progress" },
+    "/users/{userId}/meta/{docId}": { "schema": "#/entities/NoticeReadMeta", "description": "Student notice read marker" },
+    "/courses/{courseId}": { "schema": "#/entities/Course", "description": "Course catalog entries" },
+    "/courses/{courseId}/modules/{moduleId}": { "schema": "#/entities/CourseModule", "description": "Modules inside a course" },
+    "/courses/{courseId}/modules/{moduleId}/lessons/{lessonId}": { "schema": "#/entities/Lesson", "description": "Video lessons inside a module" },
+    "/quickLinks/{linkId}": { "schema": "#/entities/QuickLink", "description": "Student portal quick links" },
+    "/notices/{noticeId}": { "schema": "#/entities/Notice", "description": "Academy notices" }
   }
 }

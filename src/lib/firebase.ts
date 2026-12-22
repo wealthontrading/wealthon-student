@@ -1,5 +1,5 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import { getAuth, type Auth } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -7,6 +7,19 @@ const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+
+// Named secondary Firebase Auth app lets Admin create student Email/Password accounts
+// without signing out of the primary Admin session.
+const SECONDARY_APP_NAME = 'wealthon-admin-provisioner';
+let cachedSecondaryAuth: Auth | null = null;
+
+export function getSecondaryAuth(): Auth {
+  if (cachedSecondaryAuth) return cachedSecondaryAuth;
+  const existing = getApps().find((a) => a.name === SECONDARY_APP_NAME);
+  const secondaryApp = existing ?? initializeApp(firebaseConfig, SECONDARY_APP_NAME);
+  cachedSecondaryAuth = getAuth(secondaryApp);
+  return cachedSecondaryAuth;
+}
 
 export enum OperationType {
   CREATE = 'create',

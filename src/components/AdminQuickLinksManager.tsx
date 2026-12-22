@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { QuickLinkItem } from '../shared/types';
 import { ApiError, apiRequest } from '../lib/api';
+import { deleteAdminQuickLink, saveAdminQuickLink } from '../lib/firestoreStore';
 import { ConfirmModal } from './BrandUI';
 
 interface AdminQuickLinksManagerProps {
@@ -92,7 +93,12 @@ export function AdminQuickLinksManager({
       setImageUrl(res.url);
       onNotify('success', 'Image uploaded successfully.');
     } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Unable to upload image.');
+      onNotify(
+        'error',
+        err instanceof ApiError
+          ? err.message
+          : 'Unable to upload image. You can also paste an image URL below.'
+      );
     } finally {
       setUploadingImage(false);
     }
@@ -102,7 +108,8 @@ export function AdminQuickLinksManager({
     e.preventDefault();
     setSaving(true);
     try {
-      const payload = {
+      const updated = await saveAdminQuickLink({
+        id: editing?.id,
         title: title.trim(),
         description: description.trim(),
         url: url.trim(),
@@ -110,21 +117,12 @@ export function AdminQuickLinksManager({
         badge: badge.trim(),
         sortOrder,
         isPublished,
-      };
-      const res = editing
-        ? await apiRequest<{ links: QuickLinkItem[]; message: string }>(
-            `/api/admin/quick-links/${editing.id}`,
-            { method: 'PUT', json: payload }
-          )
-        : await apiRequest<{ links: QuickLinkItem[]; message: string }>('/api/admin/quick-links', {
-            method: 'POST',
-            json: payload,
-          });
-      onLinksChange(res.links);
+      });
+      onLinksChange(updated);
       setModalOpen(false);
-      onNotify('success', res.message);
+      onNotify('success', editing ? 'Quick link updated.' : 'Quick link added.');
     } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Failed to save quick link.');
+      onNotify('error', err instanceof Error ? err.message : 'Failed to save quick link.');
     } finally {
       setSaving(false);
     }
@@ -132,14 +130,14 @@ export function AdminQuickLinksManager({
 
   async function handleTogglePublish(link: QuickLinkItem) {
     try {
-      const res = await apiRequest<{ links: QuickLinkItem[] }>(`/api/admin/quick-links/${link.id}`, {
-        method: 'PUT',
-        json: { isPublished: !link.isPublished },
+      const updated = await saveAdminQuickLink({
+        id: link.id,
+        isPublished: !link.isPublished,
       });
-      onLinksChange(res.links);
+      onLinksChange(updated);
       onNotify('info', link.isPublished ? 'Link hidden from students.' : 'Link visible to students.');
     } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Could not update visibility.');
+      onNotify('error', err instanceof Error ? err.message : 'Could not update visibility.');
     }
   }
 
@@ -151,31 +149,22 @@ export function AdminQuickLinksManager({
     try {
       const orderA = current.sortOrder === target.sortOrder ? index + 1 : current.sortOrder;
       const orderB = current.sortOrder === target.sortOrder ? swapIndex + 1 : target.sortOrder;
-      await apiRequest(`/api/admin/quick-links/${current.id}`, {
-        method: 'PUT',
-        json: { sortOrder: orderB },
-      });
-      const res = await apiRequest<{ links: QuickLinkItem[] }>(
-        `/api/admin/quick-links/${target.id}`,
-        { method: 'PUT', json: { sortOrder: orderA } }
-      );
-      onLinksChange(res.links);
+      await saveAdminQuickLink({ id: current.id, sortOrder: orderB });
+      const updated = await saveAdminQuickLink({ id: target.id, sortOrder: orderA });
+      onLinksChange(updated);
     } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Could not reorder links.');
+      onNotify('error', err instanceof Error ? err.message : 'Could not reorder links.');
     }
   }
 
   async function handleConfirmDelete() {
     if (!deleteTarget) return;
     try {
-      const res = await apiRequest<{ links: QuickLinkItem[]; message: string }>(
-        `/api/admin/quick-links/${deleteTarget.id}`,
-        { method: 'DELETE' }
-      );
-      onLinksChange(res.links);
-      onNotify('success', res.message);
+      const updated = await deleteAdminQuickLink(deleteTarget.id);
+      onLinksChange(updated);
+      onNotify('success', 'Quick link deleted.');
     } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Could not delete quick link.');
+      onNotify('error', err instanceof Error ? err.message : 'Could not delete quick link.');
     } finally {
       setDeleteTarget(null);
     }

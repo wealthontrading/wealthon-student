@@ -1,19 +1,18 @@
-import type {
-  AdminCourse,
-  AdminLesson,
-  AdminModule,
-  AdminStats,
-  AdminStudentDetail,
-  AdminStudentRow,
-  LessonProgressView,
-  NoticeItem,
-  QuickLinkItem,
-  StudentCourseSummary,
-  StudentDashboardSummary,
-  StudentLesson,
-  StudentModule,
-  StudentProfile,
-} from '../shared/types.js';
+// Legacy SQLite helper kept decoupled from client Firestore string-ID types.
+type AdminCourse = any;
+type AdminLesson = any;
+type AdminModule = any;
+type AdminStats = any;
+type AdminStudentDetail = any;
+type AdminStudentRow = any;
+type LessonProgressView = any;
+type NoticeItem = any;
+type QuickLinkItem = any;
+type StudentCourseSummary = any;
+type StudentDashboardSummary = any;
+type StudentLesson = any;
+type StudentModule = any;
+type StudentProfile = any;
 import { db, getAcademySettings } from './db.js';
 import { defaultYouTubeThumbnail } from './youtube.js';
 
@@ -681,7 +680,7 @@ export function getAdminStudentDetail(studentId: number): AdminStudentDetail | n
     const isInAssignedCourse =
       assignedCourseIds.length === 0 || (mod.courseId !== undefined && assignedCourseIds.includes(mod.courseId));
 
-    const lessons = mod.lessons.map((lesson) => {
+    const lessons = mod.lessons.map((lesson: any) => {
       const p = progressMap.get(lesson.id);
       const pct = p ? roundOneDecimal(Math.min(100, Math.max(0, p.watched_percentage))) : 0;
       const isCompleted = p ? p.is_completed === 1 : false;

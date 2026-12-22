@@ -24,13 +24,27 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import type {
+  LessonProgressView,
   NoticeItem,
   QuickLinkItem,
   StudentDashboardSummary,
   StudentLesson,
   StudentProfile,
 } from '../shared/types';
-import { ApiError, apiRequest, formatDate, formatDateTime, formatDuration } from '../lib/api';
+import { formatDate, formatDateTime, formatDuration } from '../lib/api';
+import {
+  changeCurrentUserPassword,
+  fetchQuickLinks,
+  fetchStudentDashboard,
+  fetchStudentNotices,
+  formatAuthError,
+  markAllNoticesRead,
+  subscribeCoursesCatalog,
+  subscribeNotices,
+  subscribeQuickLinks,
+  subscribeStudentProgress,
+  updateStudentOwnProfile,
+} from '../lib/firestoreStore';
 import { AcademyLogo, BullLoader, ProgressBar, SafeThumbnail } from './BrandUI';
 import { YouTubeLessonPlayer } from './YouTubeLessonPlayer';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -43,22 +57,30 @@ const PREMIUM_SUPPORT_WA = 'https://wa.me/918547742160';
 
 interface StudentPortalProps {
   initialStudent: StudentProfile;
+  isAdminPreview?: boolean;
+  onSwitchToAdminView?: () => void;
   onLogout: () => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
-export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPortalProps) {
+export function StudentPortal({
+  initialStudent,
+  isAdminPreview,
+  onSwitchToAdminView,
+  onLogout,
+  onNotify,
+}: StudentPortalProps) {
   const [tab, setTab] = useState<StudentTab>('dashboard');
   const [dashboard, setDashboard] = useState<StudentDashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [selectedCourseId, setSelectedCourseId] = useState<number | null>(null);
-  const [activeLessonId, setActiveLessonId] = useState<number | null>(null);
+  const [selectedCourseId, setSelectedCourseId] = useState<string | null>(null);
+  const [activeLessonId, setActiveLessonId] = useState<string | null>(null);
   const [lessonSearch, setLessonSearch] = useState('');
   // Exclusive accordion: only one module stays open at a time
-  const [expandedModuleId, setExpandedModuleId] = useState<number | null>(null);
+  const [expandedModuleId, setExpandedModuleId] = useState<string | null>(null);
 
   // Notices state
   const [notices, setNotices] = useState<NoticeItem[]>([]);
@@ -95,10 +117,14 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
   const [supportOtherText, setSupportOtherText] = useState('');
   const [supportFormError, setSupportFormError] = useState<string | null>(null);
 
+  const assignedCoursesKey = (initialStudent.assignedCourseIds ?? []).join(',');
+
   const fetchDashboard = useCallback(async () => {
     try {
       setError(null);
-      const data = await apiRequest<StudentDashboardSummary>('/api/student/dashboard');
+      const data = await fetchStudentDashboard(initialStudent.id, {
+        isAdminPreview,
+      });
       setDashboard(data);
       setUnreadNoticeCount(data.unreadNoticeCount ?? 0);
       setProfileName(data.student.name);
@@ -116,42 +142,202 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
         return data.modules[0]?.id ?? null;
       });
     } catch (err) {
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        onNotify('error', err.message);
-        onLogout();
-        return;
-      }
-      setError(err instanceof ApiError ? err.message : 'Unable to load your course dashboard.');
+      setError(err instanceof Error ? err.message : 'Unable to load your course dashboard.');
     } finally {
       setLoading(false);
     }
-  }, [onLogout, onNotify]);
+  }, [initialStudent.id, isAdminPreview]);
 
   useEffect(() => {
     void fetchDashboard();
-  }, [fetchDashboard]);
+  }, [fetchDashboard, assignedCoursesKey]);
 
-  const loadNotices = useCallback(async (markRead = false) => {
-    setLoadingNotices(true);
-    try {
-      const data = markRead
-        ? await apiRequest<{ notices: NoticeItem[]; unreadCount: number }>('/api/student/notices/mark-read', {
-            method: 'POST',
-            json: {},
-          })
-        : await apiRequest<{ notices: NoticeItem[]; unreadCount: number }>('/api/student/notices');
-      setNotices(data.notices);
-      setUnreadNoticeCount(data.unreadCount);
-      setDashboard((prev) => (prev ? { ...prev, unreadNoticeCount: data.unreadCount } : prev));
-    } catch (err) {
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        onNotify('error', err.message);
-        onLogout();
+  const applyProgressMapToDashboard = useCallback(
+    (progressMap: Map<string, LessonProgressView>) => {
+      setDashboard((prev) => {
+        if (!prev) return prev;
+        let totalLessons = 0;
+        let completedLessons = 0;
+        let totalPctSum = 0;
+
+        const nextCourses = prev.courses.map((course) => {
+          if (!course.isUnlocked) return course;
+          let courseCompleted = 0;
+          let coursePctSum = 0;
+          let courseTotal = 0;
+
+          const nextModules = course.modules.map((mod) => {
+            let modCompleted = 0;
+            let modPctSum = 0;
+            const nextLessons = mod.lessons.map((lesson) => {
+              const incoming = progressMap.get(lesson.id);
+              const progress = incoming
+                ? {
+                    ...lesson.progress,
+                    ...incoming,
+                    videoDurationSeconds:
+                      incoming.videoDurationSeconds > 0
+                        ? incoming.videoDurationSeconds
+                        : lesson.progress.videoDurationSeconds,
+                  }
+                : lesson.progress;
+              if (progress.isCompleted) {
+                modCompleted += 1;
+                courseCompleted += 1;
+                completedLessons += 1;
+              }
+              modPctSum += progress.watchedPercentage;
+              coursePctSum += progress.watchedPercentage;
+              totalPctSum += progress.watchedPercentage;
+              courseTotal += 1;
+              totalLessons += 1;
+              return { ...lesson, progress };
+            });
+
+            return {
+              ...mod,
+              completedLessons: modCompleted,
+              progressPercentage:
+                nextLessons.length > 0
+                  ? Math.round((modPctSum / nextLessons.length) * 10) / 10
+                  : 0,
+              lessons: nextLessons,
+            };
+          });
+
+          return {
+            ...course,
+            completedLessons: courseCompleted,
+            progressPercentage:
+              courseTotal > 0 ? Math.round((coursePctSum / courseTotal) * 10) / 10 : 0,
+            modules: nextModules,
+          };
+        });
+
+        const nextAllModules = nextCourses.flatMap((c) => (c.isUnlocked ? c.modules : []));
+        const overallProgressPercentage =
+          totalLessons > 0 ? Math.round((totalPctSum / totalLessons) * 10) / 10 : 0;
+
+        return {
+          ...prev,
+          courses: nextCourses,
+          modules: nextAllModules,
+          completedLessons,
+          pendingLessons: Math.max(0, totalLessons - completedLessons),
+          overallProgressPercentage,
+          courseCompleted: totalLessons > 0 && completedLessons === totalLessons,
+        };
+      });
+    },
+    []
+  );
+
+  // Sync course catalog, watch progress, notices, and quick links in real time across devices
+  useEffect(() => {
+    const unsubCourses = subscribeCoursesCatalog(() => {
+      void fetchDashboard();
+    });
+    const unsubProgress = subscribeStudentProgress(initialStudent.id, (progressMap) => {
+      applyProgressMapToDashboard(progressMap);
+    });
+    const unsubNotices = subscribeNotices((items) => {
+      setNotices(items);
+    });
+    const unsubQuickLinks = subscribeQuickLinks(false, (links) => {
+      setQuickLinks(links);
+    });
+    return () => {
+      unsubCourses();
+      unsubProgress();
+      unsubNotices();
+      unsubQuickLinks();
+    };
+  }, [initialStudent.id, fetchDashboard, applyProgressMapToDashboard]);
+
+  const handleProgressSaved = useCallback((lessonId: string, progress: LessonProgressView) => {
+    setDashboard((prev) => {
+      if (!prev) return prev;
+      let totalLessons = 0;
+      let completedLessons = 0;
+      let totalPctSum = 0;
+
+      const nextCourses = prev.courses.map((course) => {
+        if (!course.isUnlocked) return course;
+        let courseCompleted = 0;
+        let coursePctSum = 0;
+        let courseTotal = 0;
+
+        const nextModules = course.modules.map((mod) => {
+          let modCompleted = 0;
+          let modPctSum = 0;
+          const nextLessons = mod.lessons.map((lesson) => {
+            const p = lesson.id === lessonId ? progress : lesson.progress;
+            if (p.isCompleted) {
+              modCompleted += 1;
+              courseCompleted += 1;
+              completedLessons += 1;
+            }
+            modPctSum += p.watchedPercentage;
+            coursePctSum += p.watchedPercentage;
+            totalPctSum += p.watchedPercentage;
+            courseTotal += 1;
+            totalLessons += 1;
+            return lesson.id === lessonId ? { ...lesson, progress } : lesson;
+          });
+          return {
+            ...mod,
+            completedLessons: modCompleted,
+            progressPercentage:
+              nextLessons.length > 0
+                ? Math.round((modPctSum / nextLessons.length) * 10) / 10
+                : 0,
+            lessons: nextLessons,
+          };
+        });
+
+        return {
+          ...course,
+          completedLessons: courseCompleted,
+          progressPercentage:
+            courseTotal > 0 ? Math.round((coursePctSum / courseTotal) * 10) / 10 : 0,
+          modules: nextModules,
+        };
+      });
+
+      const nextAllModules = nextCourses.flatMap((c) => (c.isUnlocked ? c.modules : []));
+      return {
+        ...prev,
+        courses: nextCourses,
+        modules: nextAllModules,
+        completedLessons,
+        pendingLessons: Math.max(0, totalLessons - completedLessons),
+        overallProgressPercentage:
+          totalLessons > 0 ? Math.round((totalPctSum / totalLessons) * 10) / 10 : 0,
+        courseCompleted: totalLessons > 0 && completedLessons === totalLessons,
+      };
+    });
+  }, []);
+
+  const loadNotices = useCallback(
+    async (markRead = false) => {
+      setLoadingNotices(true);
+      try {
+        if (markRead) {
+          await markAllNoticesRead(initialStudent.id);
+        }
+        const data = await fetchStudentNotices(initialStudent.id);
+        setNotices(data.notices);
+        const nextUnread = markRead ? 0 : data.unreadCount;
+        setUnreadNoticeCount(nextUnread);
+        setDashboard((prev) => (prev ? { ...prev, unreadNoticeCount: nextUnread } : prev));
+      } catch {
+        // Non-fatal
+      } finally {
+        setLoadingNotices(false);
       }
-    } finally {
-      setLoadingNotices(false);
-    }
-  }, [onLogout, onNotify]);
+    },
+    [initialStudent.id]
+  );
 
   useEffect(() => {
     if (tab === 'notices') {
@@ -163,19 +349,14 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
     setLoadingQuickLinks(true);
     setQuickLinksError(null);
     try {
-      const data = await apiRequest<{ links: QuickLinkItem[] }>('/api/student/quick-links');
-      setQuickLinks(data.links);
+      const links = await fetchQuickLinks(false);
+      setQuickLinks(links);
     } catch (err) {
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        onNotify('error', err.message);
-        onLogout();
-        return;
-      }
-      setQuickLinksError(err instanceof ApiError ? err.message : 'Unable to load quick links.');
+      setQuickLinksError(err instanceof Error ? err.message : 'Unable to load quick links.');
     } finally {
       setLoadingQuickLinks(false);
     }
-  }, [onLogout, onNotify]);
+  }, []);
 
   useEffect(() => {
     if (tab === 'quick-links') {
@@ -191,8 +372,8 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
   }, [coursesList, selectedCourseId]);
 
   const flatLessons = useMemo(() => {
-    if (!activeCourse) return [] as Array<{ lesson: StudentLesson; moduleId: number; moduleTitle: string }>;
-    const list: Array<{ lesson: StudentLesson; moduleId: number; moduleTitle: string }> = [];
+    if (!activeCourse) return [] as Array<{ lesson: StudentLesson; moduleId: string; moduleTitle: string }>;
+    const list: Array<{ lesson: StudentLesson; moduleId: string; moduleTitle: string }> = [];
     for (const mod of activeCourse.modules) {
       for (const lesson of mod.lessons) {
         list.push({ lesson, moduleId: mod.id, moduleTitle: mod.title });
@@ -235,7 +416,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  function openCourse(courseId: number) {
+  function openCourse(courseId: string) {
     const target = coursesList.find((c) => c.id === courseId);
     if (!target || !target.isUnlocked) return;
     setSelectedCourseId(target.id);
@@ -251,7 +432,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  function openLesson(lessonId: number) {
+  function openLesson(lessonId: string) {
     setActiveLessonId(lessonId);
     if (dashboard) {
       const ownerCourse = (dashboard.courses ?? []).find(
@@ -272,7 +453,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  function handleToggleModule(moduleId: number) {
+  function handleToggleModule(moduleId: string) {
     setExpandedModuleId((prev) => (prev === moduleId ? null : moduleId));
   }
 
@@ -280,14 +461,14 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
     e.preventDefault();
     setSavingProfile(true);
     try {
-      const res = await apiRequest<{ student: StudentProfile }>('/api/student/profile', {
-        method: 'PUT',
-        json: { name: profileName, mobile: profileMobile },
+      const updated = await updateStudentOwnProfile(initialStudent.id, {
+        name: profileName,
+        mobile: profileMobile,
       });
-      setDashboard((prev) => (prev ? { ...prev, student: res.student } : prev));
+      setDashboard((prev) => (prev ? { ...prev, student: updated } : prev));
       onNotify('success', 'Profile details updated.');
     } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Failed to update profile.');
+      onNotify('error', err instanceof Error ? err.message : 'Failed to update profile.');
     } finally {
       setSavingProfile(false);
     }
@@ -301,16 +482,13 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
     }
     setSavingPassword(true);
     try {
-      const res = await apiRequest<{ message: string }>('/api/student/change-password', {
-        method: 'POST',
-        json: { currentPassword, newPassword },
-      });
+      await changeCurrentUserPassword(currentPassword, newPassword);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
-      onNotify('success', res.message);
+      onNotify('success', 'Password updated successfully.');
     } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Failed to update password.');
+      onNotify('error', formatAuthError(err));
     } finally {
       setSavingPassword(false);
     }
@@ -487,6 +665,16 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
             </p>
             <ProgressBar value={dashboard?.overallProgressPercentage ?? 0} size="sm" className="mt-2" />
           </div>
+          {onSwitchToAdminView && (
+            <button
+              type="button"
+              onClick={onSwitchToAdminView}
+              className="w-full flex items-center gap-2.5 px-3.5 py-2 rounded-lg text-sm font-semibold text-[#4C1D95] bg-[#F3EFFE] hover:bg-[#EDE9FE] transition-colors whitespace-nowrap shrink-0"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Back to Admin</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onLogout}
@@ -584,6 +772,19 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                 </p>
                 <ProgressBar value={dashboard?.overallProgressPercentage ?? 0} size="sm" className="mt-2" />
               </div>
+              {onSwitchToAdminView && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onSwitchToAdminView();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg text-sm font-semibold text-[#4C1D95] bg-[#F3EFFE]"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Back to Admin</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onLogout}
@@ -1204,8 +1405,9 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                         <>
                           <div className="bg-white w-full rounded-none sm:rounded-2xl border-b sm:border border-[#E5E0F2] p-0 sm:p-3">
                             <YouTubeLessonPlayer
+                              studentUid={currentStudent.id}
                               lesson={activeEntry.lesson}
-                              onDashboardUpdated={(updated) => setDashboard(updated)}
+                              onProgressSaved={handleProgressSaved}
                             />
                           </div>
 

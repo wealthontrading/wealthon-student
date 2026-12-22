@@ -14,8 +14,9 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { StudentDashboardSummary, StudentLesson } from '../shared/types';
-import { apiRequest, formatDuration, sendProgressKeepalive } from '../lib/api';
+import type { LessonProgressView, StudentLesson } from '../shared/types';
+import { formatDuration } from '../lib/api';
+import { saveLessonProgress } from '../lib/firestoreStore';
 import { BullLoader } from './BrandUI';
 
 interface YTPlayerInstance {
@@ -254,11 +255,16 @@ const DrivePreviewFrame = React.memo(function DrivePreviewFrame({
 });
 
 interface YouTubeLessonPlayerProps {
+  studentUid: string;
   lesson: StudentLesson;
-  onDashboardUpdated: (dashboard: StudentDashboardSummary) => void;
+  onProgressSaved: (lessonId: string, progress: LessonProgressView) => void;
 }
 
-export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLessonPlayerProps) {
+export function YouTubeLessonPlayer({
+  studentUid,
+  lesson,
+  onProgressSaved,
+}: YouTubeLessonPlayerProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const frameWrapperRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
@@ -270,8 +276,11 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
   const knownDurationRef = useRef<number>(lesson.progress.videoDurationSeconds || lesson.durationSeconds || 0);
   const isPlayingRef = useRef<boolean>(false);
   const syncingRef = useRef<boolean>(false);
-  const lessonIdRef = useRef<number>(lesson.id);
-  const onDashboardUpdatedRef = useRef(onDashboardUpdated);
+  const lessonIdRef = useRef<string>(lesson.id);
+  const courseIdRef = useRef<string>(lesson.courseId || 'course_1');
+  const moduleIdRef = useRef<string>(lesson.moduleId);
+  const studentUidRef = useRef<string>(studentUid);
+  const onProgressSavedRef = useRef(onProgressSaved);
 
   const [playerError, setPlayerError] = useState<string | null>(null);
   const [resumedFrom, setResumedFrom] = useState<number | null>(null);
@@ -385,7 +394,10 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
   }, [isPseudoFullscreen]);
 
   lessonIdRef.current = lesson.id;
-  onDashboardUpdatedRef.current = onDashboardUpdated;
+  courseIdRef.current = lesson.courseId || 'course_1';
+  moduleIdRef.current = lesson.moduleId;
+  studentUidRef.current = studentUid;
+  onProgressSavedRef.current = onProgressSaved;
 
   const isGoogleDrive = lesson.youtubeVideoId.startsWith('gdrive:');
   const googleDriveId = isGoogleDrive ? lesson.youtubeVideoId.slice(7) : '';
@@ -406,33 +418,24 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
       if (document.visibilityState !== 'visible' && !keepalive) return;
       const prev = lastSyncedTimeRef.current;
       const next = dur > 0 ? Math.min(dur, elapsed) : elapsed;
+      const delta = Math.max(0, Math.min(60, next - prev));
       lastSyncedTimeRef.current = next;
       lastSampleTimeRef.current = next;
-      if (keepalive) {
-        sendProgressKeepalive(lessonIdRef.current, {
-          currentTimeSeconds: next,
-          previousTimeSeconds: prev,
-          durationSeconds: dur,
-          event,
-        });
-        return;
-      }
-      void apiRequest<{ dashboard: StudentDashboardSummary }>(
-        `/api/student/lessons/${lessonIdRef.current}/progress`,
-        {
-          method: 'POST',
-          json: {
-            currentTimeSeconds: next,
-            previousTimeSeconds: prev,
-            durationSeconds: dur,
-            event,
-          },
-        }
-      )
-        .then((res) => {
-          if (res.dashboard) onDashboardUpdatedRef.current(res.dashboard);
+      if (!studentUidRef.current) return;
+      void saveLessonProgress(studentUidRef.current, {
+        lessonId: lessonIdRef.current,
+        courseId: courseIdRef.current,
+        moduleId: moduleIdRef.current,
+        currentPositionSeconds: next,
+        durationSeconds: dur,
+        watchedDeltaSeconds: delta,
+        markCompleted: false,
+      })
+        .then((saved) => {
+          onProgressSavedRef.current(lessonIdRef.current, saved);
         })
         .catch(() => {});
+      void event;
     };
 
     const tickTimer = window.setInterval(() => {
@@ -453,9 +456,9 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isGoogleDrive, lesson.id, googleDriveId]);
 
-  const syncYouTubeProgress = async (event: 'tick' | 'pause' | 'ended', keepalive = false) => {
+  const syncYouTubeProgress = async (event: 'tick' | 'pause' | 'ended', _keepalive = false) => {
     const player = playerRef.current;
-    if (!player) return;
+    if (!player || !studentUidRef.current) return;
 
     let current = lastSampleTimeRef.current;
     let duration = knownDurationRef.current;
@@ -472,39 +475,25 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     }
 
     const prev = lastSyncedTimeRef.current;
+    const delta = Math.max(0, Math.min(60, current - prev));
     lastSampleTimeRef.current = current;
     lastSyncedTimeRef.current = current;
 
-    if (keepalive) {
-      sendProgressKeepalive(lessonIdRef.current, {
-        currentTimeSeconds: current,
-        previousTimeSeconds: prev,
-        durationSeconds: duration,
-        event,
-      });
-      return;
-    }
-
-    if (syncingRef.current) return;
+    if (syncingRef.current && event !== 'ended' && event !== 'pause') return;
     syncingRef.current = true;
     try {
-      const res = await apiRequest<{ dashboard: StudentDashboardSummary }>(
-        `/api/student/lessons/${lessonIdRef.current}/progress`,
-        {
-          method: 'POST',
-          json: {
-            currentTimeSeconds: current,
-            previousTimeSeconds: prev,
-            durationSeconds: duration,
-            event,
-          },
-        }
-      );
-      if (res.dashboard) {
-        onDashboardUpdatedRef.current(res.dashboard);
-      }
+      const saved = await saveLessonProgress(studentUidRef.current, {
+        lessonId: lessonIdRef.current,
+        courseId: courseIdRef.current,
+        moduleId: moduleIdRef.current,
+        currentPositionSeconds: current,
+        durationSeconds: duration,
+        watchedDeltaSeconds: delta,
+        markCompleted: event === 'ended',
+      });
+      onProgressSavedRef.current(lessonIdRef.current, saved);
     } catch {
-      // Silent background sync
+      // Silent background save
     } finally {
       syncingRef.current = false;
     }
@@ -847,12 +836,21 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
       window.removeEventListener('pagehide', handlePageHide);
 
       if (playerRef.current) {
-        sendProgressKeepalive(lessonIdRef.current, {
-          currentTimeSeconds: lastSampleTimeRef.current,
-          previousTimeSeconds: lastSyncedTimeRef.current,
-          durationSeconds: knownDurationRef.current,
-          event: 'pause',
-        });
+        const delta = Math.max(
+          0,
+          Math.min(60, lastSampleTimeRef.current - lastSyncedTimeRef.current)
+        );
+        if (studentUidRef.current) {
+          void saveLessonProgress(studentUidRef.current, {
+            lessonId: lessonIdRef.current,
+            courseId: courseIdRef.current,
+            moduleId: moduleIdRef.current,
+            currentPositionSeconds: lastSampleTimeRef.current,
+            durationSeconds: knownDurationRef.current,
+            watchedDeltaSeconds: delta,
+            markCompleted: false,
+          }).catch(() => {});
+        }
         try {
           playerRef.current.destroy();
         } catch {

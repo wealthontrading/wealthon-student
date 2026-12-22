@@ -5,34 +5,44 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
-  Laptop,
   Loader2,
   Lock,
-  LogOut,
   ShieldCheck,
-  Smartphone,
   UserPlus,
   X,
 } from 'lucide-react';
-import type { ActiveDeviceSession, PublicCoursePreview, StudentProfile } from '../shared/types';
-import { ApiError, apiRequest, formatDateTime, setAuthToken } from '../lib/api';
+import {
+  ADMIN_ID_SHORTHAND,
+  BOOTSTRAP_ADMIN_EMAIL,
+  fetchAcademyInfo,
+  formatAuthError,
+  registerStudentWithPassword,
+  requestPasswordResetEmail,
+  setupBootstrapAdminAccount,
+  signInWithEmailOrId,
+} from '../lib/firestoreStore';
 import { AcademyLogo } from './BrandUI';
 
-type AuthMode = 'student-login' | 'student-register' | 'forgot-password' | 'admin-login' | 'device-limit';
+type AuthMode =
+  | 'student-login'
+  | 'student-register'
+  | 'forgot-password'
+  | 'admin-login'
+  | 'admin-setup';
 
 const REMEMBER_EMAIL_KEY = 'wealthon_remember_email';
 
 interface AuthPortalProps {
-  onStudentLogin: (student: StudentProfile, expiresAt?: string) => void;
-  onAdminLogin: (admin: { id: number; adminId: string; updatedAt: string }) => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
+  onRequestMode?: 'student' | 'admin';
+  onAuthCompleted?: () => void;
 }
 
-export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPortalProps) {
-  const [mode, setMode] = useState<AuthMode>('student-login');
+export function AuthPortal({ onNotify, onRequestMode, onAuthCompleted }: AuthPortalProps) {
+  const [mode, setMode] = useState<AuthMode>(
+    onRequestMode === 'admin' ? 'admin-login' : 'student-login'
+  );
   const [supportEmail, setSupportEmail] = useState('help.wealthon@gmail.com');
-  const [adminSetupRequired, setAdminSetupRequired] = useState(false);
-  const [suggestedAdminId, setSuggestedAdminId] = useState('Wealthonadmin');
 
   // Student login (Remember Me stores email ID only — never plaintext passwords)
   const [loginEmail, setLoginEmail] = useState(() => {
@@ -52,16 +62,13 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
   });
   const [showPassword, setShowPassword] = useState(false);
 
-  // Active device limit state (max 2 devices per student account)
-  const [activeDevices, setActiveDevices] = useState<ActiveDeviceSession[]>([]);
-  const [signingOutDeviceId, setSigningOutDeviceId] = useState<string | null>(null);
-
   // Student registration
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regMobile, setRegMobile] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
+  const [showRegPassword, setShowRegPassword] = useState(false);
   const [regTermsAccepted, setRegTermsAccepted] = useState(false);
   const [termsModalOpen, setTermsModalOpen] = useState(false);
   const [registrationSuccessMsg, setRegistrationSuccessMsg] = useState<string | null>(null);
@@ -70,8 +77,8 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
   const [forgotEmail, setForgotEmail] = useState('');
   const [forgotSuccessMsg, setForgotSuccessMsg] = useState<string | null>(null);
 
-  // Admin login / first-time setup
-  const [adminId, setAdminId] = useState('Wealthonadmin');
+  // Admin login / one-time setup
+  const [adminId, setAdminId] = useState(ADMIN_ID_SHORTHAND);
   const [adminPassword, setAdminPassword] = useState('');
   const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
   const [showAdminPassword, setShowAdminPassword] = useState(false);
@@ -80,20 +87,9 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
-    void apiRequest<PublicCoursePreview>('/api/public/overview')
-      .then((data) => {
-        if (data?.academy?.supportEmail) {
-          setSupportEmail(data.academy.supportEmail);
-        }
-      })
-      .catch(() => {
-        // Keep default support email
-      });
-    void apiRequest<{ setupRequired: boolean; suggestedAdminId: string }>('/api/auth/admin/status')
-      .then((data) => {
-        setAdminSetupRequired(data.setupRequired);
-        setSuggestedAdminId(data.suggestedAdminId || 'Wealthonadmin');
-        setAdminId(data.suggestedAdminId || 'Wealthonadmin');
+    void fetchAcademyInfo()
+      .then((academy) => {
+        if (academy.supportEmail) setSupportEmail(academy.supportEmail);
       })
       .catch(() => {});
   }, []);
@@ -103,14 +99,6 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
     setFormError(null);
     setRegistrationSuccessMsg(null);
     setForgotSuccessMsg(null);
-    if (next === 'admin-login') {
-      void apiRequest<{ setupRequired: boolean; suggestedAdminId: string }>('/api/auth/admin/status')
-        .then((data) => {
-          setAdminSetupRequired(data.setupRequired);
-          setSuggestedAdminId(data.suggestedAdminId || 'Wealthonadmin');
-        })
-        .catch(() => {});
-    }
   }
 
   function persistRememberedEmail(emailValue: string, shouldRemember: boolean) {
@@ -130,67 +118,24 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
     setFormError(null);
     setSubmitting(true);
     try {
-      const res = await apiRequest<{
-        token: string;
-        role: 'student';
-        expiresAt?: string;
-        student: StudentProfile;
-      }>('/api/auth/student/login', {
-        method: 'POST',
-        json: { email: loginEmail, password: loginPassword },
-      });
+      await signInWithEmailOrId(loginEmail, loginPassword);
       persistRememberedEmail(loginEmail, rememberMe);
-      setAuthToken(res.token);
-      onNotify('success', `Welcome back, ${res.student.name}.`);
-      onStudentLogin(res.student, res.expiresAt);
+      onNotify('success', 'Signed in successfully.');
+      onAuthCompleted?.();
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'DEVICE_LIMIT_REACHED') {
-        const payload = err.data as { devices?: ActiveDeviceSession[] } | undefined;
-        persistRememberedEmail(loginEmail, rememberMe);
-        setActiveDevices(Array.isArray(payload?.devices) ? payload.devices : []);
-        setMode('device-limit');
-        return;
-      }
-      setFormError(err instanceof ApiError ? err.message : 'Unable to sign in right now.');
+      setFormError(formatAuthError(err));
     } finally {
       setSubmitting(false);
-    }
-  }
-
-  async function handleSignOutDeviceAndLogin(sessionId: string) {
-    setFormError(null);
-    setSigningOutDeviceId(sessionId);
-    try {
-      const res = await apiRequest<{
-        token: string;
-        role: 'student';
-        expiresAt?: string;
-        student: StudentProfile;
-      }>('/api/auth/student/signout-device', {
-        method: 'POST',
-        json: { email: loginEmail, password: loginPassword, sessionId },
-      });
-      persistRememberedEmail(loginEmail, rememberMe);
-      setAuthToken(res.token);
-      setActiveDevices([]);
-      onNotify('success', `Signed out the other device. Welcome back, ${res.student.name}.`);
-      onStudentLogin(res.student, res.expiresAt);
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'DEVICE_LIMIT_REACHED') {
-        const payload = err.data as { devices?: ActiveDeviceSession[] } | undefined;
-        setActiveDevices(Array.isArray(payload?.devices) ? payload.devices : []);
-        setFormError(err.message);
-        return;
-      }
-      setFormError(err instanceof ApiError ? err.message : 'Unable to sign out that device.');
-    } finally {
-      setSigningOutDeviceId(null);
     }
   }
 
   async function handleStudentRegister(e: React.FormEvent) {
     e.preventDefault();
     setFormError(null);
+    if (regPassword.length < 6) {
+      setFormError('Password must be at least 6 characters long.');
+      return;
+    }
     if (regPassword !== regConfirmPassword) {
       setFormError('Passwords do not match.');
       return;
@@ -201,20 +146,16 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
     }
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ message: string; approvalStatus: string }>(
-        '/api/auth/student/register',
-        {
-          method: 'POST',
-          json: {
-            name: regName,
-            email: regEmail,
-            mobile: regMobile,
-            password: regPassword,
-            termsAccepted: true,
-          },
-        }
+      await registerStudentWithPassword({
+        name: regName,
+        email: regEmail,
+        mobile: regMobile,
+        password: regPassword,
+        termsAccepted: true,
+      });
+      setRegistrationSuccessMsg(
+        'Your registration has been submitted and is waiting for administrator approval. Once approved, you can sign in anytime with your email ID and password.'
       );
-      setRegistrationSuccessMsg(res.message);
       setRegName('');
       setRegEmail('');
       setRegMobile('');
@@ -222,8 +163,9 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
       setRegConfirmPassword('');
       setRegTermsAccepted(false);
       onNotify('success', 'Registration submitted. Pending admin approval.');
+      onAuthCompleted?.();
     } catch (err) {
-      setFormError(err instanceof ApiError ? err.message : 'Unable to complete registration.');
+      setFormError(formatAuthError(err));
     } finally {
       setSubmitting(false);
     }
@@ -234,57 +176,55 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
     setFormError(null);
     setSubmitting(true);
     try {
-      const res = await apiRequest<{ message: string }>('/api/auth/forgot-password', {
-        method: 'POST',
-        json: { email: forgotEmail },
-      });
-      setForgotSuccessMsg(res.message);
+      await requestPasswordResetEmail(forgotEmail);
+      setForgotSuccessMsg(
+        'A password reset link has been sent to your email address. Please check your inbox and spam folder to choose a new password.'
+      );
       setForgotEmail('');
-      onNotify('info', 'Reset request recorded.');
+      onNotify('info', 'Password reset email sent.');
     } catch (err) {
-      setFormError(err instanceof ApiError ? err.message : 'Could not send reset request.');
+      setFormError(formatAuthError(err));
     } finally {
       setSubmitting(false);
     }
   }
 
-  async function handleAdminAuth(e: React.FormEvent) {
+  async function handleAdminLogin(e: React.FormEvent) {
     e.preventDefault();
     setFormError(null);
-
-    if (adminSetupRequired) {
-      if (adminPassword.length < 8) {
-        setFormError('Please choose an admin password with at least 8 characters.');
-        return;
-      }
-      if (adminPassword !== adminConfirmPassword) {
-        setFormError('Admin passwords do not match.');
-        return;
-      }
-    }
-
     setSubmitting(true);
     try {
-      const endpoint = adminSetupRequired ? '/api/auth/admin/setup' : '/api/auth/admin/login';
-      const res = await apiRequest<{
-        token: string;
-        role: 'admin';
-        admin: { id: number; adminId: string; updatedAt: string };
-      }>(endpoint, {
-        method: 'POST',
-        json: { adminId, password: adminPassword },
-      });
-      setAuthToken(res.token);
-      setAdminSetupRequired(false);
+      await signInWithEmailOrId(adminId, adminPassword);
+      onNotify('success', 'Signed in.');
+      onAuthCompleted?.();
+    } catch (err) {
+      setFormError(formatAuthError(err));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleAdminSetup(e: React.FormEvent) {
+    e.preventDefault();
+    setFormError(null);
+    if (adminPassword.length < 6) {
+      setFormError('Please choose a password with at least 6 characters.');
+      return;
+    }
+    if (adminPassword !== adminConfirmPassword) {
+      setFormError('Passwords do not match.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await setupBootstrapAdminAccount(adminPassword);
       onNotify(
         'success',
-        adminSetupRequired
-          ? 'Admin account initialized securely.'
-          : 'Signed in to the Admin Portal.'
+        'Admin account created. Please check your inbox to verify your email address.'
       );
-      onAdminLogin(res.admin);
+      onAuthCompleted?.();
     } catch (err) {
-      setFormError(err instanceof ApiError ? err.message : 'Unable to access Admin Portal.');
+      setFormError(formatAuthError(err));
     } finally {
       setSubmitting(false);
     }
@@ -292,10 +232,8 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
 
   return (
     <div className="min-h-[100dvh] flex flex-col bg-[#F8F7FC]">
-      {/* Minimal centered main authentication screen */}
       <main className="flex-1 flex flex-col items-center justify-center px-4 sm:px-6 py-10 sm:py-14">
         <div className="w-full max-w-[440px] flex flex-col items-center">
-          {/* Prominent, balanced academy logo */}
           <button
             type="button"
             onClick={() => switchMode('student-login')}
@@ -306,8 +244,7 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
           </button>
 
           <div className="w-full bg-white rounded-2xl border border-[#E5E0F2] p-5 sm:p-8 shadow-sm">
-            {/* Student Login / Register toggle (no Admin Portal tab shown) */}
-            {mode !== 'admin-login' && mode !== 'device-limit' && (
+            {mode !== 'admin-login' && mode !== 'admin-setup' && (
               <div className="grid grid-cols-2 gap-1 p-1 bg-[#F2EFFA] rounded-xl mb-6">
                 <button
                   type="button"
@@ -349,20 +286,21 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                 <div>
                   <h1 className="text-xl font-bold text-[#19122B]">Welcome back</h1>
                   <p className="text-sm text-[#5B5273] mt-1">
-                    Sign in with your approved student email and password.
+                    Sign in with your student email ID and password.
                   </p>
                 </div>
 
                 <div>
                   <label htmlFor="s-email" className="block text-sm font-medium text-[#19122B] mb-1.5">
-                    Email Address
+                    Email ID
                   </label>
                   <input
                     id="s-email"
                     name="username"
-                    type="email"
+                    type="text"
                     required
                     autoComplete="username"
+                    placeholder="you@example.com"
                     value={loginEmail}
                     onChange={(e) => setLoginEmail(e.target.value)}
                     className="w-full px-3.5 py-2.5 rounded-lg border border-[#DCD5EC] bg-white text-sm text-[#19122B] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
@@ -376,7 +314,10 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                     </label>
                     <button
                       type="button"
-                      onClick={() => switchMode('forgot-password')}
+                      onClick={() => {
+                        setForgotEmail(loginEmail.includes('@') ? loginEmail : '');
+                        switchMode('forgot-password');
+                      }}
                       className="text-xs font-medium text-[#5B21B6] hover:text-[#3B0764]"
                     >
                       Forgot password?
@@ -416,7 +357,7 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                     className="w-4 h-4 rounded accent-[#4C1D95]"
                   />
                   <span className="text-xs sm:text-sm text-[#5B5273]">
-                    Remember me on this device
+                    Remember my email on this device
                   </span>
                 </label>
 
@@ -446,82 +387,6 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                   </button>
                 </p>
               </form>
-            )}
-
-            {/* LOGIN LIMIT REACHED (Max 2 active devices per student account) */}
-            {mode === 'device-limit' && (
-              <div className="space-y-4 animate-fade-in">
-                <div className="flex items-start gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-[#FEF3C7] text-[#B45309] flex items-center justify-center shrink-0">
-                    <ShieldCheck className="w-5 h-5" />
-                  </div>
-                  <div className="min-w-0">
-                    <h1 className="text-lg sm:text-xl font-bold text-[#19122B]">
-                      Login Limit Reached
-                    </h1>
-                    <p className="text-xs sm:text-sm text-[#5B5273] mt-1 leading-relaxed">
-                      For account safety, each student ID can be signed in on up to 2 devices at the
-                      same time. Sign out one device below to continue on this device.
-                    </p>
-                  </div>
-                </div>
-
-                <div className="space-y-2.5 pt-1">
-                  {activeDevices.map((dev) => {
-                    const isMobile = /iphone|ipad|android/i.test(dev.deviceLabel);
-                    const DeviceIcon = isMobile ? Smartphone : Laptop;
-                    const busy = signingOutDeviceId === dev.id;
-                    return (
-                      <div
-                        key={dev.id}
-                        className="rounded-xl border border-[#E5E0F2] bg-[#FAF9FE] p-3.5 space-y-2.5"
-                      >
-                        <div className="flex items-start gap-3">
-                          <div className="w-9 h-9 rounded-lg bg-white border border-[#E5E0F2] text-[#4C1D95] flex items-center justify-center shrink-0">
-                            <DeviceIcon className="w-4 h-4" />
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="text-sm font-semibold text-[#19122B] truncate">
-                              {dev.deviceLabel}
-                            </p>
-                            <p className="text-[11px] text-[#7C7394] mt-0.5">
-                              Signed in: {formatDateTime(dev.createdAt)}
-                            </p>
-                            <p className="text-[11px] text-[#7C7394]">
-                              Last active: {formatDateTime(dev.lastSeenAt)}
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={signingOutDeviceId !== null}
-                          onClick={() => void handleSignOutDeviceAndLogin(dev.id)}
-                          className="w-full py-2 px-3 bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 text-white text-xs font-semibold rounded-lg transition-colors flex items-center justify-center gap-1.5"
-                        >
-                          {busy ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <LogOut className="w-3.5 h-3.5" />
-                          )}
-                          <span>Sign Out This Device &amp; Login Here</span>
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveDevices([]);
-                    switchMode('student-login');
-                  }}
-                  className="w-full py-2.5 px-4 border border-[#E5E0F2] hover:bg-[#F5F2FF] text-[#19122B] text-xs sm:text-sm font-medium rounded-lg transition-colors flex items-center justify-center gap-1.5"
-                >
-                  <ArrowLeft className="w-4 h-4" />
-                  <span>Back to Login</span>
-                </button>
-              </div>
             )}
 
             {/* STUDENT REGISTER */}
@@ -563,6 +428,7 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                         id="r-name"
                         type="text"
                         required
+                        minLength={2}
                         value={regName}
                         onChange={(e) => setRegName(e.target.value)}
                         className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
@@ -602,15 +468,29 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                         <label htmlFor="r-pass" className="block text-sm font-medium text-[#19122B] mb-1">
                           Password
                         </label>
-                        <input
-                          id="r-pass"
-                          type="password"
-                          required
-                          minLength={6}
-                          value={regPassword}
-                          onChange={(e) => setRegPassword(e.target.value)}
-                          className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
-                        />
+                        <div className="relative">
+                          <input
+                            id="r-pass"
+                            type={showRegPassword ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            value={regPassword}
+                            onChange={(e) => setRegPassword(e.target.value)}
+                            className="w-full pl-3.5 pr-9 py-2 rounded-lg border border-[#DCD5EC] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowRegPassword((v) => !v)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#7C7394]"
+                            aria-label={showRegPassword ? 'Hide password' : 'Show password'}
+                          >
+                            {showRegPassword ? (
+                              <EyeOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
                       </div>
                       <div>
                         <label htmlFor="r-cpass" className="block text-sm font-medium text-[#19122B] mb-1">
@@ -618,7 +498,7 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                         </label>
                         <input
                           id="r-cpass"
-                          type="password"
+                          type={showRegPassword ? 'text' : 'password'}
                           required
                           minLength={6}
                           value={regConfirmPassword}
@@ -681,10 +561,9 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
             {mode === 'forgot-password' && (
               <div className="space-y-4 animate-fade-in">
                 <div>
-                  <h1 className="text-xl font-bold text-[#19122B]">Forgot Password</h1>
+                  <h1 className="text-xl font-bold text-[#19122B]">Reset Password</h1>
                   <p className="text-sm text-[#5B5273] mt-1">
-                    Enter your registered email ID to send a password reset request to the academy
-                    administrator.
+                    Enter your registered email ID to receive a secure password reset link.
                   </p>
                 </div>
 
@@ -698,19 +577,20 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                       onClick={() => switchMode('student-login')}
                       className="w-full py-2.5 px-4 bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold rounded-lg transition-colors"
                     >
-                      Return to Student Login
+                      Return to Sign In
                     </button>
                   </div>
                 ) : (
                   <form onSubmit={handleForgotPassword} className="space-y-4">
                     <div>
                       <label htmlFor="f-email" className="block text-sm font-medium text-[#19122B] mb-1.5">
-                        Registered Email Address
+                        Registered Email ID
                       </label>
                       <input
                         id="f-email"
-                        type="email"
+                        type="text"
                         required
+                        placeholder="you@example.com"
                         value={forgotEmail}
                         onChange={(e) => setForgotEmail(e.target.value)}
                         className="w-full px-3.5 py-2.5 rounded-lg border border-[#DCD5EC] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
@@ -722,7 +602,7 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                       className="w-full py-2.5 px-4 bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2"
                     >
                       {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                      <span>Request Password Reset</span>
+                      <span>Send Reset Link</span>
                     </button>
                     <button
                       type="button"
@@ -736,9 +616,9 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
               </div>
             )}
 
-            {/* ADMIN LOGIN (opened via footer copyright click) */}
+            {/* ADMIN LOGIN */}
             {mode === 'admin-login' && (
-              <form onSubmit={handleAdminAuth} className="space-y-4 animate-fade-in">
+              <form onSubmit={handleAdminLogin} className="space-y-4 animate-fade-in">
                 <button
                   type="button"
                   onClick={() => switchMode('student-login')}
@@ -751,21 +631,18 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                 <div>
                   <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#5B21B6] mb-1">
                     <ShieldCheck className="w-4 h-4" />
-                    <span>{adminSetupRequired ? 'One-Time Initial Setup' : 'Academy Administration'}</span>
+                    <span>Academy Administration</span>
                   </div>
-                  <h1 className="text-xl font-bold text-[#19122B]">
-                    {adminSetupRequired ? 'Create Admin Password' : 'Admin Sign In'}
-                  </h1>
+                  <h1 className="text-xl font-bold text-[#19122B]">Admin Sign In</h1>
                   <p className="text-sm text-[#5B5273] mt-1">
-                    {adminSetupRequired
-                      ? `Set the administrator password for ${suggestedAdminId}. It is hashed securely on the server and can be changed anytime in Account Settings.`
-                      : 'Sign in with your administrator ID and password.'}
+                    Sign in with <span className="font-mono text-xs">{ADMIN_ID_SHORTHAND}</span> or
+                    your administrator email and permanent password.
                   </p>
                 </div>
 
                 <div>
                   <label htmlFor="a-id" className="block text-sm font-medium text-[#19122B] mb-1.5">
-                    Admin ID
+                    Admin ID or Email
                   </label>
                   <input
                     id="a-id"
@@ -779,16 +656,27 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                 </div>
 
                 <div>
-                  <label htmlFor="a-pass" className="block text-sm font-medium text-[#19122B] mb-1.5">
-                    {adminSetupRequired ? 'New Admin Password' : 'Password'}
-                  </label>
+                  <div className="flex items-center justify-between mb-1.5">
+                    <label htmlFor="a-pass" className="text-sm font-medium text-[#19122B]">
+                      Password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotEmail(BOOTSTRAP_ADMIN_EMAIL);
+                        switchMode('forgot-password');
+                      }}
+                      className="text-xs font-medium text-[#5B21B6] hover:text-[#3B0764]"
+                    >
+                      Forgot password?
+                    </button>
+                  </div>
                   <div className="relative">
                     <input
                       id="a-pass"
                       type={showAdminPassword ? 'text' : 'password'}
                       required
-                      minLength={adminSetupRequired ? 8 : 1}
-                      autoComplete={adminSetupRequired ? 'new-password' : 'current-password'}
+                      autoComplete="current-password"
                       value={adminPassword}
                       onChange={(e) => setAdminPassword(e.target.value)}
                       className="w-full pl-3.5 pr-10 py-2.5 rounded-lg border border-[#DCD5EC] bg-white text-sm text-[#19122B] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
@@ -799,28 +687,14 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                       className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#7C7394] hover:text-[#4C1D95]"
                       aria-label={showAdminPassword ? 'Hide password' : 'Show password'}
                     >
-                      {showAdminPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      {showAdminPassword ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
                     </button>
                   </div>
                 </div>
-
-                {adminSetupRequired && (
-                  <div>
-                    <label htmlFor="a-cpass" className="block text-sm font-medium text-[#19122B] mb-1.5">
-                      Confirm Admin Password
-                    </label>
-                    <input
-                      id="a-cpass"
-                      type="password"
-                      required
-                      minLength={8}
-                      autoComplete="new-password"
-                      value={adminConfirmPassword}
-                      onChange={(e) => setAdminConfirmPassword(e.target.value)}
-                      className="w-full px-3.5 py-2.5 rounded-lg border border-[#DCD5EC] bg-white text-sm text-[#19122B] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
-                    />
-                  </div>
-                )}
 
                 <button
                   type="submit"
@@ -832,11 +706,106 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                   ) : (
                     <>
                       <Lock className="w-4 h-4" />
-                      <span>
-                        {adminSetupRequired
-                          ? 'Initialize & Open Admin Portal'
-                          : 'Sign In to Admin Portal'}
-                      </span>
+                      <span>Sign In to Admin Portal</span>
+                    </>
+                  )}
+                </button>
+
+                <p className="text-xs text-center text-[#5B5273] pt-1">
+                  First time setting up?{' '}
+                  <button
+                    type="button"
+                    onClick={() => switchMode('admin-setup')}
+                    className="font-semibold text-[#5B21B6] hover:text-[#3B0764]"
+                  >
+                    Create permanent admin password
+                  </button>
+                </p>
+              </form>
+            )}
+
+            {/* ONE-TIME ADMIN SETUP */}
+            {mode === 'admin-setup' && (
+              <form onSubmit={handleAdminSetup} className="space-y-4 animate-fade-in">
+                <button
+                  type="button"
+                  onClick={() => switchMode('admin-login')}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5B5273] hover:text-[#4C1D95] mb-1"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Back to Admin Sign In</span>
+                </button>
+
+                <div>
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#5B21B6] mb-1">
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>One-Time Admin Setup</span>
+                  </div>
+                  <h1 className="text-xl font-bold text-[#19122B]">Set Permanent Password</h1>
+                  <p className="text-sm text-[#5B5273] mt-1">
+                    Set the password for <span className="font-mono text-xs">{BOOTSTRAP_ADMIN_EMAIL}</span>{' '}
+                    once. It stays saved across every site update and can be changed anytime inside
+                    Account Settings.
+                  </p>
+                </div>
+
+                <div>
+                  <label htmlFor="as-pass" className="block text-sm font-medium text-[#19122B] mb-1.5">
+                    Permanent Admin Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="as-pass"
+                      type={showAdminPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      autoComplete="new-password"
+                      value={adminPassword}
+                      onChange={(e) => setAdminPassword(e.target.value)}
+                      className="w-full pl-3.5 pr-10 py-2.5 rounded-lg border border-[#DCD5EC] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAdminPassword((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#7C7394]"
+                      aria-label={showAdminPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showAdminPassword ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="as-cpass" className="block text-sm font-medium text-[#19122B] mb-1.5">
+                    Confirm Password
+                  </label>
+                  <input
+                    id="as-cpass"
+                    type={showAdminPassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    autoComplete="new-password"
+                    value={adminConfirmPassword}
+                    onChange={(e) => setAdminConfirmPassword(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-lg border border-[#DCD5EC] bg-white text-sm focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submitting}
+                  className="w-full mt-2 py-2.5 px-4 bg-[#250B52] hover:bg-[#3B0764] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2"
+                >
+                  {submitting ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <>
+                      <Lock className="w-4 h-4" />
+                      <span>Save Password &amp; Send Verification Email</span>
                     </>
                   )}
                 </button>
@@ -846,7 +815,6 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
         </div>
       </main>
 
-      {/* Clean minimal footer — clicking copyright opens Admin Login */}
       <footer className="bg-white border-t border-[#E5E0F2] py-5">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[#5B5273]">
           <button
@@ -865,7 +833,6 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
         </div>
       </footer>
 
-      {/* Terms & Conditions Modal */}
       {termsModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/55 sm:backdrop-blur-[2px]"
@@ -922,10 +889,10 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                 </div>
 
                 <div>
-                  <h3 className="font-bold text-[#19122B]">3. Account Security &amp; Device Limit</h3>
+                  <h3 className="font-bold text-[#19122B]">3. Account Security</h3>
                   <p className="text-[#5B5273] mt-0.5">
-                    Each student ID is personal and may be signed in on up to 2 devices at a time.
-                    Do not share your password or login access with others.
+                    Each student ID is personal. Do not share your password or login access with
+                    others.
                   </p>
                 </div>
 

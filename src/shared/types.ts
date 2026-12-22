@@ -11,8 +11,14 @@ export interface AcademyInfo {
   announcement: string;
 }
 
+export interface AdminAccountRecord {
+  uid: string;
+  email: string;
+  createdAt: string;
+}
+
 export interface StudentProfile {
-  id: number;
+  id: string;
   name: string;
   email: string;
   mobile: string;
@@ -23,11 +29,13 @@ export interface StudentProfile {
   lastLoginAt: string | null;
   termsAccepted?: boolean;
   termsAcceptedAt?: string | null;
+  assignedCourseIds?: string[];
 }
 
 export interface LessonProgressView {
-  lessonId: number;
+  lessonId: string;
   lastPositionSeconds: number;
+  maxWatchedSeconds?: number;
   watchedSecondsTotal: number;
   videoDurationSeconds: number;
   watchedPercentage: number;
@@ -36,8 +44,9 @@ export interface LessonProgressView {
 }
 
 export interface StudentLesson {
-  id: number;
-  moduleId: number;
+  id: string;
+  courseId?: string;
+  moduleId: string;
   title: string;
   description: string;
   youtubeUrl: string;
@@ -50,8 +59,8 @@ export interface StudentLesson {
 }
 
 export interface StudentModule {
-  id: number;
-  courseId?: number;
+  id: string;
+  courseId?: string;
   title: string;
   description: string;
   sortOrder: number;
@@ -63,7 +72,7 @@ export interface StudentModule {
 }
 
 export interface StudentCourseSummary {
-  id: number;
+  id: string;
   title: string;
   description: string;
   thumbnailUrl: string;
@@ -75,7 +84,7 @@ export interface StudentCourseSummary {
   totalLessons: number;
   completedLessons: number;
   progressPercentage: number;
-  continueLessonId: number | null;
+  continueLessonId: string | null;
   modules: StudentModule[];
 }
 
@@ -88,7 +97,7 @@ export interface ActiveDeviceSession {
 }
 
 export interface NoticeItem {
-  id: number;
+  id: string;
   title: string;
   message: string;
   isImportant: boolean;
@@ -98,7 +107,7 @@ export interface NoticeItem {
 }
 
 export interface QuickLinkItem {
-  id: number;
+  id: string;
   title: string;
   description: string;
   url: string;
@@ -120,10 +129,10 @@ export interface StudentDashboardSummary {
   courseCompleted: boolean;
   unreadNoticeCount: number;
   lastWatchedLesson: {
-    lessonId: number;
+    lessonId: string;
     lessonTitle: string;
-    courseId?: number;
-    moduleId: number;
+    courseId?: string;
+    moduleId: string;
     moduleTitle: string;
     thumbnailUrl: string;
     watchedPercentage: number;
@@ -131,7 +140,7 @@ export interface StudentDashboardSummary {
     durationSeconds: number;
     lastWatchedAt: string;
   } | null;
-  continueLessonId: number | null;
+  continueLessonId: string | null;
   courses: StudentCourseSummary[];
   modules: StudentModule[];
   student: StudentProfile;
@@ -168,7 +177,7 @@ export interface AdminStudentRow extends StudentProfile {
   lastWatchedAt: string | null;
   hasOpenResetRequest: boolean;
   activeDevicesCount?: number;
-  assignedCourseIds: number[];
+  assignedCourseIds: string[];
   assignedCourseTitles: string[];
 }
 
@@ -181,11 +190,11 @@ export interface AdminStudentDetail {
   lastWatchedLessonTitle: string | null;
   lastWatchedAt: string | null;
   hasOpenResetRequest: boolean;
-  assignedCourseIds: number[];
+  assignedCourseIds: string[];
   assignedCourseTitles: string[];
   modules: Array<{
-    moduleId: number;
-    courseId?: number;
+    moduleId: string;
+    courseId?: string;
     courseTitle?: string;
     moduleTitle: string;
     sortOrder: number;
@@ -194,7 +203,7 @@ export interface AdminStudentDetail {
     completedLessons: number;
     progressPercentage: number;
     lessons: Array<{
-      lessonId: number;
+      lessonId: string;
       title: string;
       sortOrder: number;
       isPublished: boolean;
@@ -208,8 +217,9 @@ export interface AdminStudentDetail {
 }
 
 export interface AdminLesson {
-  id: number;
-  moduleId: number;
+  id: string;
+  courseId?: string;
+  moduleId: string;
   title: string;
   description: string;
   youtubeUrl: string;
@@ -223,8 +233,8 @@ export interface AdminLesson {
 }
 
 export interface AdminModule {
-  id: number;
-  courseId?: number;
+  id: string;
+  courseId?: string;
   title: string;
   description: string;
   sortOrder: number;
@@ -235,7 +245,7 @@ export interface AdminModule {
 }
 
 export interface AdminCourse {
-  id: number;
+  id: string;
   title: string;
   description: string;
   thumbnailUrl: string;
@@ -254,7 +264,7 @@ export interface PublicCoursePreview {
   totalModules: number;
   totalLessons: number;
   modules: Array<{
-    id: number;
+    id: string;
     title: string;
     description: string;
     sortOrder: number;
