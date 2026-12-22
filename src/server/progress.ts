@@ -6,6 +6,7 @@ import type {
   AdminStudentRow,
   LessonProgressView,
   NoticeItem,
+  QuickLinkItem,
   StudentDashboardSummary,
   StudentLesson,
   StudentModule,
@@ -24,6 +25,8 @@ interface DbStudentRow {
   is_active: number;
   created_at: string;
   last_login_at: string | null;
+  terms_accepted?: number;
+  terms_accepted_at?: string | null;
 }
 
 interface DbModuleRow {
@@ -74,6 +77,8 @@ export function mapStudentProfile(row: DbStudentRow): StudentProfile {
     isActive: row.is_active === 1,
     createdAt: row.created_at,
     lastLoginAt: row.last_login_at,
+    termsAccepted: row.terms_accepted === 1,
+    termsAcceptedAt: row.terms_accepted_at ?? null,
   };
 }
 
@@ -84,7 +89,7 @@ function roundOneDecimal(value: number): number {
 export function buildStudentDashboard(studentId: number): StudentDashboardSummary | null {
   const studentRow = db
     .prepare(
-      'SELECT id, name, email, mobile, approval_status, plan_tier, is_active, created_at, last_login_at FROM students WHERE id = ?'
+      'SELECT id, name, email, mobile, approval_status, plan_tier, is_active, created_at, last_login_at, terms_accepted, terms_accepted_at FROM students WHERE id = ?'
     )
     .get(studentId) as DbStudentRow | undefined;
 
@@ -310,7 +315,7 @@ export function getAdminStudentsList(search?: string, statusFilter?: string): Ad
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const rows = db
     .prepare(
-      `SELECT id, name, email, mobile, approval_status, plan_tier, is_active, created_at, last_login_at
+      `SELECT id, name, email, mobile, approval_status, plan_tier, is_active, created_at, last_login_at, terms_accepted, terms_accepted_at
        FROM students ${whereClause}
        ORDER BY created_at DESC, id DESC`
     )
@@ -388,7 +393,7 @@ export function getAdminStudentsList(search?: string, statusFilter?: string): Ad
 export function getAdminStudentDetail(studentId: number): AdminStudentDetail | null {
   const row = db
     .prepare(
-      'SELECT id, name, email, mobile, approval_status, plan_tier, is_active, created_at, last_login_at FROM students WHERE id = ?'
+      'SELECT id, name, email, mobile, approval_status, plan_tier, is_active, created_at, last_login_at, terms_accepted, terms_accepted_at FROM students WHERE id = ?'
     )
     .get(studentId) as DbStudentRow | undefined;
 
@@ -623,6 +628,57 @@ export function getAllNoticesAdmin(): NoticeItem[] {
   }));
 }
 
+interface DbQuickLinkRow {
+  id: number;
+  title: string;
+  description: string;
+  url: string;
+  image_url: string;
+  badge: string;
+  sort_order: number;
+  is_published: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapQuickLinkRow(r: DbQuickLinkRow): QuickLinkItem {
+  return {
+    id: r.id,
+    title: r.title,
+    description: r.description,
+    url: r.url,
+    imageUrl: r.image_url,
+    badge: r.badge,
+    sortOrder: r.sort_order,
+    isPublished: r.is_published === 1,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function getQuickLinksForStudent(): QuickLinkItem[] {
+  const rows = db
+    .prepare(
+      `SELECT id, title, description, url, image_url, badge, sort_order, is_published, created_at, updated_at
+       FROM quick_links
+       WHERE is_published = 1
+       ORDER BY sort_order ASC, id ASC`
+    )
+    .all() as unknown as DbQuickLinkRow[];
+  return rows.map(mapQuickLinkRow);
+}
+
+export function getAllQuickLinksAdmin(): QuickLinkItem[] {
+  const rows = db
+    .prepare(
+      `SELECT id, title, description, url, image_url, badge, sort_order, is_published, created_at, updated_at
+       FROM quick_links
+       ORDER BY sort_order ASC, id ASC`
+    )
+    .all() as unknown as DbQuickLinkRow[];
+  return rows.map(mapQuickLinkRow);
+}
+
 export interface DatabaseBackupPayload {
   version: number;
   exportedAt: string;
@@ -663,6 +719,8 @@ export interface DatabaseBackupPayload {
       is_active: number;
       created_at: string;
       last_login_at: string | null;
+      terms_accepted?: number;
+      terms_accepted_at?: string | null;
     }>;
     lesson_progress: Array<{
       student_id: number;
@@ -693,6 +751,18 @@ export interface DatabaseBackupPayload {
       notice_id: number;
       read_at: string;
     }>;
+    quick_links?: Array<{
+      id: number;
+      title: string;
+      description: string;
+      url: string;
+      image_url: string;
+      badge: string;
+      sort_order: number;
+      is_published: number;
+      created_at: string;
+      updated_at: string;
+    }>;
   };
 }
 
@@ -719,7 +789,7 @@ export function exportDatabaseBackup(): DatabaseBackupPayload {
       students: db
         .prepare(
           `SELECT id, name, email, mobile, password_hash, password_salt, approval_status, plan_tier,
-                  is_active, created_at, last_login_at
+                  is_active, created_at, last_login_at, terms_accepted, terms_accepted_at
            FROM students ORDER BY id ASC`
         )
         .all() as unknown as DatabaseBackupPayload['data']['students'],
@@ -746,6 +816,12 @@ export function exportDatabaseBackup(): DatabaseBackupPayload {
           'SELECT student_id, notice_id, read_at FROM notice_reads ORDER BY student_id ASC, notice_id ASC'
         )
         .all() as unknown as DatabaseBackupPayload['data']['notice_reads'],
+      quick_links: db
+        .prepare(
+          `SELECT id, title, description, url, image_url, badge, sort_order, is_published, created_at, updated_at
+           FROM quick_links ORDER BY sort_order ASC, id ASC`
+        )
+        .all() as unknown as NonNullable<DatabaseBackupPayload['data']['quick_links']>,
     },
   };
 }
@@ -865,8 +941,8 @@ export function restoreDatabaseBackup(payload: unknown): {
     const insStudent = db.prepare(
       `INSERT INTO students
         (id, name, email, mobile, password_hash, password_salt, approval_status, plan_tier,
-         is_active, created_at, last_login_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         is_active, created_at, last_login_at, terms_accepted, terms_accepted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     let studentCount = 0;
     for (const r of students) {
@@ -897,7 +973,9 @@ export function restoreDatabaseBackup(payload: unknown): {
         tier,
         r.is_active ? 1 : 0,
         typeof r.created_at === 'string' ? r.created_at : now,
-        typeof r.last_login_at === 'string' ? r.last_login_at : null
+        typeof r.last_login_at === 'string' ? r.last_login_at : null,
+        r.terms_accepted ? 1 : 0,
+        typeof r.terms_accepted_at === 'string' ? r.terms_accepted_at : null
       );
       studentCount += 1;
     }
@@ -964,6 +1042,32 @@ export function restoreDatabaseBackup(payload: unknown): {
       const nid = Number(r.notice_id);
       if (!Number.isInteger(sid) || !Number.isInteger(nid)) continue;
       insNoticeRead.run(sid, nid, typeof r.read_at === 'string' ? r.read_at : now);
+    }
+
+    if (Array.isArray(data.quick_links)) {
+      db.exec('DELETE FROM quick_links;');
+      const insQl = db.prepare(
+        `INSERT INTO quick_links (id, title, description, url, image_url, badge, sort_order, is_published, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of data.quick_links as Array<Record<string, unknown>>) {
+        const id = Number(r.id);
+        if (!Number.isInteger(id) || id <= 0 || typeof r.title !== 'string' || typeof r.url !== 'string') {
+          continue;
+        }
+        insQl.run(
+          id,
+          r.title,
+          typeof r.description === 'string' ? r.description : '',
+          r.url,
+          typeof r.image_url === 'string' ? r.image_url : '',
+          typeof r.badge === 'string' ? r.badge : '',
+          Number.isInteger(Number(r.sort_order)) ? Number(r.sort_order) : 1,
+          r.is_published ? 1 : 0,
+          typeof r.created_at === 'string' ? r.created_at : now,
+          typeof r.updated_at === 'string' ? r.updated_at : now
+        );
+      }
     }
 
     db.exec('COMMIT;');

@@ -11,6 +11,7 @@ import {
   Crown,
   Headphones,
   LayoutDashboard,
+  Link2,
   Loader2,
   LogOut,
   Menu,
@@ -19,15 +20,22 @@ import {
   Send,
   User,
   X,
+  ExternalLink,
 } from 'lucide-react';
-import type { NoticeItem, StudentDashboardSummary, StudentLesson, StudentProfile } from '../shared/types';
+import type {
+  NoticeItem,
+  QuickLinkItem,
+  StudentDashboardSummary,
+  StudentLesson,
+  StudentProfile,
+} from '../shared/types';
 import { ApiError, apiRequest, formatDate, formatDateTime, formatDuration } from '../lib/api';
 import { AcademyLogo, BullLoader, ProgressBar, SafeThumbnail } from './BrandUI';
 import { YouTubeLessonPlayer } from './YouTubeLessonPlayer';
 import { PWAInstallButton } from './PWAInstallButton';
 import { TradingJournalPage, UpgradeToPremiumPage } from './BasicPlanPages';
 
-type StudentTab = 'dashboard' | 'course' | 'notices' | 'upgrade' | 'journal' | 'profile';
+type StudentTab = 'dashboard' | 'course' | 'quick-links' | 'notices' | 'upgrade' | 'journal' | 'profile';
 
 const PREMIUM_SUPPORT_PHONE = '8547742160';
 const PREMIUM_SUPPORT_WA = 'https://wa.me/918547742160';
@@ -54,6 +62,11 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
   const [notices, setNotices] = useState<NoticeItem[]>([]);
   const [loadingNotices, setLoadingNotices] = useState(false);
   const [unreadNoticeCount, setUnreadNoticeCount] = useState(0);
+
+  // Quick links state
+  const [quickLinks, setQuickLinks] = useState<QuickLinkItem[]>([]);
+  const [loadingQuickLinks, setLoadingQuickLinks] = useState(false);
+  const [quickLinksError, setQuickLinksError] = useState<string | null>(null);
 
   // Profile state
   const [profileName, setProfileName] = useState(initialStudent.name);
@@ -143,6 +156,30 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
       void loadNotices(true);
     }
   }, [tab, loadNotices]);
+
+  const loadQuickLinks = useCallback(async () => {
+    setLoadingQuickLinks(true);
+    setQuickLinksError(null);
+    try {
+      const data = await apiRequest<{ links: QuickLinkItem[] }>('/api/student/quick-links');
+      setQuickLinks(data.links);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        onNotify('error', err.message);
+        onLogout();
+        return;
+      }
+      setQuickLinksError(err instanceof ApiError ? err.message : 'Unable to load quick links.');
+    } finally {
+      setLoadingQuickLinks(false);
+    }
+  }, [onLogout, onNotify]);
+
+  useEffect(() => {
+    if (tab === 'quick-links') {
+      void loadQuickLinks();
+    }
+  }, [tab, loadQuickLinks]);
 
   const flatLessons = useMemo(() => {
     if (!dashboard) return [] as Array<{ lesson: StudentLesson; moduleId: number; moduleTitle: string }>;
@@ -315,6 +352,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
   }> = [
     { id: 'dashboard', label: 'Dashboard', shortLabel: 'Home', icon: LayoutDashboard },
     { id: 'course', label: 'Course', shortLabel: 'Course', icon: BookOpen },
+    { id: 'quick-links', label: 'Quick Links', shortLabel: 'Links', icon: Link2 },
     {
       id: 'notices',
       label: 'Notices',
@@ -524,13 +562,15 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                   ? 'Dashboard'
                   : tab === 'course'
                     ? 'Course'
-                    : tab === 'notices'
-                      ? 'Notices'
-                      : tab === 'upgrade'
-                        ? 'Upgrade'
-                        : tab === 'journal'
-                          ? 'Trading Journal'
-                          : 'Profile'}
+                    : tab === 'quick-links'
+                      ? 'Quick Links'
+                      : tab === 'notices'
+                        ? 'Notices'
+                        : tab === 'upgrade'
+                          ? 'Upgrade'
+                          : tab === 'journal'
+                            ? 'Trading Journal'
+                            : 'Profile'}
               </p>
               <p className="text-xs text-[#7C7394] truncate hidden sm:block">
                 {dashboard?.courseName || 'Algo Trading Setup'}
@@ -582,7 +622,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
 
         <main
           className={`flex-1 pb-[calc(5.5rem+env(safe-area-inset-bottom))] sm:p-6 lg:p-8 max-w-7xl w-full mx-auto min-w-0 ${
-            tab === 'course' ? 'px-3 pt-0 sm:pt-6' : 'px-3 pt-4 sm:pt-6'
+            tab === 'course' ? 'px-0 pt-0 sm:pt-6' : 'px-3 pt-4 sm:pt-6'
           }`}
         >
           {loading ? (
@@ -687,6 +727,33 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                       </span>
                     </button>
                   )}
+
+                  {/* Quick Links shortcut banner for fast 1-tap access on mobile & desktop */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('quick-links');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    className="w-full text-left bg-white hover:bg-[#FAF9FE] border border-[#E5E0F2] hover:border-[#C4B5FD] rounded-2xl p-4 flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-xl bg-[#F3EFFE] text-[#4C1D95] flex items-center justify-center shrink-0">
+                        <Link2 className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-bold text-[#19122B]">
+                          Quick Links — Broker, Algo, Tools &amp; Community
+                        </p>
+                        <p className="text-xs text-[#5B5273] truncate">
+                          Open Dhan, DhanHQ, Cloud AI, Trading Journal, Risk Calculator &amp; WhatsApp
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-xs font-bold text-[#4C1D95] whitespace-nowrap shrink-0">
+                      Open →
+                    </span>
+                  </button>
 
                   {/* 4 KPI Summary Strip */}
                   <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
@@ -899,19 +966,19 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
 
               {/* ========= UNIFIED COURSE TAB (Player + Modules Accordion with Thumbnails) ========= */}
               {tab === 'course' && (
-                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 sm:gap-6 items-start animate-fade-in">
+                <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 sm:gap-6 items-start">
                   {/* Left: Responsive Video Player & Lesson Info */}
                   <div className="xl:col-span-8 space-y-3 sm:space-y-5 min-w-0">
                     {activeEntry ? (
                       <>
-                        <div className="bg-white -mx-3 sm:mx-0 rounded-none sm:rounded-2xl border-b sm:border border-[#E5E0F2] p-0 sm:p-3 overflow-hidden">
+                        <div className="bg-white w-full rounded-none sm:rounded-2xl border-b sm:border border-[#E5E0F2] p-0 sm:p-3">
                           <YouTubeLessonPlayer
                             lesson={activeEntry.lesson}
                             onDashboardUpdated={(updated) => setDashboard(updated)}
                           />
                         </div>
 
-                        <div className="bg-white rounded-xl sm:rounded-2xl border border-[#E5E0F2] p-3.5 sm:p-6 space-y-3 sm:space-y-4">
+                        <div className="mx-3 sm:mx-0 bg-white rounded-xl sm:rounded-2xl border border-[#E5E0F2] p-3.5 sm:p-6 space-y-3 sm:space-y-4">
                           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:gap-4">
                             <div className="min-w-0">
                               <p className="text-[11px] sm:text-xs font-semibold text-[#5B21B6] truncate">
@@ -979,7 +1046,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                   </div>
 
                   {/* Right / Below: Exclusive Accordion Module & Lesson List with Thumbnails */}
-                  <aside className="xl:col-span-4 bg-white rounded-xl sm:rounded-2xl border border-[#E5E0F2] overflow-hidden flex flex-col xl:max-h-[calc(100vh-7rem)] xl:sticky xl:top-20">
+                  <aside className="mx-3 sm:mx-0 xl:col-span-4 bg-white rounded-xl sm:rounded-2xl border border-[#E5E0F2] overflow-hidden flex flex-col xl:max-h-[calc(100vh-7rem)] xl:sticky xl:top-20">
                     <div className="p-4 border-b border-[#E5E0F2] space-y-3">
                       <div className="flex items-center justify-between">
                         <h2 className="text-sm font-semibold text-[#19122B]">Course Modules</h2>
@@ -1321,6 +1388,91 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                         </a>
                       </div>
                     </section>
+                  )}
+                </div>
+              )}
+
+              {/* ========= QUICK LINKS TAB (All Students) ========= */}
+              {tab === 'quick-links' && (
+                <div className="space-y-6 animate-fade-in">
+                  <div>
+                    <h1 className="text-xl sm:text-2xl font-bold text-[#19122B]">Quick Links</h1>
+                    <p className="text-sm text-[#5B5273] mt-1">
+                      Tap any card below to open the official broker, algo platform, trading tool,
+                      or WealthOn community directly.
+                    </p>
+                  </div>
+
+                  {loadingQuickLinks ? (
+                    <div className="py-16 flex items-center justify-center">
+                      <BullLoader size="md" label="Loading quick links…" />
+                    </div>
+                  ) : quickLinksError ? (
+                    <div className="bg-white rounded-2xl border border-[#FECACA] p-8 text-center space-y-3">
+                      <p className="text-sm font-medium text-[#991B1B]">{quickLinksError}</p>
+                      <button
+                        type="button"
+                        onClick={() => void loadQuickLinks()}
+                        className="px-4 py-2 bg-[#4C1D95] text-white text-sm font-semibold rounded-lg"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  ) : quickLinks.length === 0 ? (
+                    <div className="bg-white rounded-2xl border border-[#E5E0F2] p-10 text-center text-sm text-[#5B5273]">
+                      No quick links are published yet. Check back soon.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
+                      {quickLinks.map((link) => (
+                        <a
+                          key={link.id}
+                          href={link.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="group bg-white rounded-2xl border border-[#E5E0F2] hover:border-[#7C3AED] hover:shadow-lg overflow-hidden flex flex-col transition-all duration-150"
+                        >
+                          <div className="relative aspect-video bg-[#19122B] overflow-hidden">
+                            {link.imageUrl ? (
+                              <img
+                                src={link.imageUrl}
+                                alt={link.title}
+                                loading="lazy"
+                                decoding="async"
+                                className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                              />
+                            ) : (
+                              <div className="w-full h-full flex items-center justify-center text-[#A78BFA]">
+                                <Link2 className="w-10 h-10" />
+                              </div>
+                            )}
+                            {link.badge && (
+                              <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-md bg-[#250B52]/90 text-white text-[10px] font-bold tracking-wide uppercase">
+                                {link.badge}
+                              </span>
+                            )}
+                            <span className="absolute top-2.5 right-2.5 w-7 h-7 rounded-full bg-white/90 text-[#4C1D95] flex items-center justify-center shadow-sm">
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </span>
+                          </div>
+
+                          <div className="p-4 flex-1 flex flex-col gap-1.5">
+                            <h2 className="text-sm sm:text-base font-bold text-[#19122B] group-hover:text-[#4C1D95] leading-snug transition-colors">
+                              {link.title}
+                            </h2>
+                            {link.description && (
+                              <p className="text-xs sm:text-sm text-[#5B5273] leading-relaxed line-clamp-2">
+                                {link.description}
+                              </p>
+                            )}
+                            <div className="mt-auto pt-3 flex items-center gap-1.5 text-xs font-semibold text-[#4C1D95]">
+                              <span>Open Official Site</span>
+                              <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
+                            </div>
+                          </div>
+                        </a>
+                      ))}
+                    </div>
                   )}
                 </div>
               )}

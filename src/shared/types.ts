@@ -21,6 +21,8 @@ export interface StudentProfile {
   isActive: boolean;
   createdAt: string;
   lastLoginAt: string | null;
+  termsAccepted?: boolean;
+  termsAcceptedAt?: string | null;
 }
 
 export interface LessonProgressView {
@@ -75,6 +77,19 @@ export interface NoticeItem {
   createdAt: string;
   updatedAt: string;
   isRead?: boolean;
+}
+
+export interface QuickLinkItem {
+  id: number;
+  title: string;
+  description: string;
+  url: string;
+  imageUrl: string;
+  badge: string;
+  sortOrder: number;
+  isPublished: boolean;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface StudentDashboardSummary {

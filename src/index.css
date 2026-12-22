@@ -100,6 +100,40 @@
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
 
+/* Strictly pin YouTube iframe inside its 16:9 container across mobile rotations & resizes */
+.yt-host-frame,
+.yt-host-frame > div,
+.yt-host-frame iframe {
+  position: absolute !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  border: 0 !important;
+  display: block !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+}
+
+/* Exact safe-area-aware 16:9 stage for portrait & landscape fullscreen on mobile */
+.yt-fullscreen-stage {
+  position: relative;
+  flex-shrink: 0;
+  width: min(
+    calc(100vw - env(safe-area-inset-left) - env(safe-area-inset-right)),
+    calc((100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom)) * 16 / 9)
+  );
+  height: min(
+    calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom)),
+    calc((100vw - env(safe-area-inset-left) - env(safe-area-inset-right)) * 9 / 16)
+  );
+  max-width: 100%;
+  max-height: 100%;
+  background-color: #0E0A1A;
+  overflow: hidden;
+}
+
 @keyframes noticeBlink {
   0%, 100% {
     opacity: 1;
@@ -180,12 +214,12 @@
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 }
 
 .animate-fade-in {
-  animation: fadeIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: fadeIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -133,18 +133,38 @@ export function initDatabase(): void {
       PRIMARY KEY (student_id, notice_id)
     );
 
+    CREATE TABLE IF NOT EXISTS quick_links (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      url TEXT NOT NULL,
+      image_url TEXT NOT NULL DEFAULT '',
+      badge TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 1,
+      is_published INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_lessons_module ON lessons(module_id, sort_order);
     CREATE INDEX IF NOT EXISTS idx_progress_student ON lesson_progress(student_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_type, user_id);
     CREATE INDEX IF NOT EXISTS idx_notice_reads_student ON notice_reads(student_id);
+    CREATE INDEX IF NOT EXISTS idx_quick_links_order ON quick_links(sort_order, id);
   `);
 
   const now = new Date().toISOString();
 
-  // Safe migration for existing databases missing plan_tier
+  // Safe migration for existing databases missing plan_tier or terms columns
   const studentCols = db.prepare('PRAGMA table_info(students)').all() as Array<{ name: string }>;
   if (!studentCols.some((c) => c.name === 'plan_tier')) {
     db.exec("ALTER TABLE students ADD COLUMN plan_tier TEXT NOT NULL DEFAULT 'basic'");
+  }
+  if (!studentCols.some((c) => c.name === 'terms_accepted')) {
+    db.exec('ALTER TABLE students ADD COLUMN terms_accepted INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!studentCols.some((c) => c.name === 'terms_accepted_at')) {
+    db.exec('ALTER TABLE students ADD COLUMN terms_accepted_at TEXT');
   }
 
   // Safe migration for existing sessions table missing device tracking columns
@@ -227,9 +247,9 @@ export function initDatabase(): void {
         'UPDATE admin_accounts SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?'
       ).run(hash, salt, now, existing.id);
     } else {
-      db.prepare('DELETE FROM admin_accounts').run();
+      // Non-destructive: preserve any existing admin account instead of deleting
       db.prepare(
-        'INSERT INTO admin_accounts (admin_id, password_hash, password_salt, updated_at) VALUES (?, ?, ?, ?)'
+        'INSERT OR IGNORE INTO admin_accounts (admin_id, password_hash, password_salt, updated_at) VALUES (?, ?, ?, ?)'
       ).run(envAdminId, hash, salt, now);
     }
   }
@@ -249,90 +269,92 @@ export function initDatabase(): void {
       {
         title: 'Module 01 - Basics of Stock Market (Beginner)',
         description: 'Foundation classes covering stock market essentials for beginners.',
-        thumb: '/src/assets/images/thumb_stock_basics_1797873707364.jpg',
         lessons: [
           {
             title: 'Class 1',
             description: 'Basics of Stock Market — Recorded Class 1.',
-            driveId: '1PmdHdiGq_zkjIwlXJPVBmOcNeN6xg6nR',
-            durationSeconds: 1800,
+            videoId: '_sdfew3BfAU',
+            thumb: '/assets/aistudio/thumbnails/v2_m1_class1.jpg',
+            durationSeconds: 0,
           },
           {
             title: 'Class 2',
             description: 'Basics of Stock Market — Recorded Class 2.',
-            driveId: '1OO3sSafVEQgvP3bTtYHC_2EtHWwHx1Ov',
-            durationSeconds: 1800,
+            videoId: 'Zi35tP9em5Y',
+            thumb: '/assets/aistudio/thumbnails/v2_m1_class2.jpg',
+            durationSeconds: 0,
           },
           {
             title: 'Class 3',
             description: 'Basics of Stock Market — Recorded Class 3.',
-            driveId: '1E16p7FgjtnhE-7ieiHIpqm1xqP-XLDiL',
-            durationSeconds: 1800,
+            videoId: 'RIk4UMBUN3c',
+            thumb: '/assets/aistudio/thumbnails/v2_m1_class3.jpg',
+            durationSeconds: 0,
           },
         ],
       },
       {
         title: 'Module 02 – Intraday Trading (Beginner)',
         description: 'Core intraday trading concepts and beginner execution fundamentals.',
-        thumb: '/src/assets/images/thumb_live_strategies_1797873711252.jpg',
         lessons: [
           {
             title: 'Class 1',
             description: 'Intraday Trading (Beginner) — Recorded Class 1.',
-            driveId: '1jMK32RWhz2BqfgBstTLfuPpFRyCN3uIR',
-            durationSeconds: 1800,
+            videoId: '-n9hxzrgllc',
+            thumb: '/assets/aistudio/thumbnails/v2_m2_class1.jpg',
+            durationSeconds: 0,
           },
         ],
       },
       {
         title: 'Module 03 - Candlestick Basics (Beginner)',
         description: 'Learn candlestick anatomy, buyer/seller psychology, and key patterns.',
-        thumb: '/src/assets/images/thumb_technical_analysis_1797873708486.jpg',
         lessons: [
           {
             title: 'Class 1',
             description: 'Candlestick Basics (Beginner) — Recorded Class 1.',
-            driveId: '1Mn5Msou3FpgRsjHy5vtuwQvGWb9WD8cK',
-            durationSeconds: 1800,
+            videoId: 'lNqpzE8rvnA',
+            thumb: '/assets/aistudio/thumbnails/v2_m3_class1.jpg',
+            durationSeconds: 0,
           },
         ],
       },
       {
         title: 'Module 4 – Understanding the Trading Chart Interface',
         description: 'Navigate trading charts, timeframes, tools, and workspace layouts confidently.',
-        thumb: '/src/assets/images/thumb_technical_analysis_1797873708486.jpg',
         lessons: [
           {
             title: 'Class 1',
             description: 'Understanding the Trading Chart Interface — Recorded Class 1.',
-            driveId: '1kg104GyZehtt23G9vMmMqKJ-PSfU9A6N',
-            durationSeconds: 1800,
+            videoId: 'DOtiOkF_cMU',
+            thumb: '/assets/aistudio/thumbnails/v2_m4_class1.jpg',
+            durationSeconds: 0,
           },
         ],
       },
       {
         title: 'Module 5 – Understanding the Option Chain (Beginner Level)',
         description: 'Read calls, puts, strikes, moneyness, and option chain structure.',
-        thumb: '/src/assets/images/thumb_options_chain_1797873709283.jpg',
         lessons: [
           {
             title: 'Class 1',
             description: 'Understanding the Option Chain (Beginner Level) — Recorded Class 1.',
-            driveId: '1siDxwVeqANUdhCsG110M2axKkckjzvsd',
-            durationSeconds: 1800,
+            videoId: '-VDP6RL82RY',
+            thumb: '/assets/aistudio/thumbnails/v2_m5_class1.jpg',
+            durationSeconds: 0,
           },
         ],
       },
       {
         title: 'Module 6 – Ready-Made Algo Deployment Guidance (Important)',
         description: 'Step-by-step guidance for deploying the ready-made algorithmic setup safely.',
-        thumb: '/src/assets/images/thumb_greeks_risk_1797873708256.jpg',
         lessons: [
           {
             title: 'Algo Deploy Guidance Video 1',
             description: 'Ready-Made Algo Deployment Guidance — Video 1.',
-            driveId: '1XlU3_wsMn-V9ZFkGawBM0GcIzLxkEVNj',
-            durationSeconds: 1200,
+            videoId: 'ob4_toCSULs',
+            thumb: '/assets/aistudio/thumbnails/v2_m6_video1.jpg',
+            durationSeconds: 0,
           },
         ],
       },
@@ -355,9 +377,9 @@ export function initDatabase(): void {
           moduleId,
           lesson.title,
           lesson.description,
-          `https://drive.google.com/file/d/${lesson.driveId}/view`,
-          `gdrive:${lesson.driveId}`,
-          mod.thumb,
+          `https://www.youtube.com/watch?v=${lesson.videoId}`,
+          lesson.videoId,
+          lesson.thumb,
           lesson.durationSeconds,
           lIdx + 1,
           now,
@@ -474,6 +496,189 @@ export function initDatabase(): void {
     }
     db.prepare(
       "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('added_m1_class4_yt_v1', '1', ?)"
+    ).run(now);
+  }
+
+  // One-time safe in-place migration: replace all Google Drive lessons with YouTube links while preserving old IDs, progress, and v2 thumbnails
+  const replacedDriveFlag = db
+    .prepare("SELECT value FROM academy_settings WHERE key = 'replaced_drive_with_youtube_v1'")
+    .get() as { value: string } | undefined;
+  if (!replacedDriveFlag) {
+    const driveToYouTube: Array<{ driveId: string; videoId: string; thumb: string }> = [
+      {
+        driveId: 'gdrive:1PmdHdiGq_zkjIwlXJPVBmOcNeN6xg6nR',
+        videoId: '_sdfew3BfAU',
+        thumb: '/assets/aistudio/thumbnails/v2_m1_class1.jpg',
+      },
+      {
+        driveId: 'gdrive:1OO3sSafVEQgvP3bTtYHC_2EtHWwHx1Ov',
+        videoId: 'Zi35tP9em5Y',
+        thumb: '/assets/aistudio/thumbnails/v2_m1_class2.jpg',
+      },
+      {
+        driveId: 'gdrive:1E16p7FgjtnhE-7ieiHIpqm1xqP-XLDiL',
+        videoId: 'RIk4UMBUN3c',
+        thumb: '/assets/aistudio/thumbnails/v2_m1_class3.jpg',
+      },
+      {
+        driveId: 'gdrive:1jMK32RWhz2BqfgBstTLfuPpFRyCN3uIR',
+        videoId: '-n9hxzrgllc',
+        thumb: '/assets/aistudio/thumbnails/v2_m2_class1.jpg',
+      },
+      {
+        driveId: 'gdrive:1Mn5Msou3FpgRsjHy5vtuwQvGWb9WD8cK',
+        videoId: 'lNqpzE8rvnA',
+        thumb: '/assets/aistudio/thumbnails/v2_m3_class1.jpg',
+      },
+      {
+        driveId: 'gdrive:1kg104GyZehtt23G9vMmMqKJ-PSfU9A6N',
+        videoId: 'DOtiOkF_cMU',
+        thumb: '/assets/aistudio/thumbnails/v2_m4_class1.jpg',
+      },
+      {
+        driveId: 'gdrive:1siDxwVeqANUdhCsG110M2axKkckjzvsd',
+        videoId: '-VDP6RL82RY',
+        thumb: '/assets/aistudio/thumbnails/v2_m5_class1.jpg',
+      },
+      {
+        driveId: 'gdrive:1XlU3_wsMn-V9ZFkGawBM0GcIzLxkEVNj',
+        videoId: 'ob4_toCSULs',
+        thumb: '/assets/aistudio/thumbnails/v2_m6_video1.jpg',
+      },
+    ];
+
+    const updateLessonVideo = db.prepare(
+      `UPDATE lessons
+       SET youtube_url = ?,
+           youtube_video_id = ?,
+           thumbnail_url = CASE WHEN thumbnail_url = '' THEN ? ELSE thumbnail_url END,
+           updated_at = ?
+       WHERE youtube_video_id = ?`
+    );
+
+    db.exec('BEGIN TRANSACTION;');
+    try {
+      for (const item of driveToYouTube) {
+        updateLessonVideo.run(
+          `https://www.youtube.com/watch?v=${item.videoId}`,
+          item.videoId,
+          item.thumb,
+          now,
+          item.driveId
+        );
+      }
+      db.prepare(
+        "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('replaced_drive_with_youtube_v1', '1', ?)"
+      ).run(now);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
+  }
+
+  // One-time idempotent seed: official WealthOn Quick Links
+  const quickLinksSeeded = db
+    .prepare("SELECT value FROM academy_settings WHERE key = 'seeded_quick_links_v1'")
+    .get() as { value: string } | undefined;
+  if (!quickLinksSeeded) {
+    const existingQlCount = (
+      db.prepare('SELECT COUNT(*) AS count FROM quick_links').get() as { count: number }
+    ).count;
+    if (existingQlCount === 0) {
+      const initialQuickLinks = [
+        {
+          title: 'Dhan Broker & Trading Account',
+          description: "Open your Dhan trading account with exclusive WealthOn benefits — don't miss it.",
+          url: 'https://login.dhan.co/?location=DH_WEB&refer=ORQPJ74320',
+          imageUrl: '/src/assets/images/ql_dhan_broker_hq_1797944378085.jpg',
+          badge: 'Broker',
+        },
+        {
+          title: 'DhanHQ — APIs & Ready-Made Algo',
+          description: 'Your one-stop solution for Algo trading, ready-made strategies, and APIs.',
+          url: 'https://partner-login.dhan.co/?consentID=5ef54060-2ca7-40da-8c02-18aa955b1509',
+          imageUrl: '/src/assets/images/ql_dhanhq_algo_hq_1797944380373.jpg',
+          badge: 'Algo & API',
+        },
+        {
+          title: 'Create & Deploy in Dhan Cloud AI',
+          description: 'Create and deploy your trading strategy seamlessly inside Dhan Cloud AI.',
+          url: 'https://cloud.dhanhq.co/',
+          imageUrl: '/src/assets/images/ql_dhan_cloud_hq_1797944379118.jpg',
+          badge: 'Cloud AI',
+        },
+        {
+          title: 'WealthOn Trading Journal Login',
+          description: 'Log your trades, analyze performance, and stay disciplined every session.',
+          url: 'https://wealthonjournal.in/',
+          imageUrl: '/src/assets/images/ql_trading_journal_1797942422255.jpg',
+          badge: 'Journal',
+        },
+        {
+          title: 'WealthOn Risk Calculator',
+          description: 'Calculate position sizing, stop-loss risk, and capital allocation before trading.',
+          url: 'https://wealthonriskcalculator.netlify.app/',
+          imageUrl: '/src/assets/images/ql_risk_calculator_1797942423833.jpg',
+          badge: 'Tool',
+        },
+        {
+          title: 'WealthOn Community (WhatsApp)',
+          description: 'Connect with fellow WealthOn traders, share insights, and stay updated together.',
+          url: 'https://chat.whatsapp.com/G1K71fTDXwlHXvq1F2SP7b',
+          imageUrl: '/src/assets/images/ql_whatsapp_community_1797942424254.jpg',
+          badge: 'Community',
+        },
+        {
+          title: 'WealthOn WhatsApp Channel',
+          description: 'Follow the official WealthOn channel for announcements, alerts, and updates.',
+          url: 'https://whatsapp.com/channel/0029Vb9BfDgDDmFLRynKzt1u',
+          imageUrl: '/src/assets/images/ql_whatsapp_channel_1797942425223.jpg',
+          badge: 'Channel',
+        },
+      ];
+
+      const insertQl = db.prepare(
+        `INSERT INTO quick_links (title, description, url, image_url, badge, sort_order, is_published, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
+      );
+      initialQuickLinks.forEach((ql, idx) => {
+        insertQl.run(ql.title, ql.description, ql.url, ql.imageUrl, ql.badge, idx + 1, now, now);
+      });
+    }
+    db.prepare(
+      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('seeded_quick_links_v1', '1', ?)"
+    ).run(now);
+  }
+
+  // One-time idempotent migration: upgrade Dhan, DhanHQ & Dhan Cloud AI Quick Link banners to centered HQ brand logos
+  const dhanHqMigrated = db
+    .prepare("SELECT value FROM academy_settings WHERE key = 'migrated_quick_links_dhan_hq_v1'")
+    .get() as { value: string } | undefined;
+  if (!dhanHqMigrated) {
+    const updateQlImg = db.prepare(
+      'UPDATE quick_links SET image_url = ?, updated_at = ? WHERE url = ? AND image_url = ?'
+    );
+    updateQlImg.run(
+      '/src/assets/images/ql_dhan_broker_hq_1797944378085.jpg',
+      now,
+      'https://login.dhan.co/?location=DH_WEB&refer=ORQPJ74320',
+      '/src/assets/images/ql_dhan_broker_1797942422806.jpg'
+    );
+    updateQlImg.run(
+      '/src/assets/images/ql_dhanhq_algo_hq_1797944380373.jpg',
+      now,
+      'https://partner-login.dhan.co/?consentID=5ef54060-2ca7-40da-8c02-18aa955b1509',
+      '/src/assets/images/ql_dhanhq_algo_1797942423823.jpg'
+    );
+    updateQlImg.run(
+      '/src/assets/images/ql_dhan_cloud_hq_1797944379118.jpg',
+      now,
+      'https://cloud.dhanhq.co/',
+      '/src/assets/images/ql_dhan_cloud_ai_1797942421251.jpg'
+    );
+    db.prepare(
+      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('migrated_quick_links_dhan_hq_v1', '1', ?)"
     ).run(now);
   }
 

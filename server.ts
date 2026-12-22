@@ -28,7 +28,9 @@ import {
   getAdminStudentDetail,
   getAdminStudentsList,
   getAllNoticesAdmin,
+  getAllQuickLinksAdmin,
   getNoticesForStudent,
+  getQuickLinksForStudent,
   mapStudentProfile,
   restoreDatabaseBackup,
 } from './src/server/progress.js';
@@ -307,6 +309,7 @@ app.post('/api/auth/student/register', (req: Request, res: Response) => {
   const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
   const mobile = typeof req.body?.mobile === 'string' ? req.body.mobile.trim() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const termsAccepted = req.body?.termsAccepted === true;
 
   if (name.length < 2 || name.length > 100) {
     res.status(400).json({ error: 'Please enter your full name (2 to 100 characters).' });
@@ -324,6 +327,10 @@ app.post('/api/auth/student/register', (req: Request, res: Response) => {
     res.status(400).json({ error: 'Password must be at least 6 characters long.' });
     return;
   }
+  if (!termsAccepted) {
+    res.status(400).json({ error: 'Please accept the Terms & Conditions to complete registration.' });
+    return;
+  }
 
   const existing = db.prepare('SELECT id FROM students WHERE LOWER(email) = ?').get(email) as
     | { id: number }
@@ -336,9 +343,9 @@ app.post('/api/auth/student/register', (req: Request, res: Response) => {
   const { hash, salt } = hashPassword(password);
   const now = new Date().toISOString();
   db.prepare(
-    `INSERT INTO students (name, email, mobile, password_hash, password_salt, approval_status, is_active, created_at)
-     VALUES (?, ?, ?, ?, ?, 'pending', 1, ?)`
-  ).run(name, email, mobile, hash, salt, now);
+    `INSERT INTO students (name, email, mobile, password_hash, password_salt, approval_status, is_active, created_at, terms_accepted, terms_accepted_at)
+     VALUES (?, ?, ?, ?, ?, 'pending', 1, ?, 1, ?)`
+  ).run(name, email, mobile, hash, salt, now, now);
 
   res.status(201).json({
     message:
@@ -1187,6 +1194,149 @@ app.delete('/api/admin/notices/:id', requireAdmin, (req: AuthenticatedRequest, r
   res.json({ notices: getAllNoticesAdmin(), message: 'Notice deleted.' });
 });
 
+function isValidExternalHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+// Quick Links (Student view)
+app.get('/api/student/quick-links', requireStudent, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ links: getQuickLinksForStudent() });
+});
+
+// Quick Links Management (Admin CRUD)
+app.get('/api/admin/quick-links', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ links: getAllQuickLinksAdmin() });
+});
+
+app.post('/api/admin/quick-links', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+  const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
+  const badge = typeof req.body?.badge === 'string' ? req.body.badge.trim().slice(0, 40) : '';
+  const isPublished = req.body?.isPublished !== false;
+
+  if (title.length < 2 || title.length > 140) {
+    res.status(400).json({ error: 'Link title must be between 2 and 140 characters.' });
+    return;
+  }
+  if (description.length > 360) {
+    res.status(400).json({ error: 'Description must be under 360 characters.' });
+    return;
+  }
+  if (!isValidExternalHttpUrl(url)) {
+    res.status(400).json({ error: 'Please enter a valid http:// or https:// website URL.' });
+    return;
+  }
+  if (imageUrl && !isSafeMediaUrl(imageUrl)) {
+    res.status(400).json({ error: 'Image URL must be an uploaded image or valid http(s) URL.' });
+    return;
+  }
+
+  const maxOrderRow = db.prepare('SELECT MAX(sort_order) AS max_order FROM quick_links').get() as {
+    max_order: number | null;
+  };
+  const sortOrder =
+    Number.isInteger(Number(req.body?.sortOrder)) && Number(req.body?.sortOrder) > 0
+      ? Number(req.body?.sortOrder)
+      : (maxOrderRow.max_order ?? 0) + 1;
+
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO quick_links (title, description, url, image_url, badge, sort_order, is_published, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(title, description, url, imageUrl, badge, sortOrder, isPublished ? 1 : 0, now, now);
+
+  res.status(201).json({ links: getAllQuickLinksAdmin(), message: 'Quick link added.' });
+});
+
+app.put('/api/admin/quick-links/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid quick link ID.' });
+    return;
+  }
+  const existing = db
+    .prepare(
+      'SELECT id, title, description, url, image_url, badge, sort_order, is_published FROM quick_links WHERE id = ?'
+    )
+    .get(id) as
+    | {
+        id: number;
+        title: string;
+        description: string;
+        url: string;
+        image_url: string;
+        badge: string;
+        sort_order: number;
+        is_published: number;
+      }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Quick link not found.' });
+    return;
+  }
+
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : existing.title;
+  const description =
+    typeof req.body?.description === 'string' ? req.body.description.trim() : existing.description;
+  const url = typeof req.body?.url === 'string' ? req.body.url.trim() : existing.url;
+  const imageUrl =
+    typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : existing.image_url;
+  const badge =
+    typeof req.body?.badge === 'string' ? req.body.badge.trim().slice(0, 40) : existing.badge;
+  const sortOrder =
+    Number.isInteger(Number(req.body?.sortOrder)) && Number(req.body?.sortOrder) > 0
+      ? Number(req.body?.sortOrder)
+      : existing.sort_order;
+  const isPublished =
+    typeof req.body?.isPublished === 'boolean' ? (req.body.isPublished ? 1 : 0) : existing.is_published;
+
+  if (title.length < 2 || title.length > 140) {
+    res.status(400).json({ error: 'Link title must be between 2 and 140 characters.' });
+    return;
+  }
+  if (description.length > 360) {
+    res.status(400).json({ error: 'Description must be under 360 characters.' });
+    return;
+  }
+  if (!isValidExternalHttpUrl(url)) {
+    res.status(400).json({ error: 'Please enter a valid http:// or https:// website URL.' });
+    return;
+  }
+  if (imageUrl && !isSafeMediaUrl(imageUrl)) {
+    res.status(400).json({ error: 'Image URL must be an uploaded image or valid http(s) URL.' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE quick_links
+     SET title = ?, description = ?, url = ?, image_url = ?, badge = ?, sort_order = ?, is_published = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(title, description, url, imageUrl, badge, sortOrder, isPublished, new Date().toISOString(), id);
+
+  res.json({ links: getAllQuickLinksAdmin(), message: 'Quick link updated.' });
+});
+
+app.delete('/api/admin/quick-links/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid quick link ID.' });
+    return;
+  }
+  const result = db.prepare('DELETE FROM quick_links WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Quick link not found.' });
+    return;
+  }
+  res.json({ links: getAllQuickLinksAdmin(), message: 'Quick link deleted.' });
+});
+
 // Course Management — Modules & Lessons
 app.get('/api/admin/course', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
   res.json({ modules: getAdminModules() });
@@ -1645,6 +1795,31 @@ async function startServer(): Promise<void> {
     const vite = await createViteServer({
       server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
+    });
+    // In Vite 8 middleware mode with hmr/ws disabled, /@vite/client still dials port 24678.
+    // Skip only that dead WebSocket handshake while keeping CSS/module helpers intact.
+    app.get('/@vite/client', async (_req: Request, res: Response, next: NextFunction) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result) {
+          next();
+          return;
+        }
+        const patched = result.code
+          .replace(
+            'await wsTransport.connect(handlers);',
+            '/* HMR disabled in preview */ return;'
+          )
+          .replace(
+            'ws.send(JSON.stringify(data));',
+            'ws?.send(JSON.stringify(data));'
+          );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.send(patched);
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   } else {

@@ -7,6 +7,7 @@ import {
   Download,
   KeyRound,
   LayoutDashboard,
+  Link2,
   Loader2,
   LogOut,
   Menu,
@@ -32,13 +33,15 @@ import type {
   AdminStudentRow,
   NoticeItem,
   PlanTier,
+  QuickLinkItem,
 } from '../shared/types';
 import { ApiError, apiRequest, formatDate, formatDateTime, formatDuration, getAuthToken } from '../lib/api';
 import { AcademyLogo, BullLoader, ConfirmModal, ProgressBar } from './BrandUI';
 import { AdminCourseManager } from './AdminCourseManager';
+import { AdminQuickLinksManager } from './AdminQuickLinksManager';
 import { PWAInstallButton } from './PWAInstallButton';
 
-type AdminTab = 'dashboard' | 'students' | 'courses' | 'notices' | 'progress' | 'settings';
+type AdminTab = 'dashboard' | 'students' | 'courses' | 'quick-links' | 'notices' | 'progress' | 'settings';
 
 interface AdminPortalProps {
   initialAdmin: { id: number; adminId: string; updatedAt: string };
@@ -81,6 +84,9 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
   const [noticeImportant, setNoticeImportant] = useState(false);
   const [savingNotice, setSavingNotice] = useState(false);
   const [deleteNoticeTarget, setDeleteNoticeTarget] = useState<NoticeItem | null>(null);
+
+  // Quick Links management state
+  const [quickLinks, setQuickLinks] = useState<QuickLinkItem[]>([]);
 
   // Account settings forms
   const [newAdminId, setNewAdminId] = useState(initialAdmin.adminId);
@@ -181,11 +187,21 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
     }
   }, [handleAuthFail]);
 
+  const loadQuickLinks = useCallback(async () => {
+    try {
+      const data = await apiRequest<{ links: QuickLinkItem[] }>('/api/admin/quick-links');
+      setQuickLinks(data.links);
+    } catch (err) {
+      handleAuthFail(err);
+    }
+  }, [handleAuthFail]);
+
   useEffect(() => {
     Promise.all([
       loadOverview(),
       loadStudents('', 'all'),
       loadCourses(),
+      loadQuickLinks(),
       loadNotices(),
       loadSettings(),
     ]).finally(() => setLoading(false));
@@ -502,7 +518,14 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
       });
       setPendingRestoreBackup(null);
       setPendingRestoreSummary('');
-      await Promise.all([loadOverview(), loadStudents('', 'all'), loadCourses(), loadNotices(), loadSettings()]);
+      await Promise.all([
+        loadOverview(),
+        loadStudents('', 'all'),
+        loadCourses(),
+        loadQuickLinks(),
+        loadNotices(),
+        loadSettings(),
+      ]);
       onNotify('success', res.message);
     } catch (err) {
       if (!handleAuthFail(err)) {
@@ -529,6 +552,12 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
       count: stats?.pendingStudents ? stats.pendingStudents : undefined,
     },
     { id: 'courses', label: 'Course Content', icon: BookOpen },
+    {
+      id: 'quick-links',
+      label: 'Quick Links',
+      icon: Link2,
+      count: quickLinks.length ? quickLinks.length : undefined,
+    },
     {
       id: 'notices',
       label: 'Notices',
@@ -684,6 +713,7 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                 void loadOverview();
                 void loadStudents();
                 void loadCourses();
+                void loadQuickLinks();
                 void loadNotices();
                 onNotify('info', 'Dashboard data refreshed.');
               }}
@@ -999,6 +1029,15 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                                 <span className={s.isActive ? 'text-[#19122B]' : 'text-[#991B1B]'}>
                                   {s.isActive ? 'Active' : 'Inactive'}
                                 </span>
+                                <div className="text-[11px] mt-0.5">
+                                  {s.termsAccepted ? (
+                                    <span className="text-[#15803D] font-medium">
+                                      Terms accepted
+                                    </span>
+                                  ) : (
+                                    <span className="text-[#7C7394]">Legacy signup</span>
+                                  )}
+                                </div>
                               </td>
                               <td className="py-3.5 px-4 min-w-[150px]">
                                 <ProgressBar value={s.overallProgressPercentage} showLabel size="sm" />
@@ -1127,6 +1166,15 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                   modules={modules}
                   onModulesChange={setModules}
                   onRefreshStats={() => void loadOverview()}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {/* ========= C1. QUICK LINKS MANAGEMENT ========= */}
+              {tab === 'quick-links' && (
+                <AdminQuickLinksManager
+                  links={quickLinks}
+                  onLinksChange={setQuickLinks}
                   onNotify={onNotify}
                 />
               )}
@@ -1613,6 +1661,20 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                       {selectedDetail.student.planTier === 'premium' ? 'Premium Plan' : 'Basic Plan'} ·{' '}
                       {selectedDetail.student.email} · {selectedDetail.student.mobile} · Last login:{' '}
                       {formatDateTime(selectedDetail.student.lastLoginAt)}
+                    </p>
+                    <p className="text-xs mt-1">
+                      {selectedDetail.student.termsAccepted ? (
+                        <span className="text-[#15803D] font-semibold">
+                          Terms &amp; Conditions accepted
+                          {selectedDetail.student.termsAcceptedAt
+                            ? ` on ${formatDateTime(selectedDetail.student.termsAcceptedAt)}`
+                            : ''}
+                        </span>
+                      ) : (
+                        <span className="text-[#7C7394]">
+                          Registered before Terms &amp; Conditions checkbox
+                        </span>
+                      )}
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0 print:hidden">

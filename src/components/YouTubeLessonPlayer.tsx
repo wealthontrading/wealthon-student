@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   Loader2,
   Maximize2,
@@ -9,6 +10,7 @@ import {
   Play,
   RotateCcw,
   RotateCw,
+  SlidersHorizontal,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -27,6 +29,19 @@ interface YTPlayerInstance {
   getPlayerState: () => number;
   seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
   setPlaybackRate?: (suggestedRate: number) => void;
+  setPlaybackQuality?: (suggestedQuality: string) => void;
+  getPlaybackQuality?: () => string;
+  getAvailableQualityLevels?: () => string[];
+  loadVideoById?: (opts: {
+    videoId: string;
+    startSeconds?: number;
+    suggestedQuality?: string;
+  }) => void;
+  cueVideoById?: (opts: {
+    videoId: string;
+    startSeconds?: number;
+    suggestedQuality?: string;
+  }) => void;
   destroy: () => void;
 }
 
@@ -42,6 +57,7 @@ interface YTNamespace {
       events?: {
         onReady?: (ev: { target: YTPlayerInstance }) => void;
         onStateChange?: (ev: { data: number; target: YTPlayerInstance }) => void;
+        onPlaybackQualityChange?: (ev: { data: string; target: YTPlayerInstance }) => void;
         onError?: (ev: { data: number }) => void;
       };
     }
@@ -157,6 +173,36 @@ function exitPlayerFullscreen() {
 
 const SPEED_OPTIONS = [0.75, 1, 1.25, 1.5, 2] as const;
 const CONTROLS_AUTO_HIDE_MS = 3000;
+const QUALITY_STORAGE_KEY = 'wealthon_video_quality';
+
+interface QualityOption {
+  value: string;
+  label: string;
+  shortLabel: string;
+}
+
+const QUALITY_OPTIONS: readonly QualityOption[] = [
+  { value: 'auto', label: 'Auto (Recommended)', shortLabel: 'Auto' },
+  { value: 'hd1080', label: '1080p Full HD', shortLabel: '1080p' },
+  { value: 'hd720', label: '720p HD', shortLabel: '720p' },
+  { value: 'large', label: '480p Standard', shortLabel: '480p' },
+  { value: 'medium', label: '360p Data Saver', shortLabel: '360p' },
+  { value: 'small', label: '240p Low', shortLabel: '240p' },
+];
+
+function getQualityShortLabel(q: string): string {
+  return QUALITY_OPTIONS.find((opt) => opt.value === q)?.shortLabel ?? 'Auto';
+}
+
+function readSavedQuality(): string {
+  try {
+    const saved = window.localStorage.getItem(QUALITY_STORAGE_KEY);
+    if (saved && QUALITY_OPTIONS.some((o) => o.value === saved)) return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'hd720';
+}
 
 // Memoized Drive iframe prevents parent progress ticks from re-rendering the video stream
 const DrivePreviewFrame = React.memo(function DrivePreviewFrame({
@@ -244,11 +290,24 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
   const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
   const [isPseudoFullscreen, setIsPseudoFullscreen] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [selectedQuality, setSelectedQuality] = useState<string>(() => readSavedQuality());
+  const [activeQuality, setActiveQuality] = useState<string>('');
+  const [availableQualities, setAvailableQualities] = useState<string[]>([]);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [overlayQualityOpen, setOverlayQualityOpen] = useState(false);
   const [waitingForReady, setWaitingForReady] = useState(false);
+  const preferredQualityRef = useRef<string>(readSavedQuality());
   const isSeekingRef = useRef<boolean>(false);
+  const pendingSeekRef = useRef<number | null>(null);
+  const lastLiveSecondRef = useRef<number>(Math.floor(lesson.progress.lastPositionSeconds || 0));
+  const lastDurationSecondRef = useRef<number>(
+    Math.floor(lesson.progress.videoDurationSeconds || lesson.durationSeconds || 0)
+  );
   const settleTimerRef = useRef<number | null>(null);
+  const bufferDelayTimerRef = useRef<number | null>(null);
   const bufferSafetyTimerRef = useRef<number | null>(null);
   const pendingPlayFallbackRef = useRef<number | null>(null);
+  const qualityVerifyTimerRef = useRef<number | null>(null);
   const hasSettledRef = useRef<boolean>(false);
 
   const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
@@ -258,6 +317,10 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
       window.clearTimeout(settleTimerRef.current);
       settleTimerRef.current = null;
     }
+    if (bufferDelayTimerRef.current !== null) {
+      window.clearTimeout(bufferDelayTimerRef.current);
+      bufferDelayTimerRef.current = null;
+    }
     if (bufferSafetyTimerRef.current !== null) {
       window.clearTimeout(bufferSafetyTimerRef.current);
       bufferSafetyTimerRef.current = null;
@@ -265,6 +328,10 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     if (pendingPlayFallbackRef.current !== null) {
       window.clearTimeout(pendingPlayFallbackRef.current);
       pendingPlayFallbackRef.current = null;
+    }
+    if (qualityVerifyTimerRef.current !== null) {
+      window.clearTimeout(qualityVerifyTimerRef.current);
+      qualityVerifyTimerRef.current = null;
     }
   }, []);
 
@@ -464,12 +531,19 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     setIsMuted(false);
     setControlsVisible(false);
     setPlaybackRate(1);
+    setQualityMenuOpen(false);
+    setOverlayQualityOpen(false);
+    setAvailableQualities([]);
+    setActiveQuality('');
 
     const startPos = lesson.progress.lastPositionSeconds || 0;
     const dur = lesson.progress.videoDurationSeconds || lesson.durationSeconds || 0;
     lastSampleTimeRef.current = startPos;
     lastSyncedTimeRef.current = startPos;
     knownDurationRef.current = dur;
+    lastLiveSecondRef.current = Math.floor(startPos);
+    lastDurationSecondRef.current = Math.floor(dur);
+    pendingSeekRef.current = null;
     setLiveTime(startPos);
     setDurationSec(dur);
     setResumedFrom(dur > 0 && startPos >= 5 && startPos < dur - 5 ? startPos : null);
@@ -525,6 +599,18 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
                 if (startPos >= 5 && knownDurationRef.current > 0 && startPos < knownDurationRef.current - 5) {
                   ev.target.seekTo(startPos, true);
                 }
+                const prefQ = preferredQualityRef.current;
+                if (prefQ && prefQ !== 'auto') {
+                  ev.target.setPlaybackQuality?.(prefQ);
+                }
+                const levels = ev.target.getAvailableQualityLevels?.();
+                if (Array.isArray(levels) && levels.length > 0) {
+                  setAvailableQualities(levels);
+                }
+                const currentQ = ev.target.getPlaybackQuality?.();
+                if (currentQ && currentQ !== 'unknown') {
+                  setActiveQuality(currentQ);
+                }
                 if (pendingPlayRef.current) {
                   pendingPlayRef.current = false;
                   ev.target.playVideo();
@@ -548,12 +634,30 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
                 setIsBuffering(false);
               }
             },
+            onPlaybackQualityChange: (ev) => {
+              if (cancelled) return;
+              if (ev.data && ev.data !== 'unknown') {
+                setActiveQuality(ev.data);
+              }
+              try {
+                const levels = ev.target.getAvailableQualityLevels?.();
+                if (Array.isArray(levels) && levels.length > 0) {
+                  setAvailableQualities(levels);
+                }
+              } catch {
+                // ignore
+              }
+            },
             onStateChange: (ev) => {
               if (cancelled) return;
               if (ev.data === YT.PlayerState.PLAYING) {
                 if (pendingPlayFallbackRef.current !== null) {
                   window.clearTimeout(pendingPlayFallbackRef.current);
                   pendingPlayFallbackRef.current = null;
+                }
+                if (bufferDelayTimerRef.current !== null) {
+                  window.clearTimeout(bufferDelayTimerRef.current);
+                  bufferDelayTimerRef.current = null;
                 }
                 if (bufferSafetyTimerRef.current !== null) {
                   window.clearTimeout(bufferSafetyTimerRef.current);
@@ -565,13 +669,29 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
                 setIsPlaying(true);
                 setIsBuffering(false);
                 setIsEnded(false);
+                try {
+                  const prefQ = preferredQualityRef.current;
+                  if (prefQ && prefQ !== 'auto') {
+                    ev.target.setPlaybackQuality?.(prefQ);
+                  }
+                  const levels = ev.target.getAvailableQualityLevels?.();
+                  if (Array.isArray(levels) && levels.length > 0) {
+                    setAvailableQualities(levels);
+                  }
+                  const qNow = ev.target.getPlaybackQuality?.();
+                  if (qNow && qNow !== 'unknown') {
+                    setActiveQuality(qNow);
+                  }
+                } catch {
+                  // ignore
+                }
                 if (!hasSettledRef.current) {
                   setInitialSettling(true);
                   if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
                   settleTimerRef.current = window.setTimeout(() => {
                     hasSettledRef.current = true;
                     setInitialSettling(false);
-                  }, 900);
+                  }, 500);
                 }
                 try {
                   const t = ev.target.getCurrentTime();
@@ -579,10 +699,12 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
                   if (Number.isFinite(t)) {
                     lastSampleTimeRef.current = t;
                     lastSyncedTimeRef.current = t;
+                    lastLiveSecondRef.current = Math.floor(t);
                     setLiveTime(t);
                   }
                   if (Number.isFinite(d) && d >= 10) {
                     knownDurationRef.current = d;
+                    lastDurationSecondRef.current = Math.floor(d);
                     setDurationSec(d);
                   }
                 } catch {
@@ -590,13 +712,25 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
                 }
                 scheduleControlsHide();
               } else if (ev.data === YT.PlayerState.BUFFERING) {
-                setIsBuffering(true);
-                // Safety net: never trap iOS users behind an infinite opaque buffering shield
+                // Debounce buffering shield by 850ms so brief micro-buffers never flash a black screen
+                if (bufferDelayTimerRef.current === null) {
+                  bufferDelayTimerRef.current = window.setTimeout(() => {
+                    bufferDelayTimerRef.current = null;
+                    if (!cancelled) {
+                      setIsBuffering(true);
+                    }
+                  }, 850);
+                }
+                // Safety net: never trap users behind an infinite opaque buffering shield
                 if (bufferSafetyTimerRef.current !== null) {
                   window.clearTimeout(bufferSafetyTimerRef.current);
                 }
                 bufferSafetyTimerRef.current = window.setTimeout(() => {
                   bufferSafetyTimerRef.current = null;
+                  if (bufferDelayTimerRef.current !== null) {
+                    window.clearTimeout(bufferDelayTimerRef.current);
+                    bufferDelayTimerRef.current = null;
+                  }
                   if (!cancelled) {
                     setIsBuffering(false);
                     setInitialSettling(false);
@@ -664,11 +798,19 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
         const d = player.getDuration();
         if (Number.isFinite(t) && t >= 0) {
           lastSampleTimeRef.current = t;
-          if (!isSeekingRef.current) setLiveTime(t);
+          const wholeSec = Math.floor(t);
+          if (!isSeekingRef.current && wholeSec !== lastLiveSecondRef.current) {
+            lastLiveSecondRef.current = wholeSec;
+            setLiveTime(wholeSec);
+          }
         }
         if (Number.isFinite(d) && d >= 10) {
           knownDurationRef.current = d;
-          setDurationSec(d);
+          const wholeDur = Math.floor(d);
+          if (wholeDur !== lastDurationSecondRef.current) {
+            lastDurationSecondRef.current = wholeDur;
+            setDurationSec(wholeDur);
+          }
         }
       } catch {
         // ignore
@@ -801,17 +943,39 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     revealControlsTemporarily();
   }
 
-  function handleSeekBarChange(e: React.ChangeEvent<HTMLInputElement>) {
-    e.stopPropagation();
-    const val = Number(e.target.value);
-    setLiveTime(val);
-    lastSampleTimeRef.current = val;
+  function commitSeek(targetVal: number) {
+    lastSampleTimeRef.current = targetVal;
+    lastLiveSecondRef.current = Math.floor(targetVal);
+    setLiveTime(targetVal);
     try {
-      playerRef.current?.seekTo(val, true);
+      playerRef.current?.seekTo(targetVal, true);
     } catch {
       // ignore
     }
     revealControlsTemporarily();
+  }
+
+  function handleSeekBarChange(e: React.ChangeEvent<HTMLInputElement>) {
+    e.stopPropagation();
+    const val = Number(e.target.value);
+    pendingSeekRef.current = val;
+    setLiveTime(val);
+    lastLiveSecondRef.current = Math.floor(val);
+    if (!isSeekingRef.current) {
+      pendingSeekRef.current = null;
+      commitSeek(val);
+    } else {
+      revealControlsTemporarily();
+    }
+  }
+
+  function finishSeekDrag() {
+    isSeekingRef.current = false;
+    if (pendingSeekRef.current !== null) {
+      const val = pendingSeekRef.current;
+      pendingSeekRef.current = null;
+      commitSeek(val);
+    }
   }
 
   function handleCycleSpeed(e: React.MouseEvent) {
@@ -826,6 +990,98 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     }
     revealControlsTemporarily();
   }
+
+  function handleSelectQuality(nextQuality: string) {
+    preferredQualityRef.current = nextQuality;
+    setSelectedQuality(nextQuality);
+    setQualityMenuOpen(false);
+    setOverlayQualityOpen(false);
+    try {
+      window.localStorage.setItem(QUALITY_STORAGE_KEY, nextQuality);
+    } catch {
+      // ignore
+    }
+
+    const player = playerRef.current;
+    if (!player) return;
+
+    try {
+      if (nextQuality === 'auto') {
+        player.setPlaybackQuality?.('default');
+        setActiveQuality('');
+        revealControlsTemporarily();
+        return;
+      }
+
+      player.setPlaybackQuality?.(nextQuality);
+      const resumeAt = Math.max(0, player.getCurrentTime() || lastSampleTimeRef.current || 0);
+      const wasPlaying = isPlayingRef.current;
+
+      if (qualityVerifyTimerRef.current !== null) {
+        window.clearTimeout(qualityVerifyTimerRef.current);
+      }
+
+      // On mobile browsers where setPlaybackQuality alone is ignored, reload cleanly at the same timestamp
+      qualityVerifyTimerRef.current = window.setTimeout(() => {
+        qualityVerifyTimerRef.current = null;
+        try {
+          const current = player.getPlaybackQuality?.();
+          if (current !== nextQuality && hasStarted && player.loadVideoById) {
+            if (wasPlaying) {
+              setIsBuffering(true);
+              player.loadVideoById({
+                videoId: lesson.youtubeVideoId,
+                startSeconds: resumeAt,
+                suggestedQuality: nextQuality,
+              });
+            } else if (player.cueVideoById) {
+              player.cueVideoById({
+                videoId: lesson.youtubeVideoId,
+                startSeconds: resumeAt,
+                suggestedQuality: nextQuality,
+              });
+            }
+            if (bufferSafetyTimerRef.current !== null) {
+              window.clearTimeout(bufferSafetyTimerRef.current);
+            }
+            bufferSafetyTimerRef.current = window.setTimeout(() => {
+              bufferSafetyTimerRef.current = null;
+              setIsBuffering(false);
+              setInitialSettling(false);
+            }, 4000);
+          } else if (current && current !== 'unknown') {
+            setActiveQuality(current);
+          }
+        } catch {
+          setIsBuffering(false);
+        }
+      }, 450);
+    } catch {
+      // ignore
+    }
+    revealControlsTemporarily();
+  }
+
+  const qualityDisplayLabel =
+    selectedQuality === 'auto'
+      ? activeQuality
+        ? `Auto (${getQualityShortLabel(activeQuality)})`
+        : 'Auto'
+      : getQualityShortLabel(selectedQuality);
+
+  const qualityCompactLabel =
+    selectedQuality === 'auto'
+      ? activeQuality
+        ? getQualityShortLabel(activeQuality)
+        : 'Auto'
+      : getQualityShortLabel(selectedQuality);
+
+  const visibleQualityOptions =
+    availableQualities.length > 0
+      ? QUALITY_OPTIONS.filter(
+          (opt) => opt.value === 'auto' || availableQualities.includes(opt.value)
+        )
+      : QUALITY_OPTIONS;
 
   function handleToggleMute(e: React.MouseEvent) {
     e.stopPropagation();
@@ -881,6 +1137,7 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
     if (!hasStarted || isEnded || playerError) return;
     if (controlsVisible) {
       clearHideTimer();
+      setOverlayQualityOpen(false);
       setControlsVisible(false);
     } else {
       revealControlsTemporarily();
@@ -955,263 +1212,375 @@ export function YouTubeLessonPlayer({ lesson, onDashboardUpdated }: YouTubeLesso
       onContextMenu={(e) => e.preventDefault()}
       onDragStart={(e) => e.preventDefault()}
       onCopy={(e) => e.preventDefault()}
+      onClick={() => {
+        if (qualityMenuOpen) setQualityMenuOpen(false);
+        if (overlayQualityOpen) setOverlayQualityOpen(false);
+      }}
     >
+      {/* Outer wrapper: centered black safe-area canvas in fullscreen, exact 16:9 box inline */}
       <div
         ref={frameWrapperRef}
         onClick={handleScreenTap}
         onContextMenu={(e) => e.preventDefault()}
         onDragStart={(e) => e.preventDefault()}
-        className={`relative w-full bg-[#0E0A1A] overflow-hidden no-ios-callout touch-manipulation ${
-          isPseudoFullscreen
-            ? 'fixed inset-0 z-50 w-screen h-[100dvh] overscroll-contain'
-            : isNativeFullscreen
-              ? 'h-[100dvh] w-screen'
-              : 'aspect-video sm:rounded-xl'
+        className={`no-ios-callout touch-manipulation ${
+          isFullscreen
+            ? 'fixed inset-0 z-50 w-screen h-[100dvh] bg-black flex items-center justify-center pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] overflow-hidden overscroll-contain'
+            : 'relative w-full aspect-video bg-[#0E0A1A] overflow-hidden sm:rounded-xl'
         }`}
       >
-        {/* Hardened YouTube iframe — pointer events disabled so Share, Logo, Title & Redirects cannot be clicked */}
-        <div
-          ref={hostRef}
-          className="absolute inset-0 w-full h-full pointer-events-none"
-          aria-hidden="true"
-        />
-
-        {/* Transparent security shield prevents long-press/right-click/copying YouTube URL */}
-        <div
-          className="absolute inset-0 z-10 bg-transparent no-ios-callout"
-          onContextMenu={(e) => e.preventDefault()}
-          onDragStart={(e) => e.preventDefault()}
-          aria-hidden="true"
-        />
-
-        {/* Pre-play poster overlay — hides YouTube title bar & Share icon before playback starts */}
-        {!hasStarted && !playerError && (
-          <div className="absolute inset-0 z-20 bg-[#0E0A1A] flex items-center justify-center">
-            {lesson.thumbnailUrl && (
-              <img
-                src={lesson.thumbnailUrl}
-                alt={lesson.title}
-                draggable={false}
-                decoding="async"
-                className="absolute inset-0 w-full h-full object-cover opacity-90"
-              />
-            )}
-            <div className="absolute inset-0 bg-[#19122B]/30" />
-            <button
-              type="button"
-              onClick={handleInitialPlay}
-              aria-label={waitingForReady ? 'Loading video' : 'Play video'}
-              className="relative z-10 w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#4C1D95]/95 hover:bg-[#3B0764] text-white shadow-2xl border-2 border-white/80 flex items-center justify-center transition-transform active:scale-95 touch-manipulation"
-            >
-              {waitingForReady ? (
-                <Loader2 className="w-7 h-7 sm:w-8 sm:h-8 text-white animate-spin" />
-              ) : (
-                <Play className="w-7 h-7 sm:w-9 sm:h-9 fill-white ml-1" />
-              )}
-            </button>
-          </div>
-        )}
-
-        {/* Opaque shield during buffering or initial playback settle — hides YouTube title/share flash on mobile */}
-        {hasStarted && (isBuffering || initialSettling) && !playerError && !isEnded && (
-          <div className="absolute inset-0 z-20 bg-[#0E0A1A] flex items-center justify-center pointer-events-none px-4">
-            <BullLoader size="md" dark label="Loading video…" />
-          </div>
-        )}
-
-        {/* Solid dark shield when paused — completely covers YouTube's "More videos / Watch on YouTube / Share" overlay */}
-        {hasStarted && !isPlaying && !isBuffering && !initialSettling && !isEnded && !playerError && (
-          <div className="absolute inset-0 z-[15] bg-[#0E0A1A]/92 pointer-events-none" />
-        )}
-
-        {/* Auto-hiding custom controls overlay (appears ONLY on touch/tap, hides after 3 seconds) */}
-        {hasStarted && !isEnded && !playerError && (
+        {/* Strictly aligned 16:9 video stage so iframe, anti-share shields & controls never shift or stretch on mobile */}
+        <div className={isFullscreen ? 'yt-fullscreen-stage' : 'relative w-full h-full overflow-hidden'}>
+          {/* Hardened YouTube iframe — pointer events disabled so Share, Logo, Title & Redirects cannot be clicked */}
           <div
-            className={`absolute inset-0 z-30 flex flex-col justify-between transition-opacity duration-200 ${
-              controlsVisible
-                ? 'opacity-100 pointer-events-auto bg-gradient-to-t from-black/85 via-black/25 to-black/45'
-                : 'opacity-0 pointer-events-none'
-            }`}
-          >
-            {/* Top spacer with protected title only (no YouTube links or share button) */}
-            <div className="px-3 sm:px-4 pt-2.5 sm:pt-3 flex items-center justify-between gap-2">
-              <p className="text-xs sm:text-sm font-semibold text-white/95 truncate drop-shadow">
-                {lesson.title}
+            ref={hostRef}
+            className="yt-host-frame absolute inset-0 w-full h-full pointer-events-none"
+            aria-hidden="true"
+          />
+
+          {/* Transparent security shield prevents long-press/right-click/copying YouTube URL */}
+          <div
+            className="absolute inset-0 z-10 bg-transparent no-ios-callout"
+            onContextMenu={(e) => e.preventDefault()}
+            onDragStart={(e) => e.preventDefault()}
+            aria-hidden="true"
+          />
+
+          {/* Pre-play poster overlay — hides YouTube title bar & Share icon before playback starts */}
+          {!hasStarted && !playerError && (
+            <div className="absolute inset-0 z-20 bg-[#0E0A1A] flex items-center justify-center">
+              {lesson.thumbnailUrl && (
+                <img
+                  src={lesson.thumbnailUrl}
+                  alt={lesson.title}
+                  draggable={false}
+                  decoding="async"
+                  className="absolute inset-0 w-full h-full object-cover opacity-90"
+                />
+              )}
+              <div className="absolute inset-0 bg-[#19122B]/30" />
+              <button
+                type="button"
+                onClick={handleInitialPlay}
+                aria-label={waitingForReady ? 'Loading video' : 'Play video'}
+                className="relative z-10 w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-[#4C1D95]/95 hover:bg-[#3B0764] text-white shadow-2xl border-2 border-white/80 flex items-center justify-center transition-transform active:scale-95 touch-manipulation"
+              >
+                {waitingForReady ? (
+                  <Loader2 className="w-7 h-7 sm:w-8 sm:h-8 text-white animate-spin" />
+                ) : (
+                  <Play className="w-7 h-7 sm:w-9 sm:h-9 fill-white ml-1" />
+                )}
+              </button>
+            </div>
+          )}
+
+          {/* Opaque shield during buffering or initial playback settle — hides YouTube title/share flash on mobile */}
+          {hasStarted && (isBuffering || initialSettling) && !playerError && !isEnded && (
+            <div className="absolute inset-0 z-20 bg-[#0E0A1A] flex items-center justify-center pointer-events-none px-4">
+              <BullLoader size="md" dark label="Loading video…" />
+            </div>
+          )}
+
+          {/* Solid dark shield when paused — completely covers YouTube's "More videos / Watch on YouTube / Share" overlay */}
+          {hasStarted && !isPlaying && !isBuffering && !initialSettling && !isEnded && !playerError && (
+            <div className="absolute inset-0 z-[15] bg-[#0E0A1A]/92 pointer-events-none" />
+          )}
+
+          {/* Auto-hiding custom controls overlay (appears on tap, hides after 3 seconds) */}
+          {hasStarted && !isEnded && !playerError && (
+            <div
+              className={`absolute inset-0 z-30 flex flex-col justify-between transition-opacity duration-200 ${
+                controlsVisible || overlayQualityOpen
+                  ? 'opacity-100 pointer-events-auto bg-gradient-to-t from-black/85 via-black/25 to-black/45'
+                  : 'opacity-0 pointer-events-none'
+              }`}
+            >
+              {/* Top spacer with protected title only (no YouTube links or share button) */}
+              <div className="px-3 sm:px-4 pt-2.5 sm:pt-3 flex items-center justify-between gap-2">
+                <p className="text-xs sm:text-sm font-semibold text-white/95 truncate drop-shadow">
+                  {lesson.title}
+                </p>
+                {selectedQuality !== 'auto' && (
+                  <span className="px-1.5 py-0.5 rounded bg-black/55 border border-white/20 text-[10px] font-mono font-bold text-white shrink-0">
+                    {qualityCompactLabel}
+                  </span>
+                )}
+              </div>
+
+              {/* Center: Backward 10s, Play/Pause, Forward 10s */}
+              <div className="flex items-center justify-center gap-6 sm:gap-10">
+                <button
+                  type="button"
+                  onClick={(e) => handleSeekDelta(e, -10)}
+                  aria-label="Back 10 seconds"
+                  className="w-11 h-11 sm:w-13 sm:h-13 rounded-full bg-black/55 hover:bg-black/75 border border-white/25 text-white flex flex-col items-center justify-center active:scale-95 transition-transform"
+                >
+                  <RotateCcw className="w-4 h-4 sm:w-5 sm:h-5" />
+                  <span className="text-[9px] font-bold leading-none mt-0.5">10s</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleTogglePlayPause}
+                  aria-label={isPlaying ? 'Pause' : 'Play'}
+                  className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-[#4C1D95]/95 hover:bg-[#5B21B6] border-2 border-white/80 text-white shadow-xl flex items-center justify-center active:scale-95 transition-transform"
+                >
+                  {isPlaying ? (
+                    <Pause className="w-6 h-6 sm:w-7 sm:h-7 fill-white" />
+                  ) : (
+                    <Play className="w-6 h-6 sm:w-7 sm:h-7 fill-white ml-0.5" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={(e) => handleSeekDelta(e, 10)}
+                  aria-label="Forward 10 seconds"
+                  className="w-11 h-11 sm:w-13 sm:h-13 rounded-full bg-black/55 hover:bg-black/75 border border-white/25 text-white flex flex-col items-center justify-center active:scale-95 transition-transform"
+                >
+                  <RotateCw className="w-4 h-4 sm:w-5 sm:h-5" />
+                  <span className="text-[9px] font-bold leading-none mt-0.5">10s</span>
+                </button>
+              </div>
+
+              {/* Bottom bar inside overlay: Seek bar + time + clarity + speed + mute + fullscreen */}
+              <div
+                className="px-3 sm:px-4 pb-2.5 sm:pb-3 space-y-1.5"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="py-2 -my-1 flex items-center">
+                  <input
+                    type="range"
+                    aria-label="Seek video"
+                    min={0}
+                    max={durationSec > 0 ? durationSec : 100}
+                    step={1}
+                    value={Math.min(liveTime, durationSec > 0 ? durationSec : 100)}
+                    onMouseDown={() => {
+                      isSeekingRef.current = true;
+                    }}
+                    onMouseUp={finishSeekDrag}
+                    onTouchStart={() => {
+                      isSeekingRef.current = true;
+                    }}
+                    onTouchEnd={finishSeekDrag}
+                    onTouchCancel={finishSeekDrag}
+                    onKeyUp={finishSeekDrag}
+                    onChange={handleSeekBarChange}
+                    className="ios-seek-range w-full cursor-pointer touch-none"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2 text-white">
+                  <div className="flex items-center gap-1.5 text-[11px] sm:text-xs font-mono tabular-nums">
+                    <span>{formatDuration(liveTime)}</span>
+                    <span className="text-white/50">/</span>
+                    <span className="text-white/80">
+                      {durationSec > 0 ? formatDuration(durationSec) : '0:00'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 sm:gap-2">
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOverlayQualityOpen((v) => !v);
+                          clearHideTimer();
+                        }}
+                        aria-label="Video clarity"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-white/15 hover:bg-white/25 text-[11px] font-mono font-semibold text-white whitespace-nowrap"
+                      >
+                        <SlidersHorizontal className="w-3 h-3" />
+                        <span>{qualityCompactLabel}</span>
+                      </button>
+                      {overlayQualityOpen && (
+                        <div
+                          className="absolute bottom-full right-0 mb-2 w-40 max-h-44 overflow-y-auto overscroll-contain rounded-xl bg-[#19122B]/98 border border-white/15 shadow-2xl py-1 z-50"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <p className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[#C4B5FD] border-b border-white/10">
+                            Video Clarity
+                          </p>
+                          {visibleQualityOptions.map((opt) => {
+                            const active = selectedQuality === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() => handleSelectQuality(opt.value)}
+                                className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 transition-colors ${
+                                  active
+                                    ? 'bg-[#6D28D9] text-white font-semibold'
+                                    : 'text-[#EDE9FE] hover:bg-white/10'
+                                }`}
+                              >
+                                <span>{opt.label}</span>
+                                {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleCycleSpeed}
+                      aria-label="Playback speed"
+                      className="px-2 py-1 rounded-md bg-white/15 hover:bg-white/25 text-[11px] font-mono font-semibold text-white whitespace-nowrap"
+                    >
+                      {playbackRate}×
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleMute}
+                      aria-label={isMuted ? 'Unmute' : 'Mute'}
+                      className="p-1.5 rounded-md bg-white/15 hover:bg-white/25 text-white"
+                    >
+                      {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => toggleFullscreen(e)}
+                      aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+                      className="p-1.5 rounded-md bg-white/15 hover:bg-white/25 text-white"
+                    >
+                      {isFullscreen ? (
+                        <Minimize2 className="w-4 h-4" />
+                      ) : (
+                        <Maximize2 className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* End-screen shield — completely blocks YouTube related videos & redirect links */}
+          {isEnded && !playerError && (
+            <div className="absolute inset-0 z-30 bg-[#19122B]/95 text-white flex flex-col items-center justify-center p-6 text-center gap-3">
+              <CheckCircle2 className="w-10 h-10 text-[#4ADE80]" />
+              <h3 className="text-base sm:text-lg font-bold">Lesson Finished</h3>
+              <button
+                type="button"
+                onClick={handleRestart}
+                className="mt-1 inline-flex items-center gap-2 px-5 py-2.5 bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold rounded-lg"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Watch Again</span>
+              </button>
+            </div>
+          )}
+
+          {playerError && (
+            <div className="absolute inset-0 z-40 bg-[#19122B]/95 text-white flex flex-col items-center justify-center p-6 text-center gap-3">
+              <BullLoader size="sm" dark />
+              <div className="inline-flex items-center gap-1.5 text-[#FCD34D] text-xs font-semibold">
+                <AlertTriangle className="w-4 h-4" />
+                <span>Video Playback Unavailable</span>
+              </div>
+              <p className="text-xs sm:text-sm text-[#E5E0F2] max-w-md leading-relaxed">
+                {playerError}
               </p>
             </div>
-
-            {/* Center: Backward 10s, Play/Pause, Forward 10s */}
-            <div className="flex items-center justify-center gap-6 sm:gap-10">
-              <button
-                type="button"
-                onClick={(e) => handleSeekDelta(e, -10)}
-                aria-label="Back 10 seconds"
-                className="w-11 h-11 sm:w-13 sm:h-13 rounded-full bg-black/55 hover:bg-black/75 border border-white/25 text-white flex flex-col items-center justify-center active:scale-95 transition-transform"
-              >
-                <RotateCcw className="w-4 h-4 sm:w-5 sm:h-5" />
-                <span className="text-[9px] font-bold leading-none mt-0.5">10s</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleTogglePlayPause}
-                aria-label={isPlaying ? 'Pause' : 'Play'}
-                className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-[#4C1D95]/95 hover:bg-[#5B21B6] border-2 border-white/80 text-white shadow-xl flex items-center justify-center active:scale-95 transition-transform"
-              >
-                {isPlaying ? (
-                  <Pause className="w-6 h-6 sm:w-7 sm:h-7 fill-white" />
-                ) : (
-                  <Play className="w-6 h-6 sm:w-7 sm:h-7 fill-white ml-0.5" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={(e) => handleSeekDelta(e, 10)}
-                aria-label="Forward 10 seconds"
-                className="w-11 h-11 sm:w-13 sm:h-13 rounded-full bg-black/55 hover:bg-black/75 border border-white/25 text-white flex flex-col items-center justify-center active:scale-95 transition-transform"
-              >
-                <RotateCw className="w-4 h-4 sm:w-5 sm:h-5" />
-                <span className="text-[9px] font-bold leading-none mt-0.5">10s</span>
-              </button>
-            </div>
-
-            {/* Bottom bar: Seek bar + time + speed + mute + fullscreen */}
-            <div
-              className="px-3 sm:px-4 pb-2.5 sm:pb-3 space-y-1.5"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="py-2 -my-1 flex items-center">
-                <input
-                  type="range"
-                  aria-label="Seek video"
-                  min={0}
-                  max={durationSec > 0 ? durationSec : 100}
-                  step={1}
-                  value={Math.min(liveTime, durationSec > 0 ? durationSec : 100)}
-                  onMouseDown={() => {
-                    isSeekingRef.current = true;
-                  }}
-                  onMouseUp={() => {
-                    isSeekingRef.current = false;
-                  }}
-                  onTouchStart={() => {
-                    isSeekingRef.current = true;
-                  }}
-                  onTouchEnd={() => {
-                    isSeekingRef.current = false;
-                  }}
-                  onTouchCancel={() => {
-                    isSeekingRef.current = false;
-                  }}
-                  onChange={handleSeekBarChange}
-                  className="ios-seek-range w-full cursor-pointer touch-none"
-                />
-              </div>
-              <div className="flex items-center justify-between gap-2 text-white">
-                <div className="flex items-center gap-2 text-[11px] sm:text-xs font-mono tabular-nums">
-                  <span>{formatDuration(liveTime)}</span>
-                  <span className="text-white/50">/</span>
-                  <span className="text-white/80">{durationSec > 0 ? formatDuration(durationSec) : '0:00'}</span>
-                </div>
-
-                <div className="flex items-center gap-1.5 sm:gap-2">
-                  <button
-                    type="button"
-                    onClick={handleCycleSpeed}
-                    aria-label="Playback speed"
-                    className="px-2 py-1 rounded-md bg-white/15 hover:bg-white/25 text-[11px] font-mono font-semibold text-white whitespace-nowrap"
-                  >
-                    {playbackRate}×
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleToggleMute}
-                    aria-label={isMuted ? 'Unmute' : 'Mute'}
-                    className="p-1.5 rounded-md bg-white/15 hover:bg-white/25 text-white"
-                  >
-                    {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => toggleFullscreen(e)}
-                    aria-label={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-                    className="p-1.5 rounded-md bg-white/15 hover:bg-white/25 text-white"
-                  >
-                    {isFullscreen ? (
-                      <Minimize2 className="w-4 h-4" />
-                    ) : (
-                      <Maximize2 className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* End-screen shield — completely blocks YouTube related videos & redirect links */}
-        {isEnded && !playerError && (
-          <div className="absolute inset-0 z-30 bg-[#19122B]/95 text-white flex flex-col items-center justify-center p-6 text-center gap-3">
-            <CheckCircle2 className="w-10 h-10 text-[#4ADE80]" />
-            <h3 className="text-base sm:text-lg font-bold">Lesson Finished</h3>
-            <button
-              type="button"
-              onClick={handleRestart}
-              className="mt-1 inline-flex items-center gap-2 px-5 py-2.5 bg-[#6D28D9] hover:bg-[#5B21B6] text-white text-sm font-semibold rounded-lg"
-            >
-              <RotateCcw className="w-4 h-4" />
-              <span>Watch Again</span>
-            </button>
-          </div>
-        )}
-
-        {playerError && (
-          <div className="absolute inset-0 z-40 bg-[#19122B]/95 text-white flex flex-col items-center justify-center p-6 text-center gap-3">
-            <BullLoader size="sm" dark />
-            <div className="inline-flex items-center gap-1.5 text-[#FCD34D] text-xs font-semibold">
-              <AlertTriangle className="w-4 h-4" />
-              <span>Video Playback Unavailable</span>
-            </div>
-            <p className="text-xs sm:text-sm text-[#E5E0F2] max-w-md leading-relaxed">{playerError}</p>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
-      {/* Minimal status line only (NO permanent forward/pause/backward buttons below the video) */}
-      {(durationSec > 0 || lesson.progress.isCompleted || (resumedFrom !== null && playerReady)) && (
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#5B5273] px-3 sm:px-1 py-2">
-          {durationSec > 0 && (
-            <span className="font-mono tabular-nums text-[#19122B] font-medium">
-              {formatDuration(durationSec)}
-            </span>
-          )}
-          {durationSec > 0 && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="font-mono tabular-nums text-[#4C1D95] font-semibold">
-                {lesson.progress.watchedPercentage.toFixed(
-                  Number.isInteger(lesson.progress.watchedPercentage) ? 0 : 1
-                )}
-                % watched
+      {/* Clean bottom bar below video: only status, Video Clarity selector, and Full Screen (playback controls appear when tapping the video) */}
+      {!isFullscreen && (
+        <div
+          className="flex items-center justify-between gap-2 px-3 sm:px-1 py-2.5 bg-[#FAF9FE] md:bg-transparent border-t border-[#EFEBF7] md:border-t-0"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#5B5273] min-w-0">
+            {durationSec > 0 && (
+              <span className="font-mono tabular-nums text-[#19122B] font-medium">
+                {formatDuration(durationSec)}
               </span>
-            </>
-          )}
-          {lesson.progress.isCompleted && (
-            <>
-              <span aria-hidden="true">·</span>
+            )}
+            {durationSec > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums text-[#4C1D95] font-semibold">
+                  {lesson.progress.watchedPercentage.toFixed(
+                    Number.isInteger(lesson.progress.watchedPercentage) ? 0 : 1
+                  )}
+                  %<span className="hidden sm:inline"> watched</span>
+                </span>
+              </>
+            )}
+            {lesson.progress.isCompleted && (
               <span className="inline-flex items-center gap-1 text-[#15803D] font-semibold">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                Completed
+                <span className="hidden sm:inline">Completed</span>
               </span>
-            </>
-          )}
-          {resumedFrom !== null && !hasStarted && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="text-[#5B21B6]">Resume at {formatDuration(resumedFrom)}</span>
-            </>
-          )}
+            )}
+            {resumedFrom !== null && !hasStarted && (
+              <span className="hidden sm:inline text-[#5B21B6]">
+                · Resume at {formatDuration(resumedFrom)}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <div className="relative">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setQualityMenuOpen((v) => !v);
+                }}
+                aria-label="Change video clarity"
+                className="h-8 px-2.5 rounded-lg bg-[#F3EFFE] hover:bg-[#EDE9FE] border border-[#DDD6FE] text-[#4C1D95] active:bg-[#EDE9FE] inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap transition-colors"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+                <span className="sm:hidden">Clarity: {qualityCompactLabel}</span>
+                <span className="hidden sm:inline">Clarity: {qualityDisplayLabel}</span>
+              </button>
+              {qualityMenuOpen && (
+                <div
+                  className="absolute bottom-full right-0 mb-2 w-48 rounded-xl bg-white border border-[#E5E0F2] shadow-xl overflow-hidden py-1 z-40"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <p className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-[#5B5273] bg-[#FAF9FE] border-b border-[#EFEBF7]">
+                    Video Clarity
+                  </p>
+                  {visibleQualityOptions.map((opt) => {
+                    const active = selectedQuality === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => handleSelectQuality(opt.value)}
+                        className={`w-full px-3 py-2 text-left text-xs flex items-center justify-between gap-2 ${
+                          active
+                            ? 'bg-[#F3EFFE] text-[#4C1D95] font-bold'
+                            : 'text-[#19122B] hover:bg-[#FAF9FE]'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {active && <Check className="w-3.5 h-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={(e) => toggleFullscreen(e)}
+              aria-label="Full screen"
+              className="h-8 px-2.5 sm:px-3 rounded-lg bg-white hover:bg-[#F5F2FF] border border-[#DDD6FE] text-[#4C1D95] active:bg-[#F3EFFE] inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap transition-colors"
+            >
+              <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="sm:hidden">Full</span>
+              <span className="hidden sm:inline">Full Screen</span>
+            </button>
+          </div>
         </div>
       )}
     </div>

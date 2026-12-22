@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   Smartphone,
   UserPlus,
+  X,
 } from 'lucide-react';
 import type { ActiveDeviceSession, PublicCoursePreview, StudentProfile } from '../shared/types';
 import { ApiError, apiRequest, formatDateTime, setAuthToken } from '../lib/api';
@@ -61,6 +62,8 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
   const [regMobile, setRegMobile] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
+  const [regTermsAccepted, setRegTermsAccepted] = useState(false);
+  const [termsModalOpen, setTermsModalOpen] = useState(false);
   const [registrationSuccessMsg, setRegistrationSuccessMsg] = useState<string | null>(null);
 
   // Forgot password
@@ -192,6 +195,10 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
       setFormError('Passwords do not match.');
       return;
     }
+    if (!regTermsAccepted) {
+      setFormError('Please read and tick the Terms & Conditions box before submitting.');
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await apiRequest<{ message: string; approvalStatus: string }>(
@@ -203,6 +210,7 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
             email: regEmail,
             mobile: regMobile,
             password: regPassword,
+            termsAccepted: true,
           },
         }
       );
@@ -212,6 +220,7 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
       setRegMobile('');
       setRegPassword('');
       setRegConfirmPassword('');
+      setRegTermsAccepted(false);
       onNotify('success', 'Registration submitted. Pending admin approval.');
     } catch (err) {
       setFormError(err instanceof ApiError ? err.message : 'Unable to complete registration.');
@@ -619,10 +628,40 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
                       </div>
                     </div>
 
+                    <div className="pt-1">
+                      <label className="flex items-start gap-2.5 cursor-pointer select-none rounded-xl border border-[#E5E0F2] bg-[#FAF9FE] p-3 hover:border-[#C4B5FD] transition-colors">
+                        <input
+                          type="checkbox"
+                          checked={regTermsAccepted}
+                          onChange={(e) => {
+                            setRegTermsAccepted(e.target.checked);
+                            if (e.target.checked) setFormError(null);
+                          }}
+                          className="w-4 h-4 mt-0.5 rounded accent-[#4C1D95] shrink-0"
+                        />
+                        <span className="text-xs text-[#3F3752] leading-relaxed">
+                          I agree to the{' '}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setTermsModalOpen(true);
+                            }}
+                            className="font-semibold text-[#4C1D95] underline underline-offset-2 hover:text-[#3B0764]"
+                          >
+                            Terms &amp; Conditions
+                          </button>
+                          . WealthOn never takes my personal data — only my video viewing report is
+                          saved for educational purposes.
+                        </span>
+                      </label>
+                    </div>
+
                     <button
                       type="submit"
-                      disabled={submitting}
-                      className="w-full mt-2 py-2.5 px-4 bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2"
+                      disabled={submitting || !regTermsAccepted}
+                      className="w-full mt-2 py-2.5 px-4 bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-50 disabled:cursor-not-allowed text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2"
                     >
                       {submitting ? (
                         <Loader2 className="w-4 h-4 animate-spin" />
@@ -825,6 +864,114 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
           </a>
         </div>
       </footer>
+
+      {/* Terms & Conditions Modal */}
+      {termsModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/55 sm:backdrop-blur-[2px]"
+          onClick={() => setTermsModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg bg-white rounded-2xl border border-[#E5E0F2] shadow-2xl overflow-hidden animate-fade-in"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-[#E5E0F2] bg-[#F5F2FF] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#4C1D95] text-white flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-[#250B52]">Terms &amp; Conditions</h2>
+                  <p className="text-xs text-[#5B5273]">WealthOn Trading Academy Student Portal</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTermsModalOpen(false)}
+                className="p-1.5 text-[#5B5273] hover:text-[#19122B] rounded-lg"
+                aria-label="Close terms modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 max-h-[65vh] overflow-y-auto text-sm text-[#3F3752] leading-relaxed">
+              <div className="rounded-xl bg-[#F0FDF4] border border-[#BBF7D0] p-3.5 text-xs sm:text-sm text-[#166534] font-medium">
+                <strong>Privacy Promise:</strong> We never take, sell, or misuse your personal data.
+                We only record your <strong>video viewing report</strong> (lesson progress and
+                completion) for educational purposes to help guide your learning.
+              </div>
+
+              <div className="space-y-2.5 text-xs sm:text-sm">
+                <div>
+                  <h3 className="font-bold text-[#19122B]">1. Your Privacy &amp; Data Usage</h3>
+                  <p className="text-[#5B5273] mt-0.5">
+                    WealthOn Trading Academy only uses your registration email and mobile number to
+                    identify your student account and approve portal access. We do not collect any
+                    private personal data, banking details, or device files.
+                  </p>
+                </div>
+
+                <div>
+                  <h3 className="font-bold text-[#19122B]">2. Video Viewing Report (Educational Only)</h3>
+                  <p className="text-[#5B5273] mt-0.5">
+                    When you watch recorded lessons, the portal records your watch percentage, last
+                    watched position, and completion status solely for educational tracking and
+                    mentoring support.
+                  </p>
+                </div>
+
+                <div>
+                  <h3 className="font-bold text-[#19122B]">3. Account Security &amp; Device Limit</h3>
+                  <p className="text-[#5B5273] mt-0.5">
+                    Each student ID is personal and may be signed in on up to 2 devices at a time.
+                    Do not share your password or login access with others.
+                  </p>
+                </div>
+
+                <div>
+                  <h3 className="font-bold text-[#19122B]">4. Course Content Protection</h3>
+                  <p className="text-[#5B5273] mt-0.5">
+                    All recorded videos and study materials are exclusively for enrolled WealthOn
+                    students. Downloading, recording, redistributing, or sharing lesson links is not
+                    permitted.
+                  </p>
+                </div>
+
+                <div>
+                  <h3 className="font-bold text-[#19122B]">5. Educational Disclaimer</h3>
+                  <p className="text-[#5B5273] mt-0.5">
+                    All lessons, algo setups, and linked resources are provided strictly for
+                    educational purposes. Trading in financial markets carries risk; always manage
+                    your capital responsibly.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#E5E0F2] bg-[#FAF9FE] flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setTermsModalOpen(false)}
+                className="px-4 py-2 text-xs sm:text-sm font-medium text-[#5B5273] border border-[#E5E0F2] bg-white hover:bg-[#F5F2FF] rounded-lg"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setRegTermsAccepted(true);
+                  setFormError(null);
+                  setTermsModalOpen(false);
+                }}
+                className="px-4 py-2 text-xs sm:text-sm font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] rounded-lg"
+              >
+                I Agree
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
