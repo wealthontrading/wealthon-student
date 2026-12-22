@@ -485,7 +485,7 @@ export function AdminCourseManager({
 
       {/* Module Create/Edit Modal */}
       {moduleModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-[#19122B]/45 backdrop-blur-[2px] overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-[#19122B]/55 sm:backdrop-blur-[2px] overflow-y-auto">
           <form
             onSubmit={handleSaveModule}
             className="w-full max-w-lg bg-white rounded-2xl border border-[#E5E0F2] shadow-xl p-4 sm:p-6 space-y-4 my-3 sm:my-8 max-h-[90svh] overflow-y-auto animate-fade-in"
@@ -571,7 +571,7 @@ export function AdminCourseManager({
 
       {/* Lesson Create/Edit Modal */}
       {lessonModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-[#19122B]/45 backdrop-blur-[2px] overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 sm:p-4 bg-[#19122B]/55 sm:backdrop-blur-[2px] overflow-y-auto">
           <form
             onSubmit={handleSaveLesson}
             className="w-full max-w-2xl bg-white rounded-2xl border border-[#E5E0F2] shadow-xl p-4 sm:p-6 space-y-4 my-3 sm:my-8 max-h-[90svh] overflow-y-auto animate-fade-in"

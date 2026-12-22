@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 
 const SCRYPT_KEY_LEN = 64;
-export const STUDENT_SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours auto-logout for students
-export const ADMIN_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days for admin (no 8h auto-logout)
+export const STUDENT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days — stays signed in across reloads until explicit Sign Out
+export const ADMIN_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days — stays signed in across reloads until explicit Sign Out
+export const SESSION_COOKIE_NAME = 'wealthon_session';
 
 export function hashPassword(password: string): { hash: string; salt: string } {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -68,6 +69,32 @@ export function parseBearerToken(authHeader: string | undefined): string | null 
   if (!authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
   return token.length >= 20 ? token : null;
+}
+
+export function parseSessionCookie(cookieHeader: string | undefined): string | null {
+  if (!cookieHeader || typeof cookieHeader !== 'string') return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const name = part.slice(0, eqIdx).trim();
+    if (name !== SESSION_COOKIE_NAME) continue;
+    try {
+      const value = decodeURIComponent(part.slice(eqIdx + 1).trim());
+      return value.length >= 20 ? value : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function buildSessionCookieHeader(rawToken: string, maxAgeSeconds: number): string {
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`;
+}
+
+export function buildClearSessionCookieHeader(): string {
+  return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`;
 }
 
 export function isValidEmail(email: string): boolean {

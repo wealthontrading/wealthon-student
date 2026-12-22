@@ -2,7 +2,65 @@ import React, { useState } from 'react';
 import { CheckCircle2, AlertCircle, Info, X, PlayCircle, TrendingUp } from 'lucide-react';
 
 export const ACADEMY_LOGO_SRC = '/assets/aistudio/wealthon_logo_trimmed.png';
+export const BULL_HD_SRC = '/assets/aistudio/wealthon_bull_hd.png';
 export const HERO_BANNER_SRC = '/src/assets/images/hero_trading_academy_1797873708500.jpg';
+
+export function BullLoader({
+  label,
+  subtitle,
+  size = 'md',
+  dark = false,
+  className = '',
+}: {
+  label?: string;
+  subtitle?: string;
+  size?: 'sm' | 'md' | 'lg';
+  dark?: boolean;
+  className?: string;
+}) {
+  const imgBox =
+    size === 'sm'
+      ? 'w-14 h-9'
+      : size === 'lg'
+        ? 'w-32 h-20 sm:w-36 sm:h-24'
+        : 'w-24 h-16';
+  const barWidth = size === 'sm' ? 'w-16' : size === 'lg' ? 'w-32' : 'w-24';
+
+  return (
+    <div className={`flex flex-col items-center justify-center text-center gap-2.5 ${className}`}>
+      <div className={`relative ${imgBox} flex items-center justify-center`}>
+        <div
+          className={`absolute inset-0 rounded-full blur-lg bull-anim-glow ${
+            dark ? 'bg-[#7C3AED]/45' : 'bg-[#6D28D9]/25'
+          }`}
+        />
+        <img
+          src={BULL_HD_SRC}
+          alt="WealthOn Bull"
+          decoding="async"
+          className="relative z-10 w-full h-full object-contain bull-anim-charge drop-shadow-[0_6px_14px_rgba(37,11,82,0.22)]"
+        />
+      </div>
+      <div
+        className={`${barWidth} h-1 rounded-full overflow-hidden ${
+          dark ? 'bg-white/15' : 'bg-[#DDD6FE]'
+        }`}
+      >
+        <div className="h-full w-1/2 rounded-full bg-gradient-to-r from-[#4C1D95] via-[#6D28D9] to-[#15803D] bull-anim-sweep" />
+      </div>
+      {label && (
+        <p className={`text-sm font-semibold ${dark ? 'text-white' : 'text-[#250B52]'}`}>
+          {label}
+        </p>
+      )}
+      {subtitle && (
+        <p className={`text-xs max-w-md leading-relaxed ${dark ? 'text-[#DDD6FE]' : 'text-[#5B5273]'}`}>
+          {subtitle}
+        </p>
+      )}
+    </div>
+  );
+}
 
 export function AcademyLogo({
   heightClass = 'h-9',
@@ -66,6 +124,8 @@ export function SafeThumbnail({
       <img
         src={src}
         alt={alt}
+        loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
         className="w-full h-full object-cover"
@@ -195,7 +255,7 @@ export function ConfirmModal({
 }) {
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/45 backdrop-blur-[2px]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/55 sm:backdrop-blur-[2px]">
       <div className="w-full max-w-md bg-white rounded-2xl border border-[#E5E0F2] shadow-xl p-6 animate-fade-in">
         <h3 className="text-lg font-semibold text-[#19122B]">{title}</h3>
         <p className="text-sm text-[#5B5273] mt-2 leading-relaxed">{message}</p>

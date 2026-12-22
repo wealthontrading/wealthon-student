@@ -1,20 +1,26 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import type { StudentProfile } from './shared/types';
 import { getAuthToken, setAuthToken } from './lib/api';
+import './lib/firebase';
 import { AuthPortal } from './components/AuthPortal';
 import { StudentPortal } from './components/StudentPortal';
 import { AdminPortal } from './components/AdminPortal';
-import { ToastContainer, type ToastItem } from './components/BrandUI';
+import { BullLoader, ToastContainer, type ToastItem } from './components/BrandUI';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { StandaloneSplash } from './components/StandaloneSplash';
+
+type AdminUser = { id: number; adminId: string; updatedAt: string };
 
 type SessionState =
+  | { role: 'loading' }
   | { role: 'guest' }
-  | { role: 'student'; student: StudentProfile; expiresAt?: string }
-  | { role: 'admin'; admin: { id: number; adminId: string; updatedAt: string } };
+  | { role: 'student'; student: StudentProfile }
+  | { role: 'admin'; admin: AdminUser };
 
 let nextToastId = 1;
 
 export default function App() {
-  const [session, setSession] = useState<SessionState>({ role: 'guest' });
+  const [session, setSession] = useState<SessionState>({ role: 'loading' });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const notify = useCallback((type: 'success' | 'error' | 'info', message: string) => {
@@ -29,50 +35,75 @@ export default function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  // Restore active Student or Admin session on page reload/refresh using HttpOnly session cookie
+  useEffect(() => {
+    let active = true;
+    void fetch('/api/auth/me', {
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'WealthOnPortal' },
+    })
+      .then(async (res) => {
+        if (!active) return;
+        if (!res.ok) {
+          setAuthToken(null);
+          setSession({ role: 'guest' });
+          return;
+        }
+        const data = (await res.json()) as
+          | { role: 'student'; student: StudentProfile }
+          | { role: 'admin'; admin: AdminUser };
+        if (data.role === 'student' && data.student) {
+          setSession({ role: 'student', student: data.student });
+        } else if (data.role === 'admin' && data.admin) {
+          setSession({ role: 'admin', admin: data.admin });
+        } else {
+          setSession({ role: 'guest' });
+        }
+      })
+      .catch(() => {
+        if (active) setSession({ role: 'guest' });
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Sign out ONLY when the user explicitly clicks Sign Out (clears cookie & frees device slot immediately)
   const handleLogout = useCallback(() => {
     const tokenToRevoke = getAuthToken();
     setSession({ role: 'guest' });
-    // Allow video player unmount cleanup keepalive to send final watched seconds before revoking session
+    // Brief delay lets video player unmount cleanup keepalive finish before revoking session
     window.setTimeout(() => {
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'WealthOnPortal',
+      };
       if (tokenToRevoke) {
-        void fetch('/api/auth/logout', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${tokenToRevoke}` },
-        }).catch(() => {});
+        headers.Authorization = `Bearer ${tokenToRevoke}`;
       }
+      void fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+      }).catch(() => {});
       if (getAuthToken() === tokenToRevoke) {
         setAuthToken(null);
       }
     }, 250);
   }, []);
 
-  // 8-hour auto-logout on Student Portal ONLY (no auto-logout on Admin Portal)
-  useEffect(() => {
-    if (session.role !== 'student' || !session.expiresAt) return;
-    const expiryMs = new Date(session.expiresAt).getTime();
-    if (!Number.isFinite(expiryMs)) return;
-
-    const remainingMs = expiryMs - Date.now();
-    if (remainingMs <= 0) {
-      handleLogout();
-      notify('info', 'Your 8-hour session has ended. Please sign in again.');
-      return;
-    }
-
-    const MAX_TIMEOUT = 2_147_483_647;
-    const timer = window.setTimeout(() => {
-      handleLogout();
-      notify('info', 'Your 8-hour session has ended. Please sign in again.');
-    }, Math.min(remainingMs, MAX_TIMEOUT));
-
-    return () => window.clearTimeout(timer);
-  }, [session, handleLogout, notify]);
-
   return (
-    <>
+    <ErrorBoundary>
+      <StandaloneSplash />
+      {session.role === 'loading' && (
+        <div className="min-h-[100dvh] flex flex-col items-center justify-center bg-[#F8F7FC] px-6">
+          <BullLoader size="lg" label="Loading WealthOn Trading Academy…" />
+        </div>
+      )}
+
       {session.role === 'guest' && (
         <AuthPortal
-          onStudentLogin={(student, expiresAt) => setSession({ role: 'student', student, expiresAt })}
+          onStudentLogin={(student) => setSession({ role: 'student', student })}
           onAdminLogin={(admin) => setSession({ role: 'admin', admin })}
           onNotify={notify}
         />
@@ -95,6 +126,6 @@ export default function App() {
       )}
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
-    </>
+    </ErrorBoundary>
   );
 }

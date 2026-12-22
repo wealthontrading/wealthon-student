@@ -3,10 +3,12 @@ import {
   ArrowLeft,
   ArrowRight,
   Bell,
+  BookMarked,
   BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Crown,
   Headphones,
   LayoutDashboard,
   Loader2,
@@ -14,15 +16,18 @@ import {
   Menu,
   Play,
   Search,
+  Send,
   User,
   X,
 } from 'lucide-react';
 import type { NoticeItem, StudentDashboardSummary, StudentLesson, StudentProfile } from '../shared/types';
 import { ApiError, apiRequest, formatDate, formatDateTime, formatDuration } from '../lib/api';
-import { AcademyLogo, ProgressBar, SafeThumbnail } from './BrandUI';
+import { AcademyLogo, BullLoader, ProgressBar, SafeThumbnail } from './BrandUI';
 import { YouTubeLessonPlayer } from './YouTubeLessonPlayer';
+import { PWAInstallButton } from './PWAInstallButton';
+import { TradingJournalPage, UpgradeToPremiumPage } from './BasicPlanPages';
 
-type StudentTab = 'dashboard' | 'course' | 'notices' | 'profile';
+type StudentTab = 'dashboard' | 'course' | 'notices' | 'upgrade' | 'journal' | 'profile';
 
 const PREMIUM_SUPPORT_PHONE = '8547742160';
 const PREMIUM_SUPPORT_WA = 'https://wa.me/918547742160';
@@ -60,6 +65,20 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
   const [savingPassword, setSavingPassword] = useState(false);
+
+  // Premium Support WhatsApp form modal state
+  const [supportModalOpen, setSupportModalOpen] = useState(false);
+  const [supportReasons, setSupportReasons] = useState<{
+    courseMatter: boolean;
+    siteMatter: boolean;
+    others: boolean;
+  }>({
+    courseMatter: false,
+    siteMatter: false,
+    others: false,
+  });
+  const [supportOtherText, setSupportOtherText] = useState('');
+  const [supportFormError, setSupportFormError] = useState<string | null>(null);
 
   const fetchDashboard = useCallback(async () => {
     try {
@@ -229,6 +248,64 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
         ? `https://wa.me/${supportDigits}`
         : PREMIUM_SUPPORT_WA;
 
+  const selectedSupportLabels: string[] = [];
+  if (supportReasons.courseMatter) selectedSupportLabels.push('Course Matter');
+  if (supportReasons.siteMatter) selectedSupportLabels.push('Site Matter');
+  if (supportReasons.others) selectedSupportLabels.push('Others');
+
+  const isSupportFormValid =
+    selectedSupportLabels.length > 0 &&
+    (!supportReasons.others || supportOtherText.trim().length > 0);
+
+  const supportMessageLines = [
+    'Hello WealthOn Trading Academy Support,',
+    '',
+    `Name: ${currentStudent.name}`,
+    `Plan: ${planLabel}`,
+    `Email: ${currentStudent.email}`,
+    `Mobile: ${currentStudent.mobile}`,
+    `Reason: ${selectedSupportLabels.join(', ')}`,
+  ];
+  if (supportReasons.others && supportOtherText.trim()) {
+    supportMessageLines.push(`Details: ${supportOtherText.trim()}`);
+  }
+  const supportFormWaUrl = `${supportWaUrl}?text=${encodeURIComponent(supportMessageLines.join('\n'))}`;
+
+  function openSupportModal() {
+    setSupportFormError(null);
+    setSupportModalOpen(true);
+    setMobileMenuOpen(false);
+  }
+
+  function closeSupportModal() {
+    setSupportModalOpen(false);
+    setSupportFormError(null);
+  }
+
+  function handleSupportReasonToggle(key: 'courseMatter' | 'siteMatter' | 'others') {
+    setSupportReasons((prev) => ({ ...prev, [key]: !prev[key] }));
+    setSupportFormError(null);
+  }
+
+  function handleSupportSendClick(e: React.MouseEvent<HTMLAnchorElement>) {
+    if (selectedSupportLabels.length === 0) {
+      e.preventDefault();
+      setSupportFormError('Please select at least one reason.');
+      return;
+    }
+    if (supportReasons.others && supportOtherText.trim().length === 0) {
+      e.preventDefault();
+      setSupportFormError('Please enter your reason in the box below.');
+      return;
+    }
+    setSupportFormError(null);
+    window.setTimeout(() => {
+      setSupportModalOpen(false);
+      setSupportReasons({ courseMatter: false, siteMatter: false, others: false });
+      setSupportOtherText('');
+    }, 250);
+  }
+
   const navItems: Array<{
     id: StudentTab;
     label: string;
@@ -245,13 +322,19 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
       icon: Bell,
       badgeCount: unreadNoticeCount > 0 ? unreadNoticeCount : undefined,
     },
+    ...(!isPremium
+      ? [
+          { id: 'upgrade' as StudentTab, label: 'Upgrade to Premium', shortLabel: 'Upgrade', icon: Crown },
+          { id: 'journal' as StudentTab, label: 'Trading Journal', shortLabel: 'Journal', icon: BookMarked },
+        ]
+      : []),
     { id: 'profile', label: 'My Profile', shortLabel: 'Profile', icon: User },
   ];
 
   return (
-    <div className="min-h-screen flex bg-[#F8F7FC] text-[#19122B]">
+    <div className="min-h-[100dvh] flex bg-[#F8F7FC] text-[#19122B]">
       {/* Desktop Sidebar — sticky full-viewport height so Progress % and Sign Out stay visible without scrolling */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:sticky lg:top-0 lg:h-screen bg-white border-r border-[#E5E0F2] shrink-0">
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:sticky lg:top-0 lg:h-[100dvh] bg-white border-r border-[#E5E0F2] shrink-0">
         <div className="h-[72px] px-5 flex items-center border-b border-[#E5E0F2] shrink-0">
           <AcademyLogo heightClass="h-10 max-w-[205px]" />
         </div>
@@ -260,6 +343,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
+            const hasUnreadNotice = item.id === 'notices' && item.badgeCount !== undefined;
             return (
               <button
                 key={item.id}
@@ -268,16 +352,27 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                 className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap shrink-0 ${
                   active
                     ? 'bg-[#F3EFFE] text-[#4C1D95] font-semibold'
-                    : 'text-[#5B5273] hover:bg-[#F8F7FC] hover:text-[#19122B]'
+                    : hasUnreadNotice
+                      ? 'bg-[#FEF2F2] text-[#991B1B] font-semibold ring-1 ring-[#FCA5A5]'
+                      : 'text-[#5B5273] hover:bg-[#F8F7FC] hover:text-[#19122B]'
                 }`}
               >
                 <span className="flex items-center gap-3">
-                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="relative flex items-center justify-center">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    {hasUnreadNotice && !active && (
+                      <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#EF4444] opacity-75" />
+                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#DC2626]" />
+                      </span>
+                    )}
+                  </span>
                   <span>{item.label}</span>
                 </span>
                 {item.badgeCount !== undefined && (
-                  <span className="font-mono text-[11px] font-bold tabular-nums text-white bg-[#7C3AED] px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
-                    {item.badgeCount}
+                  <span className="relative inline-flex items-center justify-center font-mono text-[11px] font-bold tabular-nums text-white bg-[#DC2626] px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#EF4444] opacity-60" />
+                    <span className="relative">{item.badgeCount}</span>
                   </span>
                 )}
               </button>
@@ -285,19 +380,19 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
           })}
 
           {isPremium && (
-            <a
-              href={supportWaUrl}
-              target="_blank"
-              rel="noopener noreferrer"
+            <button
+              type="button"
+              onClick={openSupportModal}
               className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] transition-colors whitespace-nowrap shrink-0 mt-3"
             >
               <Headphones className="w-4 h-4 shrink-0" />
               <span>Support</span>
-            </a>
+            </button>
           )}
         </nav>
 
         <div className="p-4 border-t border-[#E5E0F2] space-y-3 shrink-0 bg-white">
+          <PWAInstallButton variant="sidebar" onNotify={onNotify} />
           <div className="px-1">
             <p className="text-xs text-[#7C7394]">Overall Progress</p>
             <p className="text-sm font-mono font-semibold text-[#4C1D95] tabular-nums mt-0.5">
@@ -339,6 +434,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = tab === item.id;
+                const hasUnreadNotice = item.id === 'notices' && item.badgeCount !== undefined;
                 return (
                   <button
                     key={item.id}
@@ -350,16 +446,27 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                     className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
                       active
                         ? 'bg-[#F3EFFE] text-[#4C1D95] font-semibold'
-                        : 'text-[#5B5273] hover:bg-[#F8F7FC]'
+                        : hasUnreadNotice
+                          ? 'bg-[#FEF2F2] text-[#991B1B] font-semibold ring-1 ring-[#FCA5A5]'
+                          : 'text-[#5B5273] hover:bg-[#F8F7FC]'
                     }`}
                   >
                     <span className="flex items-center gap-3">
-                      <Icon className="w-4 h-4" />
+                      <span className="relative flex items-center justify-center">
+                        <Icon className="w-4 h-4" />
+                        {hasUnreadNotice && !active && (
+                          <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#EF4444] opacity-75" />
+                            <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#DC2626]" />
+                          </span>
+                        )}
+                      </span>
                       <span>{item.label}</span>
                     </span>
                     {item.badgeCount !== undefined && (
-                      <span className="font-mono text-[11px] font-bold tabular-nums text-white bg-[#7C3AED] px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
-                        {item.badgeCount}
+                      <span className="relative inline-flex items-center justify-center font-mono text-[11px] font-bold tabular-nums text-white bg-[#DC2626] px-1.5 py-0.5 rounded-full min-w-[20px] text-center">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#EF4444] opacity-60" />
+                        <span className="relative">{item.badgeCount}</span>
                       </span>
                     )}
                   </button>
@@ -367,18 +474,18 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
               })}
 
               {isPremium && (
-                <a
-                  href={supportWaUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
+                <button
+                  type="button"
+                  onClick={openSupportModal}
                   className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] transition-colors mt-3"
                 >
                   <Headphones className="w-4 h-4" />
                   <span>Support · {supportPhone}</span>
-                </a>
+                </button>
               )}
             </nav>
             <div className="p-4 border-t border-[#E5E0F2] space-y-3 shrink-0 bg-white">
+              <PWAInstallButton variant="drawer" onNotify={onNotify} />
               <div className="px-1">
                 <p className="text-xs text-[#7C7394]">Overall Progress</p>
                 <p className="text-sm font-mono font-semibold text-[#4C1D95] tabular-nums mt-0.5">
@@ -400,8 +507,8 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
       )}
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col min-w-0 overflow-x-hidden">
-        <header className="sticky top-0 z-20 h-14 sm:h-16 bg-white/95 backdrop-blur border-b border-[#E5E0F2] px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2 sm:gap-3">
+      <div className="flex-1 flex flex-col min-w-0 overflow-x-clip">
+        <header className="sticky top-0 z-20 h-14 sm:h-16 bg-white/98 sm:bg-white/95 sm:backdrop-blur border-b border-[#E5E0F2] px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
@@ -419,7 +526,11 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                     ? 'Course'
                     : tab === 'notices'
                       ? 'Notices'
-                      : 'Profile'}
+                      : tab === 'upgrade'
+                        ? 'Upgrade'
+                        : tab === 'journal'
+                          ? 'Trading Journal'
+                          : 'Profile'}
               </p>
               <p className="text-xs text-[#7C7394] truncate hidden sm:block">
                 {dashboard?.courseName || 'Algo Trading Setup'}
@@ -442,17 +553,18 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
               </span>
             </button>
 
+            <PWAInstallButton variant="header" onNotify={onNotify} />
+
             {isPremium && (
-              <a
-                href={supportWaUrl}
-                target="_blank"
-                rel="noopener noreferrer"
+              <button
+                type="button"
+                onClick={openSupportModal}
                 aria-label="Support"
                 className="inline-flex items-center gap-1.5 p-2 sm:px-3 sm:py-1.5 bg-[#F3EFFE] hover:bg-[#EDE9FE] text-[#4C1D95] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <Headphones className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 <span className="hidden sm:inline">Support</span>
-              </a>
+              </button>
             )}
 
             {dashboard?.continueLessonId && tab !== 'course' && (
@@ -469,17 +581,17 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
         </header>
 
         <main
-          className={`flex-1 pb-24 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto min-w-0 ${
+          className={`flex-1 pb-[calc(5.5rem+env(safe-area-inset-bottom))] sm:p-6 lg:p-8 max-w-7xl w-full mx-auto min-w-0 ${
             tab === 'course' ? 'px-3 pt-0 sm:pt-6' : 'px-3 pt-4 sm:pt-6'
           }`}
         >
           {loading ? (
-            <div className="py-20 flex flex-col items-center justify-center text-[#5B5273] gap-3">
-              <Loader2 className="w-7 h-7 animate-spin text-[#5B21B6]" />
-              <p className="text-sm font-medium">Loading your dashboard…</p>
+            <div className="py-20 flex flex-col items-center justify-center">
+              <BullLoader size="lg" label="Loading your dashboard…" />
             </div>
           ) : error ? (
-            <div className="bg-white rounded-2xl border border-[#FECACA] p-6 text-center max-w-lg mx-auto my-12">
+            <div className="bg-white rounded-2xl border border-[#FECACA] p-6 sm:p-8 text-center max-w-lg mx-auto my-12 space-y-3">
+              <BullLoader size="md" />
               <p className="text-sm font-medium text-[#991B1B]">{error}</p>
               <button
                 type="button"
@@ -487,7 +599,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                   setLoading(true);
                   void fetchDashboard();
                 }}
-                className="mt-4 px-4 py-2 bg-[#4C1D95] text-white text-sm font-semibold rounded-lg"
+                className="mt-2 px-5 py-2.5 bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold rounded-lg"
               >
                 Try Again
               </button>
@@ -519,7 +631,7 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                       )}
                     </div>
 
-                    <div className="lg:min-w-[260px] bg-white/10 rounded-xl p-5 backdrop-blur-sm">
+                    <div className="lg:min-w-[260px] bg-white/12 rounded-xl p-5 sm:backdrop-blur-sm">
                       <div className="flex items-baseline justify-between gap-2">
                         <span className="text-xs font-medium text-[#EDE9FE]">Course Progress</span>
                         <span className="text-2xl font-bold font-mono tabular-nums">
@@ -545,30 +657,33 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                     </div>
                   </section>
 
-                  {/* First-login / unread notice indicator banner */}
+                  {/* Unread notice blinking indicator banner */}
                   {unreadNoticeCount > 0 && (
                     <button
                       type="button"
                       onClick={() => setTab('notices')}
-                      className="w-full text-left bg-[#F3EFFE] hover:bg-[#EDE9FE] border border-[#C4B5FD] rounded-2xl p-4 flex items-center justify-between gap-3 transition-colors"
+                      className="w-full text-left bg-[#FEF2F2] hover:bg-[#FEE2E2] border border-[#FCA5A5] rounded-2xl p-4 flex items-center justify-between gap-3 transition-colors ring-2 ring-[#EF4444]/30"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-9 h-9 rounded-xl bg-[#4C1D95] text-white flex items-center justify-center shrink-0 relative">
+                        <div className="w-9 h-9 rounded-xl bg-[#DC2626] text-white flex items-center justify-center shrink-0 relative">
                           <Bell className="w-4 h-4" />
-                          <span className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-[#DC2626] border-2 border-[#F3EFFE]" />
+                          <span className="absolute -top-1 -right-1 flex h-3.5 w-3.5">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#EF4444] opacity-80" />
+                            <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-[#B91C1C] border-2 border-[#FEF2F2]" />
+                          </span>
                         </div>
                         <div className="min-w-0">
-                          <p className="text-sm font-semibold text-[#250B52]">
-                            You have {unreadNoticeCount}{' '}
-                            {unreadNoticeCount === 1 ? 'unread notice' : 'unread notices'}
+                          <p className="text-sm font-bold text-[#7F1D1D]">
+                            {unreadNoticeCount}{' '}
+                            {unreadNoticeCount === 1 ? 'New Notice Available' : 'New Notices Available'}
                           </p>
-                          <p className="text-xs text-[#5B5273] truncate">
+                          <p className="text-xs text-[#991B1B] truncate">
                             Tap to read important academy updates and portal guidelines.
                           </p>
                         </div>
                       </div>
-                      <span className="text-xs font-semibold text-[#4C1D95] whitespace-nowrap shrink-0">
-                        View →
+                      <span className="text-xs font-bold text-[#991B1B] whitespace-nowrap shrink-0">
+                        Open →
                       </span>
                     </button>
                   )}
@@ -760,15 +875,14 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
 
                         {isPremium && (
                           <div className="mt-4 pt-4 border-t border-[#EFEBF7] flex gap-2">
-                            <a
-                              href={supportWaUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
+                            <button
+                              type="button"
+                              onClick={openSupportModal}
                               className="flex-1 py-2 px-3 rounded-lg bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
                             >
                               <Headphones className="w-3.5 h-3.5" />
                               <span>Priority Support</span>
-                            </a>
+                            </button>
                             <a
                               href={`tel:${supportPhone}`}
                               className="py-2 px-3 rounded-lg border border-[#DDD6FE] text-[#4C1D95] hover:bg-[#F5F2FF] text-xs font-mono font-semibold tabular-nums transition-colors whitespace-nowrap"
@@ -1007,9 +1121,8 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                   </div>
 
                   {loadingNotices ? (
-                    <div className="bg-white rounded-2xl border border-[#E5E0F2] p-12 flex items-center justify-center gap-3 text-[#5B5273]">
-                      <Loader2 className="w-5 h-5 animate-spin text-[#5B21B6]" />
-                      <span className="text-sm">Loading notices…</span>
+                    <div className="bg-white rounded-2xl border border-[#E5E0F2] p-12 flex items-center justify-center">
+                      <BullLoader size="md" label="Loading notices…" />
                     </div>
                   ) : notices.length === 0 ? (
                     <div className="bg-white rounded-2xl border border-[#E5E0F2] p-12 text-center space-y-2">
@@ -1192,15 +1305,14 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                         </p>
                       </div>
                       <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0 w-full sm:w-auto">
-                        <a
-                          href={supportWaUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
+                        <button
+                          type="button"
+                          onClick={openSupportModal}
                           className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap"
                         >
                           <Headphones className="w-4 h-4" />
                           <span>WhatsApp Support</span>
-                        </a>
+                        </button>
                         <a
                           href={`tel:${supportPhone}`}
                           className="inline-flex items-center justify-center px-4 py-2.5 bg-white border border-[#DDD6FE] text-[#4C1D95] hover:bg-[#EDE9FE] text-sm font-semibold rounded-lg transition-colors whitespace-nowrap"
@@ -1212,16 +1324,38 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
                   )}
                 </div>
               )}
+
+              {/* ========= UPGRADE TO PREMIUM TAB (Basic Plan Students Only) ========= */}
+              {tab === 'upgrade' && !isPremium && (
+                <UpgradeToPremiumPage
+                  student={dashboard.student}
+                  supportPhone={supportPhone}
+                  onOpenJournal={() => {
+                    setTab('journal');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                />
+              )}
+
+              {/* ========= TRADING JOURNAL TAB (Basic Plan Students Only) ========= */}
+              {tab === 'journal' && !isPremium && (
+                <TradingJournalPage
+                  onOpenUpgrade={() => {
+                    setTab('upgrade');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                />
+              )}
             </>
           ) : null}
         </main>
 
-        {/* Simple Mobile Bottom Navigation Bar — Course, Notices, Profile (+ Support for Premium) */}
+        {/* Simple Mobile Bottom Navigation Bar — Course, Notices, Profile (+ Support for Premium, + Upgrade & Journal for Basic) */}
         <nav
           aria-label="Mobile navigation"
-          className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur border-t border-[#E5E0F2] pb-[env(safe-area-inset-bottom)]"
+          className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/98 sm:bg-white/95 sm:backdrop-blur border-t border-[#E5E0F2] pb-[env(safe-area-inset-bottom)]"
         >
-          <div className={`grid ${isPremium ? 'grid-cols-4' : 'grid-cols-3'} h-16`}>
+          <div className={`grid ${isPremium ? 'grid-cols-4' : 'grid-cols-5'} h-16`}>
             <button
               type="button"
               onClick={() => setTab('course')}
@@ -1237,22 +1371,54 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
               type="button"
               onClick={() => setTab('notices')}
               className={`relative flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
-                tab === 'notices' ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
+                tab === 'notices'
+                  ? 'text-[#4C1D95] font-semibold'
+                  : unreadNoticeCount > 0
+                    ? 'text-[#DC2626] font-bold notice-blink'
+                    : 'text-[#7C7394]'
               }`}
             >
               <span className="relative">
                 <Bell className="w-5 h-5" />
                 {unreadNoticeCount > 0 && (
-                  <span className="absolute -top-0.5 -right-1 w-2.5 h-2.5 rounded-full bg-[#DC2626] border-2 border-white" />
+                  <span className="absolute -top-1 -right-1.5 flex h-3 w-3">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#EF4444] opacity-85" />
+                    <span className="relative inline-flex rounded-full h-3 w-3 bg-[#DC2626] border-2 border-white" />
+                  </span>
                 )}
               </span>
               <span>Notices</span>
             </button>
 
+            {!isPremium && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setTab('upgrade')}
+                  className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
+                    tab === 'upgrade' ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
+                  }`}
+                >
+                  <Crown className="w-5 h-5" />
+                  <span>Upgrade</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('journal')}
+                  className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
+                    tab === 'journal' ? 'text-[#15803D] font-semibold' : 'text-[#7C7394]'
+                  }`}
+                >
+                  <BookMarked className="w-5 h-5" />
+                  <span>Journal</span>
+                </button>
+              </>
+            )}
+
             <button
               type="button"
               onClick={() => setTab('profile')}
-              className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
+              className={`flex flex-col items-center justify-center gap-1 ${isPremium ? 'text-[11px]' : 'text-[10px]'} font-medium transition-colors ${
                 tab === 'profile' ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
               }`}
             >
@@ -1261,19 +1427,155 @@ export function StudentPortal({ initialStudent, onLogout, onNotify }: StudentPor
             </button>
 
             {isPremium && (
-              <a
-                href={supportWaUrl}
-                target="_blank"
-                rel="noopener noreferrer"
+              <button
+                type="button"
+                onClick={openSupportModal}
                 className="flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-[#4C1D95] transition-colors"
               >
                 <Headphones className="w-5 h-5" />
                 <span>Support</span>
-              </a>
+              </button>
             )}
           </div>
         </nav>
       </div>
+
+      {/* Premium Support Checklist Form Modal → WhatsApp */}
+      {isPremium && supportModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/55 sm:backdrop-blur-[2px]"
+          onClick={closeSupportModal}
+        >
+          <div
+            className="w-full max-w-md bg-white rounded-2xl border border-[#E5E0F2] shadow-2xl overflow-hidden animate-fade-in"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-[#E5E0F2] bg-[#F5F2FF] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#4C1D95] text-white flex items-center justify-center shrink-0">
+                  <Headphones className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-base font-bold text-[#250B52]">Premium Support</h2>
+                  <p className="text-xs text-[#5B5273] font-mono tabular-nums">
+                    WhatsApp · {supportPhone}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeSupportModal}
+                className="p-1.5 text-[#5B5273] hover:text-[#19122B] rounded-lg"
+                aria-label="Close support form"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-[#5B5273] mb-1">
+                  Student Name
+                </label>
+                <input
+                  type="text"
+                  readOnly
+                  value={currentStudent.name}
+                  className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E0F2] bg-[#F8F7FC] text-sm font-semibold text-[#19122B]"
+                />
+              </div>
+
+              <fieldset className="space-y-2">
+                <legend className="text-xs font-semibold text-[#5B5273] mb-1">
+                  Select Reason
+                </legend>
+
+                <label className="flex items-center gap-3 p-3 rounded-xl border border-[#E5E0F2] hover:bg-[#FAF9FE] cursor-pointer transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={supportReasons.courseMatter}
+                    onChange={() => handleSupportReasonToggle('courseMatter')}
+                    className="w-4 h-4 rounded accent-[#4C1D95]"
+                  />
+                  <span className="text-sm font-medium text-[#19122B]">Course Matter</span>
+                </label>
+
+                <label className="flex items-center gap-3 p-3 rounded-xl border border-[#E5E0F2] hover:bg-[#FAF9FE] cursor-pointer transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={supportReasons.siteMatter}
+                    onChange={() => handleSupportReasonToggle('siteMatter')}
+                    className="w-4 h-4 rounded accent-[#4C1D95]"
+                  />
+                  <span className="text-sm font-medium text-[#19122B]">Site Matter</span>
+                </label>
+
+                <label className="flex items-center gap-3 p-3 rounded-xl border border-[#E5E0F2] hover:bg-[#FAF9FE] cursor-pointer transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={supportReasons.others}
+                    onChange={() => handleSupportReasonToggle('others')}
+                    className="w-4 h-4 rounded accent-[#4C1D95]"
+                  />
+                  <span className="text-sm font-medium text-[#19122B]">Others</span>
+                </label>
+              </fieldset>
+
+              {supportReasons.others && (
+                <div>
+                  <label
+                    htmlFor="support-other-reason"
+                    className="block text-xs font-semibold text-[#5B5273] mb-1"
+                  >
+                    Enter your reason
+                  </label>
+                  <textarea
+                    id="support-other-reason"
+                    rows={3}
+                    value={supportOtherText}
+                    onChange={(e) => {
+                      setSupportOtherText(e.target.value);
+                      setSupportFormError(null);
+                    }}
+                    placeholder="Write your question or issue here…"
+                    className="w-full px-3.5 py-2.5 rounded-lg border border-[#DCD5EC] text-sm text-[#19122B] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#5B21B6]"
+                  />
+                </div>
+              )}
+
+              {supportFormError && (
+                <p className="text-xs font-medium text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-lg px-3 py-2">
+                  {supportFormError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={closeSupportModal}
+                  className="px-4 py-2.5 text-sm font-medium text-[#5B5273] border border-[#E5E0F2] hover:bg-[#F8F7FC] rounded-lg transition-colors"
+                >
+                  Cancel
+                </button>
+                <a
+                  href={isSupportFormValid ? supportFormWaUrl : '#'}
+                  target={isSupportFormValid ? '_blank' : undefined}
+                  rel={isSupportFormValid ? 'noopener noreferrer' : undefined}
+                  onClick={handleSupportSendClick}
+                  className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-lg transition-colors ${
+                    isSupportFormValid
+                      ? 'bg-[#15803D] hover:bg-[#166534] text-white'
+                      : 'bg-[#15803D]/60 text-white cursor-pointer'
+                  }`}
+                >
+                  <Send className="w-4 h-4" />
+                  <span>Send</span>
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

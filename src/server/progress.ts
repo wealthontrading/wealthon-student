@@ -183,7 +183,7 @@ export function buildStudentDashboard(studentId: number): StudentDashboardSummar
         moduleId: lesson.module_id,
         title: lesson.title,
         description: lesson.description,
-        youtubeUrl: lesson.youtube_url,
+        youtubeUrl: '',
         youtubeVideoId: lesson.youtube_video_id,
         thumbnailUrl: lesson.thumbnail_url || defaultYouTubeThumbnail(lesson.youtube_video_id),
         durationSeconds: effectiveDuration,
@@ -621,4 +621,362 @@ export function getAllNoticesAdmin(): NoticeItem[] {
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   }));
+}
+
+export interface DatabaseBackupPayload {
+  version: number;
+  exportedAt: string;
+  data: {
+    academy_settings: Array<{ key: string; value: string; updated_at: string }>;
+    modules: Array<{
+      id: number;
+      title: string;
+      description: string;
+      sort_order: number;
+      is_published: number;
+      created_at: string;
+      updated_at: string;
+    }>;
+    lessons: Array<{
+      id: number;
+      module_id: number;
+      title: string;
+      description: string;
+      youtube_url: string;
+      youtube_video_id: string;
+      thumbnail_url: string;
+      duration_seconds: number;
+      sort_order: number;
+      is_published: number;
+      created_at: string;
+      updated_at: string;
+    }>;
+    students: Array<{
+      id: number;
+      name: string;
+      email: string;
+      mobile: string;
+      password_hash: string;
+      password_salt: string;
+      approval_status: string;
+      plan_tier: string;
+      is_active: number;
+      created_at: string;
+      last_login_at: string | null;
+    }>;
+    lesson_progress: Array<{
+      student_id: number;
+      lesson_id: number;
+      last_position_seconds: number;
+      max_watched_seconds: number;
+      watched_seconds_total: number;
+      video_duration_seconds: number;
+      watched_percentage: number;
+      is_completed: number;
+      last_watched_at: string | null;
+    }>;
+    watch_segments: Array<{
+      student_id: number;
+      lesson_id: number;
+      segment_index: number;
+    }>;
+    notices: Array<{
+      id: number;
+      title: string;
+      message: string;
+      is_important: number;
+      created_at: string;
+      updated_at: string;
+    }>;
+    notice_reads: Array<{
+      student_id: number;
+      notice_id: number;
+      read_at: string;
+    }>;
+  };
+}
+
+export function exportDatabaseBackup(): DatabaseBackupPayload {
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    data: {
+      academy_settings: db
+        .prepare('SELECT key, value, updated_at FROM academy_settings ORDER BY key ASC')
+        .all() as unknown as DatabaseBackupPayload['data']['academy_settings'],
+      modules: db
+        .prepare(
+          'SELECT id, title, description, sort_order, is_published, created_at, updated_at FROM modules ORDER BY id ASC'
+        )
+        .all() as unknown as DatabaseBackupPayload['data']['modules'],
+      lessons: db
+        .prepare(
+          `SELECT id, module_id, title, description, youtube_url, youtube_video_id, thumbnail_url,
+                  duration_seconds, sort_order, is_published, created_at, updated_at
+           FROM lessons ORDER BY id ASC`
+        )
+        .all() as unknown as DatabaseBackupPayload['data']['lessons'],
+      students: db
+        .prepare(
+          `SELECT id, name, email, mobile, password_hash, password_salt, approval_status, plan_tier,
+                  is_active, created_at, last_login_at
+           FROM students ORDER BY id ASC`
+        )
+        .all() as unknown as DatabaseBackupPayload['data']['students'],
+      lesson_progress: db
+        .prepare(
+          `SELECT student_id, lesson_id, last_position_seconds, max_watched_seconds,
+                  watched_seconds_total, video_duration_seconds, watched_percentage,
+                  is_completed, last_watched_at
+           FROM lesson_progress ORDER BY student_id ASC, lesson_id ASC`
+        )
+        .all() as unknown as DatabaseBackupPayload['data']['lesson_progress'],
+      watch_segments: db
+        .prepare(
+          'SELECT student_id, lesson_id, segment_index FROM watch_segments ORDER BY student_id ASC, lesson_id ASC, segment_index ASC'
+        )
+        .all() as unknown as DatabaseBackupPayload['data']['watch_segments'],
+      notices: db
+        .prepare(
+          'SELECT id, title, message, is_important, created_at, updated_at FROM notices ORDER BY id ASC'
+        )
+        .all() as unknown as DatabaseBackupPayload['data']['notices'],
+      notice_reads: db
+        .prepare(
+          'SELECT student_id, notice_id, read_at FROM notice_reads ORDER BY student_id ASC, notice_id ASC'
+        )
+        .all() as unknown as DatabaseBackupPayload['data']['notice_reads'],
+    },
+  };
+}
+
+export function restoreDatabaseBackup(payload: unknown): {
+  students: number;
+  modules: number;
+  lessons: number;
+  notices: number;
+} {
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('Invalid backup file format.');
+  }
+  const obj = payload as Record<string, unknown>;
+  const data = obj.data as Record<string, unknown> | undefined;
+  if (!data || typeof data !== 'object') {
+    throw new Error('Backup file is missing required data section.');
+  }
+
+  const requiredArrays = [
+    'academy_settings',
+    'modules',
+    'lessons',
+    'students',
+    'lesson_progress',
+    'watch_segments',
+    'notices',
+    'notice_reads',
+  ] as const;
+
+  for (const key of requiredArrays) {
+    if (!Array.isArray(data[key])) {
+      throw new Error(`Backup file is missing "${key}" records.`);
+    }
+  }
+
+  const settings = data.academy_settings as Array<Record<string, unknown>>;
+  const modules = data.modules as Array<Record<string, unknown>>;
+  const lessons = data.lessons as Array<Record<string, unknown>>;
+  const students = data.students as Array<Record<string, unknown>>;
+  const progress = data.lesson_progress as Array<Record<string, unknown>>;
+  const segments = data.watch_segments as Array<Record<string, unknown>>;
+  const notices = data.notices as Array<Record<string, unknown>>;
+  const noticeReads = data.notice_reads as Array<Record<string, unknown>>;
+
+  const now = new Date().toISOString();
+
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.exec('DELETE FROM notice_reads;');
+    db.exec('DELETE FROM watch_segments;');
+    db.exec('DELETE FROM lesson_progress;');
+    db.exec('DELETE FROM lessons;');
+    db.exec('DELETE FROM modules;');
+    db.exec('DELETE FROM notices;');
+    db.exec('DELETE FROM students;');
+    db.exec('DELETE FROM academy_settings;');
+
+    const insSetting = db.prepare(
+      'INSERT INTO academy_settings (key, value, updated_at) VALUES (?, ?, ?)'
+    );
+    for (const r of settings) {
+      if (typeof r.key !== 'string' || typeof r.value !== 'string') continue;
+      insSetting.run(r.key, r.value, typeof r.updated_at === 'string' ? r.updated_at : now);
+    }
+
+    const insModule = db.prepare(
+      'INSERT INTO modules (id, title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    );
+    let modCount = 0;
+    for (const r of modules) {
+      const id = Number(r.id);
+      if (!Number.isInteger(id) || id <= 0 || typeof r.title !== 'string') continue;
+      insModule.run(
+        id,
+        r.title,
+        typeof r.description === 'string' ? r.description : '',
+        Number.isInteger(Number(r.sort_order)) ? Number(r.sort_order) : 1,
+        r.is_published ? 1 : 0,
+        typeof r.created_at === 'string' ? r.created_at : now,
+        typeof r.updated_at === 'string' ? r.updated_at : now
+      );
+      modCount += 1;
+    }
+
+    const insLesson = db.prepare(
+      `INSERT INTO lessons
+        (id, module_id, title, description, youtube_url, youtube_video_id, thumbnail_url,
+         duration_seconds, sort_order, is_published, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    let lessonCount = 0;
+    for (const r of lessons) {
+      const id = Number(r.id);
+      const moduleId = Number(r.module_id);
+      if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(moduleId) || typeof r.title !== 'string') {
+        continue;
+      }
+      insLesson.run(
+        id,
+        moduleId,
+        r.title,
+        typeof r.description === 'string' ? r.description : '',
+        typeof r.youtube_url === 'string' ? r.youtube_url : '',
+        typeof r.youtube_video_id === 'string' ? r.youtube_video_id : '',
+        typeof r.thumbnail_url === 'string' ? r.thumbnail_url : '',
+        Number.isFinite(Number(r.duration_seconds)) ? Math.max(0, Math.round(Number(r.duration_seconds))) : 0,
+        Number.isInteger(Number(r.sort_order)) ? Number(r.sort_order) : 1,
+        r.is_published ? 1 : 0,
+        typeof r.created_at === 'string' ? r.created_at : now,
+        typeof r.updated_at === 'string' ? r.updated_at : now
+      );
+      lessonCount += 1;
+    }
+
+    const insStudent = db.prepare(
+      `INSERT INTO students
+        (id, name, email, mobile, password_hash, password_salt, approval_status, plan_tier,
+         is_active, created_at, last_login_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    let studentCount = 0;
+    for (const r of students) {
+      const id = Number(r.id);
+      if (
+        !Number.isInteger(id) ||
+        id <= 0 ||
+        typeof r.name !== 'string' ||
+        typeof r.email !== 'string' ||
+        typeof r.password_hash !== 'string' ||
+        typeof r.password_salt !== 'string'
+      ) {
+        continue;
+      }
+      const approval =
+        r.approval_status === 'approved' || r.approval_status === 'rejected'
+          ? r.approval_status
+          : 'pending';
+      const tier = r.plan_tier === 'premium' ? 'premium' : 'basic';
+      insStudent.run(
+        id,
+        r.name,
+        r.email,
+        typeof r.mobile === 'string' ? r.mobile : '',
+        r.password_hash,
+        r.password_salt,
+        approval,
+        tier,
+        r.is_active ? 1 : 0,
+        typeof r.created_at === 'string' ? r.created_at : now,
+        typeof r.last_login_at === 'string' ? r.last_login_at : null
+      );
+      studentCount += 1;
+    }
+
+    const insProgress = db.prepare(
+      `INSERT INTO lesson_progress
+        (student_id, lesson_id, last_position_seconds, max_watched_seconds, watched_seconds_total,
+         video_duration_seconds, watched_percentage, is_completed, last_watched_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    for (const r of progress) {
+      const sid = Number(r.student_id);
+      const lid = Number(r.lesson_id);
+      if (!Number.isInteger(sid) || !Number.isInteger(lid)) continue;
+      insProgress.run(
+        sid,
+        lid,
+        Number.isFinite(Number(r.last_position_seconds)) ? Math.max(0, Number(r.last_position_seconds)) : 0,
+        Number.isFinite(Number(r.max_watched_seconds)) ? Math.max(0, Number(r.max_watched_seconds)) : 0,
+        Number.isFinite(Number(r.watched_seconds_total)) ? Math.max(0, Number(r.watched_seconds_total)) : 0,
+        Number.isFinite(Number(r.video_duration_seconds)) ? Math.max(0, Number(r.video_duration_seconds)) : 0,
+        Number.isFinite(Number(r.watched_percentage)) ? Math.min(100, Math.max(0, Number(r.watched_percentage))) : 0,
+        r.is_completed ? 1 : 0,
+        typeof r.last_watched_at === 'string' ? r.last_watched_at : null
+      );
+    }
+
+    const insSeg = db.prepare(
+      'INSERT OR IGNORE INTO watch_segments (student_id, lesson_id, segment_index) VALUES (?, ?, ?)'
+    );
+    for (const r of segments) {
+      const sid = Number(r.student_id);
+      const lid = Number(r.lesson_id);
+      const idx = Number(r.segment_index);
+      if (!Number.isInteger(sid) || !Number.isInteger(lid) || !Number.isInteger(idx) || idx < 0) continue;
+      insSeg.run(sid, lid, idx);
+    }
+
+    const insNotice = db.prepare(
+      'INSERT INTO notices (id, title, message, is_important, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    let noticeCount = 0;
+    for (const r of notices) {
+      const id = Number(r.id);
+      if (!Number.isInteger(id) || id <= 0 || typeof r.title !== 'string' || typeof r.message !== 'string') {
+        continue;
+      }
+      insNotice.run(
+        id,
+        r.title,
+        r.message,
+        r.is_important ? 1 : 0,
+        typeof r.created_at === 'string' ? r.created_at : now,
+        typeof r.updated_at === 'string' ? r.updated_at : now
+      );
+      noticeCount += 1;
+    }
+
+    const insNoticeRead = db.prepare(
+      'INSERT OR IGNORE INTO notice_reads (student_id, notice_id, read_at) VALUES (?, ?, ?)'
+    );
+    for (const r of noticeReads) {
+      const sid = Number(r.student_id);
+      const nid = Number(r.notice_id);
+      if (!Number.isInteger(sid) || !Number.isInteger(nid)) continue;
+      insNoticeRead.run(sid, nid, typeof r.read_at === 'string' ? r.read_at : now);
+    }
+
+    db.exec('COMMIT;');
+    db.exec('PRAGMA foreign_keys = ON;');
+    return {
+      students: studentCount,
+      modules: modCount,
+      lessons: lessonCount,
+      notices: noticeCount,
+    };
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    db.exec('PRAGMA foreign_keys = ON;');
+    throw err;
+  }
 }

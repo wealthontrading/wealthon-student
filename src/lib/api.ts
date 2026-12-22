@@ -32,12 +32,14 @@ export async function apiRequest<T>(
   if (memoryToken) {
     finalHeaders.set('Authorization', `Bearer ${memoryToken}`);
   }
+  finalHeaders.set('X-Requested-With', 'WealthOnPortal');
   if (json !== undefined) {
     finalHeaders.set('Content-Type', 'application/json');
   }
 
   const response = await fetch(path, {
     ...rest,
+    credentials: 'include',
     headers: finalHeaders,
     body: json !== undefined ? JSON.stringify(json) : rest.body,
   });
@@ -71,14 +73,18 @@ export function sendProgressKeepalive(
     event: string;
   }
 ): void {
-  if (!memoryToken) return;
   try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'WealthOnPortal',
+    };
+    if (memoryToken) {
+      headers.Authorization = `Bearer ${memoryToken}`;
+    }
     void fetch(`/api/student/lessons/${lessonId}/progress`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${memoryToken}`,
-      },
+      credentials: 'include',
+      headers,
       body: JSON.stringify(payload),
       keepalive: true,
     });

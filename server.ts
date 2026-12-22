@@ -5,6 +5,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { createServer as createViteServer } from 'vite';
 import {
+  ADMIN_SESSION_TTL_MS,
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
   generateSessionToken,
   hashPassword,
   hashToken,
@@ -12,11 +15,14 @@ import {
   isValidMobile,
   parseBearerToken,
   parseDeviceLabel,
+  parseSessionCookie,
+  STUDENT_SESSION_TTL_MS,
   verifyPassword,
 } from './src/server/auth.js';
-import { db, getAcademySettings, initDatabase, UPLOADS_DIR } from './src/server/db.js';
+import { checkpointDatabase, db, getAcademySettings, initDatabase, UPLOADS_DIR } from './src/server/db.js';
 import {
   buildStudentDashboard,
+  exportDatabaseBackup,
   getAdminModules,
   getAdminStats,
   getAdminStudentDetail,
@@ -24,6 +30,7 @@ import {
   getAllNoticesAdmin,
   getNoticesForStudent,
   mapStudentProfile,
+  restoreDatabaseBackup,
 } from './src/server/progress.js';
 import { defaultYouTubeThumbnail, isSafeMediaUrl, parseVideoSource } from './src/server/youtube.js';
 
@@ -35,7 +42,15 @@ const SEGMENT_SECONDS = 5;
 const MAX_STUDENT_DEVICES = 2;
 
 app.disable('x-powered-by');
-app.use(express.json({ limit: '4mb' }));
+app.set('trust proxy', 1);
+const defaultJsonParser = express.json({ limit: '4mb' });
+app.use((req: Request, res: Response, next: NextFunction) => {
+  if (req.path === '/api/admin/restore') {
+    next();
+    return;
+  }
+  defaultJsonParser(req, res, next);
+});
 
 // Security response headers (keep framing allowed for AI Studio preview iframe)
 app.use((_req: Request, res: Response, next: NextFunction) => {
@@ -110,10 +125,41 @@ function getActiveStudentDevices(studentId: number): Array<{
   }));
 }
 
-function lookupSession(req: Request): AuthenticatedRequest['sessionUser'] | null {
-  const raw = parseBearerToken(req.headers.authorization);
-  if (!raw) return null;
-  const tokenHash = hashToken(raw);
+function isValidCookieCsrf(req: Request): boolean {
+  const customHeader = req.headers['x-requested-with'];
+  if (typeof customHeader === 'string' && customHeader === 'WealthOnPortal') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  if (typeof origin !== 'string' || !origin) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
+    const host = String(req.headers.host || '').trim().toLowerCase();
+    return Boolean(originHost && (originHost === forwardedHost || originHost === host));
+  } catch {
+    return false;
+  }
+}
+
+function extractRequestToken(req: Request): { token: string; viaCookie: boolean } | null {
+  const bearer = parseBearerToken(req.headers.authorization);
+  if (bearer) return { token: bearer, viaCookie: false };
+  const cookieToken = parseSessionCookie(req.headers.cookie);
+  if (cookieToken) return { token: cookieToken, viaCookie: true };
+  return null;
+}
+
+function lookupSession(req: Request): {
+  userType: 'student' | 'admin';
+  userId: number;
+  tokenHash: string;
+  expiresAt: string;
+  viaCookie: boolean;
+} | null {
+  const extracted = extractRequestToken(req);
+  if (!extracted) return null;
+  const tokenHash = hashToken(extracted.token);
   const row = db
     .prepare('SELECT user_type, user_id, expires_at, last_seen_at FROM sessions WHERE token_hash = ?')
     .get(tokenHash) as
@@ -132,13 +178,27 @@ function lookupSession(req: Request): AuthenticatedRequest['sessionUser'] | null
       tokenHash
     );
   }
-  return { userType: row.user_type, userId: row.user_id, tokenHash, expiresAt: row.expires_at };
+  return {
+    userType: row.user_type,
+    userId: row.user_id,
+    tokenHash,
+    expiresAt: row.expires_at,
+    viaCookie: extracted.viaCookie,
+  };
+}
+
+function isMutatingMethod(method: string): boolean {
+  return method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
 }
 
 function requireStudent(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
   const session = lookupSession(req);
   if (!session || session.userType !== 'student') {
     res.status(401).json({ error: 'Student authentication required.' });
+    return;
+  }
+  if (session.viaCookie && isMutatingMethod(req.method) && !isValidCookieCsrf(req)) {
+    res.status(403).json({ error: 'Invalid request origin.' });
     return;
   }
   const student = db
@@ -170,6 +230,10 @@ function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFuncti
   const session = lookupSession(req);
   if (!session || session.userType !== 'admin') {
     res.status(401).json({ error: 'Admin authentication required.' });
+    return;
+  }
+  if (session.viaCookie && isMutatingMethod(req.method) && !isValidCookieCsrf(req)) {
+    res.status(403).json({ error: 'Invalid request origin.' });
     return;
   }
   const admin = db.prepare('SELECT id FROM admin_accounts WHERE id = ?').get(session.userId) as
@@ -363,6 +427,10 @@ app.post('/api/auth/student/login', (req: Request, res: Response) => {
     "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at, session_id, device_label, last_seen_at) VALUES (?, 'student', ?, ?, ?, ?, ?, ?)"
   ).run(tokenHash, student.id, now, expiresAt, sessionId, deviceLabel, now);
 
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionCookieHeader(rawToken, Math.floor(STUDENT_SESSION_TTL_MS / 1000))
+  );
   res.json({
     token: rawToken,
     role: 'student',
@@ -437,6 +505,10 @@ app.post('/api/auth/student/signout-device', (req: Request, res: Response) => {
     "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at, session_id, device_label, last_seen_at) VALUES (?, 'student', ?, ?, ?, ?, ?, ?)"
   ).run(tokenHash, student.id, now, expiresAt, sessionId, deviceLabel, now);
 
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionCookieHeader(rawToken, Math.floor(STUDENT_SESSION_TTL_MS / 1000))
+  );
   res.json({
     token: rawToken,
     role: 'student',
@@ -515,6 +587,10 @@ app.post('/api/auth/admin/setup', (req: Request, res: Response) => {
     "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at, session_id, device_label, last_seen_at) VALUES (?, 'admin', ?, ?, ?, ?, ?, ?)"
   ).run(tokenHash, userId, now, expiresAt, sessionId, deviceLabel, now);
 
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionCookieHeader(rawToken, Math.floor(ADMIN_SESSION_TTL_MS / 1000))
+  );
   res.status(201).json({
     token: rawToken,
     role: 'admin',
@@ -552,6 +628,10 @@ app.post('/api/auth/admin/login', (req: Request, res: Response) => {
     "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at, session_id, device_label, last_seen_at) VALUES (?, 'admin', ?, ?, ?, ?, ?, ?)"
   ).run(tokenHash, admin.id, now, expiresAt, sessionId, deviceLabel, now);
 
+  res.setHeader(
+    'Set-Cookie',
+    buildSessionCookieHeader(rawToken, Math.floor(ADMIN_SESSION_TTL_MS / 1000))
+  );
   res.json({
     token: rawToken,
     role: 'admin',
@@ -561,16 +641,22 @@ app.post('/api/auth/admin/login', (req: Request, res: Response) => {
 });
 
 app.post('/api/auth/logout', (req: Request, res: Response) => {
-  const raw = parseBearerToken(req.headers.authorization);
-  if (raw) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(raw));
+  const extracted = extractRequestToken(req);
+  if (extracted) {
+    if (!extracted.viaCookie || isValidCookieCsrf(req)) {
+      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(extracted.token));
+    }
   }
+  res.setHeader('Set-Cookie', buildClearSessionCookieHeader());
   res.json({ ok: true });
 });
 
 app.get('/api/auth/me', (req: Request, res: Response) => {
   const session = lookupSession(req);
   if (!session) {
+    if (parseSessionCookie(req.headers.cookie)) {
+      res.setHeader('Set-Cookie', buildClearSessionCookieHeader());
+    }
     res.status(401).json({ error: 'Not authenticated' });
     return;
   }
@@ -580,6 +666,7 @@ app.get('/api/auth/me', (req: Request, res: Response) => {
       .prepare('SELECT id, admin_id, updated_at FROM admin_accounts WHERE id = ?')
       .get(session.userId) as { id: number; admin_id: string; updated_at: string } | undefined;
     if (!admin) {
+      res.setHeader('Set-Cookie', buildClearSessionCookieHeader());
       res.status(401).json({ error: 'Not authenticated' });
       return;
     }
@@ -610,6 +697,7 @@ app.get('/api/auth/me', (req: Request, res: Response) => {
     | undefined;
 
   if (!student || student.approval_status !== 'approved' || student.is_active !== 1) {
+    res.setHeader('Set-Cookie', buildClearSessionCookieHeader());
     res.status(401).json({ error: 'Session no longer active' });
     return;
   }
@@ -1507,6 +1595,47 @@ app.post('/api/admin/settings/password', requireAdmin, (req: AuthenticatedReques
   });
 });
 
+// Admin Data Backup & Restore (explicit admin permission required for restore)
+app.get('/api/admin/backup', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  checkpointDatabase();
+  const backup = exportDatabaseBackup();
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Disposition', `attachment; filename="wealthon-backup-${dateStamp}.json"`);
+  res.send(JSON.stringify(backup, null, 2));
+});
+
+app.post(
+  '/api/admin/restore',
+  express.json({ limit: '10mb' }),
+  requireAdmin,
+  (req: AuthenticatedRequest, res: Response) => {
+    if (req.body?.confirmRestore !== true) {
+      res.status(400).json({ error: 'Explicit admin confirmation is required to restore a backup.' });
+      return;
+    }
+    const backup = req.body?.backup;
+    if (!backup || typeof backup !== 'object') {
+      res.status(400).json({ error: 'Please select a valid WealthOn backup JSON file.' });
+      return;
+    }
+    try {
+      const counts = restoreDatabaseBackup(backup);
+      checkpointDatabase();
+      res.json({
+        ok: true,
+        counts,
+        message: `Backup restored: ${counts.students} students, ${counts.modules} modules, ${counts.lessons} lessons, and ${counts.notices} notices.`,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Unable to restore backup file.',
+      });
+    }
+  }
+);
+
 // ==========================================
 // VITE MIDDLEWARE (DEV) / STATIC SERVE (PROD)
 // ==========================================
@@ -1514,7 +1643,7 @@ app.post('/api/admin/settings/password', requireAdmin, (req: AuthenticatedReques
 async function startServer(): Promise<void> {
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1526,9 +1655,20 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`WealthOn Trading Academy server running on http://localhost:${PORT}`);
   });
+
+  const handleShutdown = () => {
+    checkpointDatabase();
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+
+  process.on('SIGTERM', handleShutdown);
+  process.on('SIGINT', handleShutdown);
 }
 
 startServer().catch((err) => {

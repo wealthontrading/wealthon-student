@@ -25,13 +25,21 @@
 }
 
 @layer base {
-  html,
-  body {
+  html {
     font-family: var(--font-sans);
     color: var(--color-ink-primary);
     background-color: var(--color-surface-canvas);
     scroll-behavior: smooth;
-    overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    color: var(--color-ink-primary);
+    background-color: var(--color-surface-canvas);
+    overflow-x: clip;
+    -webkit-overflow-scrolling: touch;
+    -webkit-tap-highlight-color: transparent;
   }
 
   h1, h2, h3, h4, h5, h6 {
@@ -42,10 +50,127 @@
   button, a, select, input, textarea {
     outline-color: #6D28D9;
   }
+
+  /* Prevent iOS Safari from auto-zooming on form field focus */
+  @media (max-width: 767px) {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.no-ios-callout {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Comfortable touch-friendly seek bar on iOS Safari & Android */
+.ios-seek-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: rgba(255, 255, 255, 0.3);
+  height: 6px;
+  border-radius: 9999px;
+}
+
+.ios-seek-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #A78BFA;
+  border: 2px solid #FFFFFF;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+.ios-seek-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 9999px;
+  background: #A78BFA;
+  border: 2px solid #FFFFFF;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+}
+
+@keyframes noticeBlink {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.42;
+  }
+}
+
+.notice-blink {
+  animation: noticeBlink 1.3s ease-in-out infinite;
+}
+
+@keyframes bullCharge {
+  0% {
+    transform: translate3d(-4px, 3px, 0) scale(0.97);
+  }
+  50% {
+    transform: translate3d(5px, -5px, 0) scale(1.04);
+  }
+  100% {
+    transform: translate3d(-4px, 3px, 0) scale(0.97);
+  }
+}
+
+@keyframes bullGlow {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.78;
+    transform: scale(1.1);
+  }
+}
+
+@keyframes bullSweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes splashFadeOut {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.bull-anim-charge {
+  animation: bullCharge 1.8s ease-in-out infinite;
+  will-change: transform;
+}
+
+.bull-anim-glow {
+  animation: bullGlow 1.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.bull-anim-sweep {
+  animation: bullSweep 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
+}
+
+.splash-fade-out {
+  animation: splashFadeOut 360ms ease-out forwards;
 }
 
 @keyframes fadeIn {
@@ -64,7 +189,12 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-fade-in {
+  .animate-fade-in,
+  .notice-blink,
+  .bull-anim-charge,
+  .bull-anim-glow,
+  .bull-anim-sweep,
+  .splash-fade-out {
     animation: none;
   }
   html {

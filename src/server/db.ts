@@ -17,6 +17,14 @@ export const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA foreign_keys = ON;');
 db.exec('PRAGMA journal_mode = WAL;');
 
+export function checkpointDatabase(): void {
+  try {
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+  } catch {
+    // Non-fatal if another connection holds a read lock momentarily
+  }
+}
+
 export function initDatabase(): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS admin_accounts (
@@ -232,10 +240,12 @@ export function initDatabase(): void {
     .get() as { value: string } | undefined;
 
   if (!importedFlag) {
-    // Clear legacy empty starter or demo modules so only the real WealthOn course appears
-    db.prepare('DELETE FROM modules').run();
-
-    const wealthOnCourse = [
+    // Safety guard: never wipe existing modules automatically even if settings flag was altered
+    const existingModCount = (
+      db.prepare('SELECT COUNT(*) AS count FROM modules').get() as { count: number }
+    ).count;
+    if (existingModCount === 0) {
+      const wealthOnCourse = [
       {
         title: 'Module 01 - Basics of Stock Market (Beginner)',
         description: 'Foundation classes covering stock market essentials for beginners.',
@@ -356,12 +366,13 @@ export function initDatabase(): void {
       });
     });
 
-    db.prepare(
-      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('seeded_wealthon_drive_v1', '1', ?)"
-    ).run(now);
-    db.prepare(
-      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('cleared_initial_demo_v1', '1', ?)"
-    ).run(now);
+      db.prepare(
+        "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('seeded_wealthon_drive_v1', '1', ?)"
+      ).run(now);
+      db.prepare(
+        "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('cleared_initial_demo_v1', '1', ?)"
+      ).run(now);
+    }
   }
 
   // One-time cleanup: clear placeholder 1800s/1200s Drive video durations so wrong minutes are not shown
@@ -465,6 +476,8 @@ export function initDatabase(): void {
       "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('added_m1_class4_yt_v1', '1', ?)"
     ).run(now);
   }
+
+  checkpointDatabase();
 }
 
 function seedInitialCurriculum(now: string): void {

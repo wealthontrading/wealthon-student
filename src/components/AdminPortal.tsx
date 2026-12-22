@@ -4,6 +4,7 @@ import {
   Bell,
   BookOpen,
   Check,
+  Download,
   KeyRound,
   LayoutDashboard,
   Loader2,
@@ -14,8 +15,10 @@ import {
   Printer,
   Search,
   Settings,
+  ShieldCheck,
   Smartphone,
   Trash2,
+  Upload,
   UserCheck,
   UserX,
   Users,
@@ -30,9 +33,10 @@ import type {
   NoticeItem,
   PlanTier,
 } from '../shared/types';
-import { ApiError, apiRequest, formatDate, formatDateTime, formatDuration } from '../lib/api';
-import { AcademyLogo, ConfirmModal, ProgressBar } from './BrandUI';
+import { ApiError, apiRequest, formatDate, formatDateTime, formatDuration, getAuthToken } from '../lib/api';
+import { AcademyLogo, BullLoader, ConfirmModal, ProgressBar } from './BrandUI';
 import { AdminCourseManager } from './AdminCourseManager';
+import { PWAInstallButton } from './PWAInstallButton';
 
 type AdminTab = 'dashboard' | 'students' | 'courses' | 'notices' | 'progress' | 'settings';
 
@@ -95,6 +99,12 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
     announcement: '',
   });
   const [savingAcademy, setSavingAcademy] = useState(false);
+
+  // Backup & Restore state
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
+  const [pendingRestoreBackup, setPendingRestoreBackup] = useState<unknown | null>(null);
+  const [pendingRestoreSummary, setPendingRestoreSummary] = useState<string>('');
+  const [restoringBackup, setRestoringBackup] = useState(false);
 
   const handleAuthFail = useCallback(
     (err: unknown) => {
@@ -406,6 +416,103 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
     }
   }
 
+  async function handleDownloadBackup() {
+    setDownloadingBackup(true);
+    try {
+      const token = getAuthToken();
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'WealthOnPortal',
+      };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const response = await fetch('/api/admin/backup', {
+        credentials: 'include',
+        headers,
+      });
+      if (!response.ok) {
+        if (response.status === 401) {
+          onNotify('error', 'Admin session expired. Please sign in again.');
+          onLogout();
+          return;
+        }
+        throw new Error('Could not generate backup file.');
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `wealthon-backup-${dateStamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onNotify('success', 'Full academy backup downloaded safely.');
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Unable to download backup.');
+    } finally {
+      setDownloadingBackup(false);
+    }
+  }
+
+  function handleRestoreFileSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 9 * 1024 * 1024) {
+      onNotify('error', 'Backup file must be smaller than 9 MB.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || '')) as {
+          exportedAt?: string;
+          data?: {
+            students?: unknown[];
+            modules?: unknown[];
+            lessons?: unknown[];
+            notices?: unknown[];
+          };
+        };
+        if (!parsed?.data || !Array.isArray(parsed.data.students) || !Array.isArray(parsed.data.modules)) {
+          throw new Error('This file is not a valid WealthOn backup JSON.');
+        }
+        setPendingRestoreBackup(parsed);
+        setPendingRestoreSummary(
+          `${parsed.data.students.length} students, ${parsed.data.modules.length} modules, ${Array.isArray(parsed.data.lessons) ? parsed.data.lessons.length : 0} lessons, and ${Array.isArray(parsed.data.notices) ? parsed.data.notices.length : 0} notices` +
+            (parsed.exportedAt ? ` (exported ${formatDateTime(parsed.exportedAt)})` : '')
+        );
+      } catch (err) {
+        onNotify('error', err instanceof Error ? err.message : 'Invalid JSON backup file.');
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  async function handleConfirmRestoreBackup() {
+    if (!pendingRestoreBackup) return;
+    setRestoringBackup(true);
+    try {
+      const res = await apiRequest<{ message: string }>('/api/admin/restore', {
+        method: 'POST',
+        json: {
+          confirmRestore: true,
+          backup: pendingRestoreBackup,
+        },
+      });
+      setPendingRestoreBackup(null);
+      setPendingRestoreSummary('');
+      await Promise.all([loadOverview(), loadStudents('', 'all'), loadCourses(), loadNotices(), loadSettings()]);
+      onNotify('success', res.message);
+    } catch (err) {
+      if (!handleAuthFail(err)) {
+        onNotify('error', err instanceof ApiError ? err.message : 'Unable to restore backup.');
+      }
+    } finally {
+      setRestoringBackup(false);
+    }
+  }
+
   const pendingQueue = students.filter((s) => s.approvalStatus === 'pending');
 
   const navItems: Array<{
@@ -433,9 +540,9 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
   ];
 
   return (
-    <div className="min-h-screen flex bg-[#F8F7FC] text-[#19122B]">
+    <div className="min-h-[100dvh] flex bg-[#F8F7FC] text-[#19122B]">
       {/* Desktop Sidebar — sticky full-viewport height so Sign Out stays visible without scrolling */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:sticky lg:top-0 lg:h-screen bg-[#250B52] text-white shrink-0">
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:sticky lg:top-0 lg:h-[100dvh] bg-[#250B52] text-white shrink-0">
         <div className="h-[72px] px-5 flex items-center bg-white border-b border-[#E5E0F2] shrink-0">
           <AcademyLogo heightClass="h-10 max-w-[205px]" />
         </div>
@@ -474,7 +581,8 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
           })}
         </nav>
 
-        <div className="p-4 border-t border-white/10">
+        <div className="p-4 border-t border-white/10 space-y-2.5">
+          <PWAInstallButton variant="dark-sidebar" onNotify={onNotify} />
           <button
             type="button"
             onClick={onLogout}
@@ -531,7 +639,8 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-white/10">
+            <div className="p-4 border-t border-white/10 space-y-2.5">
+              <PWAInstallButton variant="dark-sidebar" onNotify={onNotify} />
               <button
                 type="button"
                 onClick={onLogout}
@@ -546,8 +655,8 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
       )}
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col min-w-0 overflow-x-hidden">
-        <header className="sticky top-0 z-20 h-14 sm:h-16 bg-white/95 backdrop-blur border-b border-[#E5E0F2] px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2 sm:gap-4">
+      <div className="flex-1 flex flex-col min-w-0 overflow-x-clip">
+        <header className="sticky top-0 z-20 h-14 sm:h-16 bg-white/98 sm:bg-white/95 sm:backdrop-blur border-b border-[#E5E0F2] px-3 sm:px-6 lg:px-8 flex items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
@@ -567,27 +676,29 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              void loadOverview();
-              void loadStudents();
-              void loadCourses();
-              void loadNotices();
-              onNotify('info', 'Dashboard data refreshed.');
-            }}
-            className="px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold text-[#4C1D95] border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <span className="sm:hidden">Refresh</span>
-            <span className="hidden sm:inline">Refresh Data</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton variant="header" onNotify={onNotify} />
+            <button
+              type="button"
+              onClick={() => {
+                void loadOverview();
+                void loadStudents();
+                void loadCourses();
+                void loadNotices();
+                onNotify('info', 'Dashboard data refreshed.');
+              }}
+              className="px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold text-[#4C1D95] border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <span className="sm:hidden">Refresh</span>
+              <span className="hidden sm:inline">Refresh Data</span>
+            </button>
+          </div>
         </header>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
           {loading ? (
-            <div className="py-20 flex flex-col items-center justify-center text-[#5B5273] gap-3">
-              <Loader2 className="w-7 h-7 animate-spin text-[#5B21B6]" />
-              <p className="text-sm font-medium">Loading Admin Portal…</p>
+            <div className="py-20 flex flex-col items-center justify-center">
+              <BullLoader size="lg" label="Loading Admin Portal…" />
             </div>
           ) : (
             <>
@@ -1427,6 +1538,52 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                       </button>
                     </form>
                   </section>
+
+                  <section className="lg:col-span-2 bg-white rounded-2xl border border-[#E5E0F2] p-6 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                      <div className="flex items-start gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-[#F3EFFE] text-[#4C1D95] flex items-center justify-center shrink-0">
+                          <ShieldCheck className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <h2 className="text-lg font-bold text-[#19122B]">Data Protection &amp; Backup</h2>
+                          <p className="text-sm text-[#5B5273] mt-0.5 leading-relaxed">
+                            Your student accounts, progress, modules, lessons, and notices are never cleared
+                            automatically without admin permission. Download a backup anytime to keep a safe
+                            offline copy or restore after a server move.
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 pt-2">
+                      <button
+                        type="button"
+                        disabled={downloadingBackup}
+                        onClick={() => void handleDownloadBackup()}
+                        className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors"
+                      >
+                        {downloadingBackup ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Download className="w-4 h-4" />
+                        )}
+                        <span>{downloadingBackup ? 'Preparing Backup…' : 'Download Backup (JSON)'}</span>
+                      </button>
+
+                      <label className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-[#F5F2FF] hover:bg-[#EDE9FE] text-[#4C1D95] border border-[#DDD6FE] text-sm font-semibold rounded-lg transition-colors cursor-pointer">
+                        <Upload className="w-4 h-4" />
+                        <span>{restoringBackup ? 'Restoring…' : 'Restore Backup (JSON)'}</span>
+                        <input
+                          type="file"
+                          accept="application/json,.json"
+                          className="sr-only"
+                          disabled={restoringBackup}
+                          onChange={handleRestoreFileSelect}
+                        />
+                      </label>
+                    </div>
+                  </section>
                 </div>
               )}
             </>
@@ -1436,12 +1593,11 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
 
       {/* Detailed Student Progress Report Modal */}
       {(loadingDetail || selectedDetail) && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/50 backdrop-blur-[2px] overflow-y-auto">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/55 sm:backdrop-blur-[2px] overflow-y-auto">
           <div className="w-full max-w-3xl bg-white rounded-2xl border border-[#E5E0F2] shadow-2xl my-8 overflow-hidden animate-fade-in">
             {loadingDetail ? (
-              <div className="p-12 flex items-center justify-center gap-3 text-[#5B5273]">
-                <Loader2 className="w-5 h-5 animate-spin text-[#4C1D95]" />
-                <span className="text-sm">Loading student progress report…</span>
+              <div className="p-12 flex items-center justify-center">
+                <BullLoader size="md" label="Loading student progress report…" />
               </div>
             ) : selectedDetail ? (
               <>
@@ -1557,7 +1713,7 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
 
       {/* Reset Student Password Modal */}
       {resetTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/45 backdrop-blur-[2px]">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/55 sm:backdrop-blur-[2px]">
           <form
             onSubmit={handleResetStudentPassword}
             className="w-full max-w-md bg-white rounded-2xl border border-[#E5E0F2] shadow-xl p-6 space-y-4 animate-fade-in"
@@ -1619,6 +1775,19 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
         danger
         onConfirm={() => void handleConfirmDeleteNotice()}
         onCancel={() => setDeleteNoticeTarget(null)}
+      />
+
+      <ConfirmModal
+        open={Boolean(pendingRestoreBackup)}
+        title="Restore Academy Backup?"
+        message={`You are about to replace current academy data with this backup containing ${pendingRestoreSummary}. Only confirm if you intentionally want to overwrite existing records.`}
+        confirmLabel={restoringBackup ? 'Restoring…' : 'Yes, Restore Backup'}
+        danger
+        onConfirm={() => void handleConfirmRestoreBackup()}
+        onCancel={() => {
+          setPendingRestoreBackup(null);
+          setPendingRestoreSummary('');
+        }}
       />
     </div>
   );

@@ -282,7 +282,7 @@ export function AuthPortal({ onStudentLogin, onAdminLogin, onNotify }: AuthPorta
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F8F7FC]">
+    <div className="min-h-[100dvh] flex flex-col bg-[#F8F7FC]">
       {/* Minimal centered main authentication screen */}
       <main className="flex-1 flex flex-col items-center justify-center px-4 sm:px-6 py-10 sm:py-14">
         <div className="w-full max-w-[440px] flex flex-col items-center">
