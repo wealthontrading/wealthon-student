@@ -57,8 +57,28 @@ export function initDatabase(): void {
       expires_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS courses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      thumbnail_url TEXT NOT NULL DEFAULT '',
+      badge TEXT NOT NULL DEFAULT '',
+      sort_order INTEGER NOT NULL DEFAULT 1,
+      is_published INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS student_courses (
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+      granted_at TEXT NOT NULL,
+      PRIMARY KEY (student_id, course_id)
+    );
+
     CREATE TABLE IF NOT EXISTS modules (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      course_id INTEGER REFERENCES courses(id) ON DELETE CASCADE,
       title TEXT NOT NULL,
       description TEXT NOT NULL DEFAULT '',
       sort_order INTEGER NOT NULL DEFAULT 1,
@@ -151,9 +171,17 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_type, user_id);
     CREATE INDEX IF NOT EXISTS idx_notice_reads_student ON notice_reads(student_id);
     CREATE INDEX IF NOT EXISTS idx_quick_links_order ON quick_links(sort_order, id);
+    CREATE INDEX IF NOT EXISTS idx_student_courses_course ON student_courses(course_id);
   `);
 
   const now = new Date().toISOString();
+
+  // Safe migration for existing databases missing course_id on modules
+  const moduleCols = db.prepare('PRAGMA table_info(modules)').all() as Array<{ name: string }>;
+  if (!moduleCols.some((c) => c.name === 'course_id')) {
+    db.exec('ALTER TABLE modules ADD COLUMN course_id INTEGER');
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_modules_course ON modules(course_id, sort_order);');
 
   // Safe migration for existing databases missing plan_tier or terms columns
   const studentCols = db.prepare('PRAGMA table_info(students)').all() as Array<{ name: string }>;
@@ -234,24 +262,18 @@ export function initDatabase(): void {
     "UPDATE academy_settings SET value = 'Welcome to WealthOn Trading Academy. Follow each module sequentially to complete your algo trading setup.', updated_at = ? WHERE key = 'announcement' AND value LIKE 'Welcome to WealthOn Trading Academy. Complete at least 90%%'"
   ).run(now);
 
-  // Optional environment-provided admin override (no hardcoded passwords in source code)
+  // One-time initial admin seed from env ONLY when zero admin accounts exist.
+  // Once an admin account is created or its password is changed inside the portal, it stays permanently untouched across restarts and updates.
   const envAdminId = (process.env.ADMIN_ID || 'Wealthonadmin').trim();
   const envAdminPassword = (process.env.ADMIN_INITIAL_PASSWORD || '').trim();
-  if (envAdminPassword.length >= 6) {
-    const existing = db.prepare('SELECT id FROM admin_accounts WHERE admin_id = ?').get(envAdminId) as
-      | { id: number }
-      | undefined;
+  const existingAdminCount = (
+    db.prepare('SELECT COUNT(*) AS count FROM admin_accounts').get() as { count: number }
+  ).count;
+  if (existingAdminCount === 0 && envAdminPassword.length >= 6) {
     const { hash, salt } = hashPassword(envAdminPassword);
-    if (existing) {
-      db.prepare(
-        'UPDATE admin_accounts SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?'
-      ).run(hash, salt, now, existing.id);
-    } else {
-      // Non-destructive: preserve any existing admin account instead of deleting
-      db.prepare(
-        'INSERT OR IGNORE INTO admin_accounts (admin_id, password_hash, password_salt, updated_at) VALUES (?, ?, ?, ?)'
-      ).run(envAdminId, hash, salt, now);
-    }
+    db.prepare(
+      'INSERT OR IGNORE INTO admin_accounts (admin_id, password_hash, password_salt, updated_at) VALUES (?, ?, ?, ?)'
+    ).run(envAdminId, hash, salt, now);
   }
 
   // One-time import: load the exact 6 modules & 8 lessons from the WealthOn Course Google Drive folder
@@ -680,6 +702,147 @@ export function initDatabase(): void {
     db.prepare(
       "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('migrated_quick_links_dhan_hq_v1', '1', ?)"
     ).run(now);
+  }
+
+  // One-time idempotent migration: multi-course catalog with course-level student access control
+  const multiCourseMigrated = db
+    .prepare("SELECT value FROM academy_settings WHERE key = 'migrated_multi_courses_v1'")
+    .get() as { value: string } | undefined;
+  if (!multiCourseMigrated) {
+    db.exec('BEGIN TRANSACTION;');
+    try {
+      const insertCourse = db.prepare(
+        `INSERT INTO courses (title, description, thumbnail_url, badge, sort_order, is_published, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
+      );
+
+      // 1. Flagship existing course
+      let flagshipCourse = db
+        .prepare('SELECT id FROM courses WHERE sort_order = 1 ORDER BY id ASC LIMIT 1')
+        .get() as { id: number } | undefined;
+      if (!flagshipCourse) {
+        const res1 = insertCourse.run(
+          'Ready Made Algo Full Guidance & Basics of Indian Stock Market',
+          'Step-by-step recorded video training covering Indian stock market basics, intraday trading, candlesticks, chart reading, option chain fundamentals, and ready-made algo deployment guidance.',
+          '/src/assets/images/course_ready_algo_basics_1797956769587.jpg',
+          'Flagship',
+          1,
+          now,
+          now
+        );
+        flagshipCourse = { id: Number(res1.lastInsertRowid) };
+      }
+
+      // Attach all existing modules without a course_id to the flagship course (preserves every ID, lesson & progress)
+      db.prepare('UPDATE modules SET course_id = ? WHERE course_id IS NULL OR course_id = 0').run(
+        flagshipCourse.id
+      );
+
+      // Update default academy courseName display to match the flagship course title
+      db.prepare(
+        "UPDATE academy_settings SET value = 'Ready Made Algo Full Guidance & Basics of Indian Stock Market', updated_at = ? WHERE key = 'courseName' AND value IN ('Algo Trading Setup', 'Basic Of Stock Market And Option Trading')"
+      ).run(now);
+
+      // Grant every existing approved student access to Course 1 so no active student loses access
+      const existingApprovedStudents = db
+        .prepare("SELECT id FROM students WHERE approval_status = 'approved'")
+        .all() as Array<{ id: number }>;
+      const grantStmt = db.prepare(
+        'INSERT OR IGNORE INTO student_courses (student_id, course_id, granted_at) VALUES (?, ?, ?)'
+      );
+      for (const s of existingApprovedStudents) {
+        grantStmt.run(s.id, flagshipCourse.id, now);
+      }
+
+      const insertMod = db.prepare(
+        'INSERT INTO modules (course_id, title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)'
+      );
+      const insertLesson = db.prepare(
+        `INSERT INTO lessons
+          (module_id, title, description, youtube_url, youtube_video_id, thumbnail_url, duration_seconds, sort_order, is_published, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)`
+      );
+
+      // 2. Dhan Cloud for Algo Traders
+      const existingDhanCloud = db
+        .prepare("SELECT id FROM courses WHERE title = 'Dhan Cloud for Algo Traders' LIMIT 1")
+        .get() as { id: number } | undefined;
+      if (!existingDhanCloud) {
+        const res2 = insertCourse.run(
+          'Dhan Cloud for Algo Traders',
+          'Introducing Dhan Cloud for Algo Traders: Deploy & Run Strategies Directly on DhanHQ.',
+          '/src/assets/images/course_dhan_cloud_algo_1797956770730.jpg',
+          'Algo Cloud',
+          2,
+          now,
+          now
+        );
+        const c2Id = Number(res2.lastInsertRowid);
+        const mod2 = insertMod.run(
+          c2Id,
+          'Module 01 - Dhan Cloud Deployment',
+          'Learn how to deploy and run your algorithmic trading strategies directly on DhanHQ Cloud.',
+          1,
+          now,
+          now
+        );
+        insertLesson.run(
+          Number(mod2.lastInsertRowid),
+          'Introducing Dhan Cloud for Algo Traders',
+          'Introducing Dhan Cloud for Algo Traders: Deploy & Run Strategies Directly on DhanHQ.',
+          'https://www.youtube.com/watch?v=tGx51-PzMEY',
+          'tGx51-PzMEY',
+          '/src/assets/images/course_dhan_cloud_algo_1797956770730.jpg',
+          1,
+          now,
+          now
+        );
+      }
+
+      // 3. Smart Money Concepts Guide (Full SMC Course)
+      const existingSmc = db
+        .prepare("SELECT id FROM courses WHERE title LIKE 'Smart Money Concepts Guide%' LIMIT 1")
+        .get() as { id: number } | undefined;
+      if (!existingSmc) {
+        const res3 = insertCourse.run(
+          'Smart Money Concepts Guide (Full SMC Course)',
+          'Complete Smart Money Concepts trading guide covering market structure, order blocks, liquidity sweeps, and institutional setups.',
+          '/src/assets/images/course_smc_full_guide_1797956771589.jpg',
+          'Full Course',
+          3,
+          now,
+          now
+        );
+        const c3Id = Number(res3.lastInsertRowid);
+        const mod3 = insertMod.run(
+          c3Id,
+          'Module 01 - Full SMC Course',
+          'Complete Smart Money Concepts video training module.',
+          1,
+          now,
+          now
+        );
+        insertLesson.run(
+          Number(mod3.lastInsertRowid),
+          'Smart Money Concepts Guide (Full SMC Course)',
+          'Complete Smart Money Concepts training guide from foundation to execution.',
+          'https://www.youtube.com/watch?v=zrkfntcsorg',
+          'zrkfntcsorg',
+          '/src/assets/images/course_smc_full_guide_1797956771589.jpg',
+          1,
+          now,
+          now
+        );
+      }
+
+      db.prepare(
+        "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('migrated_multi_courses_v1', '1', ?)"
+      ).run(now);
+      db.exec('COMMIT;');
+    } catch (err) {
+      db.exec('ROLLBACK;');
+      throw err;
+    }
   }
 
   checkpointDatabase();

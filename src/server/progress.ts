@@ -1,4 +1,5 @@
 import type {
+  AdminCourse,
   AdminLesson,
   AdminModule,
   AdminStats,
@@ -7,6 +8,7 @@ import type {
   LessonProgressView,
   NoticeItem,
   QuickLinkItem,
+  StudentCourseSummary,
   StudentDashboardSummary,
   StudentLesson,
   StudentModule,
@@ -29,8 +31,21 @@ interface DbStudentRow {
   terms_accepted_at?: string | null;
 }
 
+interface DbCourseRow {
+  id: number;
+  title: string;
+  description: string;
+  thumbnail_url: string;
+  badge: string;
+  sort_order: number;
+  is_published: number;
+  created_at: string;
+  updated_at: string;
+}
+
 interface DbModuleRow {
   id: number;
+  course_id?: number | null;
   title: string;
   description: string;
   sort_order: number;
@@ -86,6 +101,87 @@ function roundOneDecimal(value: number): number {
   return Math.round(value * 10) / 10;
 }
 
+export function getStudentCourseIds(studentId: number): number[] {
+  const rows = db
+    .prepare('SELECT course_id FROM student_courses WHERE student_id = ? ORDER BY course_id ASC')
+    .all(studentId) as Array<{ course_id: number }>;
+  return rows.map((r) => r.course_id);
+}
+
+export function setStudentCourses(studentId: number, courseIds: number[]): number[] {
+  const uniqueIds = Array.from(
+    new Set(courseIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))
+  );
+  const validRows =
+    uniqueIds.length > 0
+      ? (db
+          .prepare(`SELECT id FROM courses WHERE id IN (${uniqueIds.map(() => '?').join(',')})`)
+          .all(...uniqueIds) as Array<{ id: number }>)
+      : [];
+  const validIds = validRows.map((r) => r.id);
+  const now = new Date().toISOString();
+
+  db.exec('BEGIN TRANSACTION;');
+  try {
+    db.prepare('DELETE FROM student_courses WHERE student_id = ?').run(studentId);
+    const ins = db.prepare(
+      'INSERT OR IGNORE INTO student_courses (student_id, course_id, granted_at) VALUES (?, ?, ?)'
+    );
+    for (const cid of validIds) {
+      ins.run(studentId, cid, now);
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+  return validIds;
+}
+
+export function getAdminCourses(): AdminCourse[] {
+  const courseRows = db
+    .prepare(
+      `SELECT id, title, description, thumbnail_url, badge, sort_order, is_published, created_at, updated_at
+       FROM courses ORDER BY sort_order ASC, id ASC`
+    )
+    .all() as unknown as DbCourseRow[];
+
+  const modCounts = db
+    .prepare('SELECT course_id, COUNT(*) AS count FROM modules GROUP BY course_id')
+    .all() as Array<{ course_id: number | null; count: number }>;
+  const modCountMap = new Map(modCounts.map((r) => [r.course_id ?? 0, r.count]));
+
+  const lessonCounts = db
+    .prepare(
+      `SELECT m.course_id, COUNT(l.id) AS count
+       FROM lessons l
+       INNER JOIN modules m ON m.id = l.module_id
+       GROUP BY m.course_id`
+    )
+    .all() as Array<{ course_id: number | null; count: number }>;
+  const lessonCountMap = new Map(lessonCounts.map((r) => [r.course_id ?? 0, r.count]));
+
+  const enrolledCounts = db
+    .prepare('SELECT course_id, COUNT(*) AS count FROM student_courses GROUP BY course_id')
+    .all() as Array<{ course_id: number; count: number }>;
+  const enrolledMap = new Map(enrolledCounts.map((r) => [r.course_id, r.count]));
+
+  return courseRows.map((c) => ({
+    id: c.id,
+    title: c.title,
+    description: c.description,
+    thumbnailUrl: c.thumbnail_url,
+    badge: c.badge,
+    sortOrder: c.sort_order,
+    isPublished: c.is_published === 1,
+    totalModules: modCountMap.get(c.id) ?? 0,
+    totalLessons: lessonCountMap.get(c.id) ?? 0,
+    enrolledStudentsCount: enrolledMap.get(c.id) ?? 0,
+    createdAt: c.created_at,
+    updatedAt: c.updated_at,
+  }));
+}
+
 export function buildStudentDashboard(studentId: number): StudentDashboardSummary | null {
   const studentRow = db
     .prepare(
@@ -95,9 +191,18 @@ export function buildStudentDashboard(studentId: number): StudentDashboardSummar
 
   if (!studentRow) return null;
 
+  const unlockedCourseSet = new Set(getStudentCourseIds(studentId));
+
+  const courseRows = db
+    .prepare(
+      `SELECT id, title, description, thumbnail_url, badge, sort_order, is_published, created_at, updated_at
+       FROM courses WHERE is_published = 1 ORDER BY sort_order ASC, id ASC`
+    )
+    .all() as unknown as DbCourseRow[];
+
   const moduleRows = db
     .prepare(
-      'SELECT id, title, description, sort_order, is_published, created_at, updated_at FROM modules WHERE is_published = 1 ORDER BY sort_order ASC, id ASC'
+      'SELECT id, course_id, title, description, sort_order, is_published, created_at, updated_at FROM modules WHERE is_published = 1 ORDER BY sort_order ASC, id ASC'
     )
     .all() as unknown as DbModuleRow[];
 
@@ -129,6 +234,14 @@ export function buildStudentDashboard(studentId: number): StudentDashboardSummar
     lessonsByModule.set(lesson.module_id, arr);
   }
 
+  const modulesByCourse = new Map<number, DbModuleRow[]>();
+  for (const mod of moduleRows) {
+    const cid = mod.course_id ?? 0;
+    const arr = modulesByCourse.get(cid) ?? [];
+    arr.push(mod);
+    modulesByCourse.set(cid, arr);
+  }
+
   let totalLessons = 0;
   let completedLessons = 0;
   let totalLessonPctSum = 0;
@@ -136,80 +249,149 @@ export function buildStudentDashboard(studentId: number): StudentDashboardSummar
   let lastWatched: StudentDashboardSummary['lastWatchedLesson'] = null;
   let firstIncompleteLessonId: number | null = null;
   let firstLessonId: number | null = null;
+  const allUnlockedModules: StudentModule[] = [];
 
-  const modules: StudentModule[] = moduleRows.map((mod) => {
-    const mLessons = lessonsByModule.get(mod.id) ?? [];
-    let modCompleted = 0;
-    let modPctSum = 0;
+  const courses: StudentCourseSummary[] = courseRows.map((c) => {
+    const cMods = modulesByCourse.get(c.id) ?? [];
+    const isUnlocked = unlockedCourseSet.has(c.id);
 
-    const lessons: StudentLesson[] = mLessons.map((lesson) => {
-      const p = progressByLesson.get(lesson.id);
-      const effectiveDuration =
-        p && p.video_duration_seconds > 0 ? p.video_duration_seconds : lesson.duration_seconds;
-      const progress: LessonProgressView = {
-        lessonId: lesson.id,
-        lastPositionSeconds: p ? p.last_position_seconds : 0,
-        watchedSecondsTotal: p ? p.watched_seconds_total : 0,
-        videoDurationSeconds: effectiveDuration,
-        watchedPercentage: p ? roundOneDecimal(Math.min(100, Math.max(0, p.watched_percentage))) : 0,
-        isCompleted: p ? p.is_completed === 1 : false,
-        lastWatchedAt: p ? p.last_watched_at : null,
-      };
+    // Count total modules & lessons for card preview without leaking locked video IDs
+    let courseTotalLessons = 0;
+    let courseCompletedLessons = 0;
+    let coursePctSum = 0;
+    let courseFirstIncomplete: number | null = null;
+    let courseFirstLesson: number | null = null;
+    let courseLastWatchedAt: string | null = null;
+    let courseLastWatchedLessonId: number | null = null;
 
-      if (firstLessonId === null) firstLessonId = lesson.id;
-      if (firstIncompleteLessonId === null && !progress.isCompleted) {
-        firstIncompleteLessonId = lesson.id;
+    if (!isUnlocked) {
+      for (const mod of cMods) {
+        courseTotalLessons += (lessonsByModule.get(mod.id) ?? []).length;
       }
-
-      if (progress.isCompleted) modCompleted += 1;
-      modPctSum += progress.watchedPercentage;
-      totalLessonPctSum += progress.watchedPercentage;
-      totalLessons += 1;
-      if (progress.isCompleted) completedLessons += 1;
-
-      if (progress.lastWatchedAt) {
-        if (!lastWatched || progress.lastWatchedAt > lastWatched.lastWatchedAt) {
-          lastWatched = {
-            lessonId: lesson.id,
-            lessonTitle: lesson.title,
-            moduleId: mod.id,
-            moduleTitle: mod.title,
-            thumbnailUrl: lesson.thumbnail_url || defaultYouTubeThumbnail(lesson.youtube_video_id),
-            watchedPercentage: progress.watchedPercentage,
-            lastPositionSeconds: progress.lastPositionSeconds,
-            durationSeconds: effectiveDuration,
-            lastWatchedAt: progress.lastWatchedAt,
-          };
-        }
-      }
-
       return {
-        id: lesson.id,
-        moduleId: lesson.module_id,
-        title: lesson.title,
-        description: lesson.description,
-        youtubeUrl: '',
-        youtubeVideoId: lesson.youtube_video_id,
-        thumbnailUrl: lesson.thumbnail_url || defaultYouTubeThumbnail(lesson.youtube_video_id),
-        durationSeconds: effectiveDuration,
-        sortOrder: lesson.sort_order,
-        isPublished: lesson.is_published === 1,
-        progress,
+        id: c.id,
+        title: c.title,
+        description: c.description,
+        thumbnailUrl: c.thumbnail_url,
+        badge: c.badge,
+        sortOrder: c.sort_order,
+        isPublished: c.is_published === 1,
+        isUnlocked: false,
+        totalModules: cMods.length,
+        totalLessons: courseTotalLessons,
+        completedLessons: 0,
+        progressPercentage: 0,
+        continueLessonId: null,
+        modules: [],
       };
+    }
+
+    const builtModules: StudentModule[] = cMods.map((mod) => {
+      const mLessons = lessonsByModule.get(mod.id) ?? [];
+      let modCompleted = 0;
+      let modPctSum = 0;
+
+      const lessons: StudentLesson[] = mLessons.map((lesson) => {
+        const p = progressByLesson.get(lesson.id);
+        const effectiveDuration =
+          p && p.video_duration_seconds > 0 ? p.video_duration_seconds : lesson.duration_seconds;
+        const progress: LessonProgressView = {
+          lessonId: lesson.id,
+          lastPositionSeconds: p ? p.last_position_seconds : 0,
+          watchedSecondsTotal: p ? p.watched_seconds_total : 0,
+          videoDurationSeconds: effectiveDuration,
+          watchedPercentage: p ? roundOneDecimal(Math.min(100, Math.max(0, p.watched_percentage))) : 0,
+          isCompleted: p ? p.is_completed === 1 : false,
+          lastWatchedAt: p ? p.last_watched_at : null,
+        };
+
+        if (courseFirstLesson === null) courseFirstLesson = lesson.id;
+        if (courseFirstIncomplete === null && !progress.isCompleted) courseFirstIncomplete = lesson.id;
+        if (firstLessonId === null) firstLessonId = lesson.id;
+        if (firstIncompleteLessonId === null && !progress.isCompleted) firstIncompleteLessonId = lesson.id;
+
+        if (progress.isCompleted) {
+          modCompleted += 1;
+          courseCompletedLessons += 1;
+          completedLessons += 1;
+        }
+        modPctSum += progress.watchedPercentage;
+        coursePctSum += progress.watchedPercentage;
+        totalLessonPctSum += progress.watchedPercentage;
+        courseTotalLessons += 1;
+        totalLessons += 1;
+
+        if (progress.lastWatchedAt) {
+          if (!courseLastWatchedAt || progress.lastWatchedAt > courseLastWatchedAt) {
+            courseLastWatchedAt = progress.lastWatchedAt;
+            courseLastWatchedLessonId = lesson.id;
+          }
+          if (!lastWatched || progress.lastWatchedAt > lastWatched.lastWatchedAt) {
+            lastWatched = {
+              lessonId: lesson.id,
+              lessonTitle: lesson.title,
+              courseId: c.id,
+              moduleId: mod.id,
+              moduleTitle: mod.title,
+              thumbnailUrl: lesson.thumbnail_url || defaultYouTubeThumbnail(lesson.youtube_video_id),
+              watchedPercentage: progress.watchedPercentage,
+              lastPositionSeconds: progress.lastPositionSeconds,
+              durationSeconds: effectiveDuration,
+              lastWatchedAt: progress.lastWatchedAt,
+            };
+          }
+        }
+
+        return {
+          id: lesson.id,
+          moduleId: lesson.module_id,
+          title: lesson.title,
+          description: lesson.description,
+          youtubeUrl: '',
+          youtubeVideoId: lesson.youtube_video_id,
+          thumbnailUrl: lesson.thumbnail_url || defaultYouTubeThumbnail(lesson.youtube_video_id),
+          durationSeconds: effectiveDuration,
+          sortOrder: lesson.sort_order,
+          isPublished: lesson.is_published === 1,
+          progress,
+        };
+      });
+
+      const modPct = mLessons.length > 0 ? roundOneDecimal(modPctSum / mLessons.length) : 0;
+
+      const built: StudentModule = {
+        id: mod.id,
+        courseId: c.id,
+        title: mod.title,
+        description: mod.description,
+        sortOrder: mod.sort_order,
+        isPublished: mod.is_published === 1,
+        totalLessons: mLessons.length,
+        completedLessons: modCompleted,
+        progressPercentage: modPct,
+        lessons,
+      };
+      allUnlockedModules.push(built);
+      return built;
     });
 
-    const modPct = mLessons.length > 0 ? roundOneDecimal(modPctSum / mLessons.length) : 0;
+    const coursePct = courseTotalLessons > 0 ? roundOneDecimal(coursePctSum / courseTotalLessons) : 0;
 
     return {
-      id: mod.id,
-      title: mod.title,
-      description: mod.description,
-      sortOrder: mod.sort_order,
-      isPublished: mod.is_published === 1,
-      totalLessons: mLessons.length,
-      completedLessons: modCompleted,
-      progressPercentage: modPct,
-      lessons,
+      id: c.id,
+      title: c.title,
+      description: c.description,
+      thumbnailUrl: c.thumbnail_url,
+      badge: c.badge,
+      sortOrder: c.sort_order,
+      isPublished: c.is_published === 1,
+      isUnlocked: true,
+      totalModules: builtModules.length,
+      totalLessons: courseTotalLessons,
+      completedLessons: courseCompletedLessons,
+      progressPercentage: coursePct,
+      continueLessonId: courseLastWatchedLessonId ?? courseFirstIncomplete ?? courseFirstLesson,
+      modules: builtModules,
     };
   });
 
@@ -228,7 +410,7 @@ export function buildStudentDashboard(studentId: number): StudentDashboardSummar
 
   return {
     courseName: academy.courseName,
-    totalModules: modules.length,
+    totalModules: allUnlockedModules.length,
     totalLessons,
     completedLessons,
     pendingLessons: Math.max(0, totalLessons - completedLessons),
@@ -237,18 +419,26 @@ export function buildStudentDashboard(studentId: number): StudentDashboardSummar
     unreadNoticeCount: unreadNoticeRow.count,
     lastWatchedLesson,
     continueLessonId: lastWatchedLesson?.lessonId ?? firstIncompleteLessonId ?? firstLessonId,
-    modules,
+    courses,
+    modules: allUnlockedModules,
     student: mapStudentProfile(studentRow),
     academy,
   };
 }
 
-export function getAdminModules(): AdminModule[] {
-  const moduleRows = db
-    .prepare(
-      'SELECT id, title, description, sort_order, is_published, created_at, updated_at FROM modules ORDER BY sort_order ASC, id ASC'
-    )
-    .all() as unknown as DbModuleRow[];
+export function getAdminModules(courseId?: number): AdminModule[] {
+  const moduleRows =
+    courseId && courseId > 0
+      ? (db
+          .prepare(
+            'SELECT id, course_id, title, description, sort_order, is_published, created_at, updated_at FROM modules WHERE course_id = ? ORDER BY sort_order ASC, id ASC'
+          )
+          .all(courseId) as unknown as DbModuleRow[])
+      : (db
+          .prepare(
+            'SELECT id, course_id, title, description, sort_order, is_published, created_at, updated_at FROM modules ORDER BY sort_order ASC, id ASC'
+          )
+          .all() as unknown as DbModuleRow[]);
 
   const lessonRows = db
     .prepare(
@@ -280,6 +470,7 @@ export function getAdminModules(): AdminModule[] {
 
   return moduleRows.map((m) => ({
     id: m.id,
+    courseId: m.course_id ?? undefined,
     title: m.title,
     description: m.description,
     sortOrder: m.sort_order,
@@ -352,7 +543,52 @@ export function getAdminStudentsList(search?: string, statusFilter?: string): Ad
     .all(nowIso) as Array<{ user_id: number; count: number }>;
   const activeDevicesMap = new Map(activeDeviceRows.map((r) => [r.user_id, r.count]));
 
+  const courseTitleRows = db
+    .prepare('SELECT id, title FROM courses ORDER BY sort_order ASC, id ASC')
+    .all() as Array<{ id: number; title: string }>;
+  const courseTitleMap = new Map(courseTitleRows.map((c) => [c.id, c.title]));
+
+  const enrollmentRows = db
+    .prepare(
+      `SELECT sc.student_id, sc.course_id
+       FROM student_courses sc
+       INNER JOIN courses c ON c.id = sc.course_id
+       ORDER BY c.sort_order ASC, c.id ASC`
+    )
+    .all() as Array<{ student_id: number; course_id: number }>;
+  const enrollmentsByStudent = new Map<number, number[]>();
+  for (const er of enrollmentRows) {
+    const arr = enrollmentsByStudent.get(er.student_id) ?? [];
+    arr.push(er.course_id);
+    enrollmentsByStudent.set(er.student_id, arr);
+  }
+
+  const publishedLessonsByCourse = new Map<number, number>();
+  const lbcRows = db
+    .prepare(
+      `SELECT m.course_id, COUNT(l.id) AS count
+       FROM lessons l
+       INNER JOIN modules m ON m.id = l.module_id
+       WHERE m.is_published = 1 AND l.is_published = 1
+       GROUP BY m.course_id`
+    )
+    .all() as Array<{ course_id: number | null; count: number }>;
+  for (const r of lbcRows) {
+    if (r.course_id) publishedLessonsByCourse.set(r.course_id, r.count);
+  }
+
   return rows.map((row) => {
+    const assignedCourseIds = enrollmentsByStudent.get(row.id) ?? [];
+    const assignedCourseTitles = assignedCourseIds
+      .map((cid) => courseTitleMap.get(cid))
+      .filter((t): t is string => Boolean(t));
+    const enrolledTotalLessons = assignedCourseIds.reduce(
+      (sum, cid) => sum + (publishedLessonsByCourse.get(cid) ?? 0),
+      0
+    );
+    const effectiveTotalLessons =
+      assignedCourseIds.length > 0 ? enrolledTotalLessons : totalLessons;
+
     const pRows = progressStmt.all(row.id) as unknown as Array<{
       watched_percentage: number;
       is_completed: number;
@@ -374,18 +610,21 @@ export function getAdminStudentsList(search?: string, statusFilter?: string): Ad
       }
     }
 
-    const overallPct = totalLessons > 0 ? roundOneDecimal(pctSum / totalLessons) : 0;
+    const overallPct =
+      effectiveTotalLessons > 0 ? roundOneDecimal(Math.min(100, pctSum / effectiveTotalLessons)) : 0;
 
     return {
       ...mapStudentProfile(row),
       completedLessons: completed,
-      totalLessons,
-      pendingLessons: Math.max(0, totalLessons - completed),
+      totalLessons: effectiveTotalLessons,
+      pendingLessons: Math.max(0, effectiveTotalLessons - completed),
       overallProgressPercentage: overallPct,
       lastWatchedLessonTitle,
       lastWatchedAt,
       hasOpenResetRequest: openResetSet.has(row.id),
       activeDevicesCount: activeDevicesMap.get(row.id) ?? 0,
+      assignedCourseIds,
+      assignedCourseTitles,
     };
   });
 }
@@ -402,6 +641,15 @@ export function getAdminStudentDetail(studentId: number): AdminStudentDetail | n
   const openResetRow = db
     .prepare("SELECT COUNT(*) AS count FROM password_reset_requests WHERE student_id = ? AND status = 'open'")
     .get(studentId) as { count: number };
+
+  const assignedCourseIds = getStudentCourseIds(studentId);
+  const courseTitleRows = db
+    .prepare('SELECT id, title FROM courses ORDER BY sort_order ASC, id ASC')
+    .all() as Array<{ id: number; title: string }>;
+  const courseTitleMap = new Map(courseTitleRows.map((c) => [c.id, c.title]));
+  const assignedCourseTitles = assignedCourseIds
+    .map((cid) => courseTitleMap.get(cid))
+    .filter((t): t is string => Boolean(t));
 
   const allModules = getAdminModules();
   const progressRows = db
@@ -430,6 +678,8 @@ export function getAdminStudentDetail(studentId: number): AdminStudentDetail | n
     let modCompleted = 0;
     let modPctSum = 0;
     let countedInMod = 0;
+    const isInAssignedCourse =
+      assignedCourseIds.length === 0 || (mod.courseId !== undefined && assignedCourseIds.includes(mod.courseId));
 
     const lessons = mod.lessons.map((lesson) => {
       const p = progressMap.get(lesson.id);
@@ -437,7 +687,7 @@ export function getAdminStudentDetail(studentId: number): AdminStudentDetail | n
       const isCompleted = p ? p.is_completed === 1 : false;
       const lastAt = p ? p.last_watched_at : null;
 
-      if (mod.isPublished && lesson.isPublished) {
+      if (mod.isPublished && lesson.isPublished && isInAssignedCourse) {
         totalLessons += 1;
         if (isCompleted) completedLessons += 1;
         overallPctSum += pct;
@@ -469,6 +719,8 @@ export function getAdminStudentDetail(studentId: number): AdminStudentDetail | n
 
     return {
       moduleId: mod.id,
+      courseId: mod.courseId,
+      courseTitle: mod.courseId ? courseTitleMap.get(mod.courseId) : undefined,
       moduleTitle: mod.title,
       sortOrder: mod.sortOrder,
       isPublished: mod.isPublished,
@@ -488,6 +740,8 @@ export function getAdminStudentDetail(studentId: number): AdminStudentDetail | n
     lastWatchedLessonTitle,
     lastWatchedAt,
     hasOpenResetRequest: openResetRow.count > 0,
+    assignedCourseIds,
+    assignedCourseTitles,
     modules,
   };
 }
@@ -549,6 +803,12 @@ export function getAdminStats(): AdminStats {
     (s) => s.totalLessons > 0 && s.completedLessons === s.totalLessons
   ).length;
 
+  const courseCounts = db
+    .prepare(
+      `SELECT COUNT(*) AS total, SUM(CASE WHEN is_published = 1 THEN 1 ELSE 0 END) AS published FROM courses`
+    )
+    .get() as { total: number; published: number | null };
+
   const noticeRow = db.prepare('SELECT COUNT(*) AS count FROM notices').get() as { count: number };
 
   return {
@@ -560,6 +820,8 @@ export function getAdminStats(): AdminStats {
     inactiveStudents: counts.inactive ?? 0,
     basicStudents: counts.basic_count ?? 0,
     premiumStudents: counts.premium_count ?? 0,
+    totalCourses: courseCounts.total,
+    publishedCourses: courseCounts.published ?? 0,
     totalModules: modCounts.total,
     publishedModules: modCounts.published ?? 0,
     totalLessons: lessonCounts.total,
@@ -684,8 +946,25 @@ export interface DatabaseBackupPayload {
   exportedAt: string;
   data: {
     academy_settings: Array<{ key: string; value: string; updated_at: string }>;
+    courses?: Array<{
+      id: number;
+      title: string;
+      description: string;
+      thumbnail_url: string;
+      badge: string;
+      sort_order: number;
+      is_published: number;
+      created_at: string;
+      updated_at: string;
+    }>;
+    student_courses?: Array<{
+      student_id: number;
+      course_id: number;
+      granted_at: string;
+    }>;
     modules: Array<{
       id: number;
+      course_id?: number | null;
       title: string;
       description: string;
       sort_order: number;
@@ -774,9 +1053,19 @@ export function exportDatabaseBackup(): DatabaseBackupPayload {
       academy_settings: db
         .prepare('SELECT key, value, updated_at FROM academy_settings ORDER BY key ASC')
         .all() as unknown as DatabaseBackupPayload['data']['academy_settings'],
+      courses: db
+        .prepare(
+          'SELECT id, title, description, thumbnail_url, badge, sort_order, is_published, created_at, updated_at FROM courses ORDER BY sort_order ASC, id ASC'
+        )
+        .all() as unknown as NonNullable<DatabaseBackupPayload['data']['courses']>,
+      student_courses: db
+        .prepare(
+          'SELECT student_id, course_id, granted_at FROM student_courses ORDER BY student_id ASC, course_id ASC'
+        )
+        .all() as unknown as NonNullable<DatabaseBackupPayload['data']['student_courses']>,
       modules: db
         .prepare(
-          'SELECT id, title, description, sort_order, is_published, created_at, updated_at FROM modules ORDER BY id ASC'
+          'SELECT id, course_id, title, description, sort_order, is_published, created_at, updated_at FROM modules ORDER BY id ASC'
         )
         .all() as unknown as DatabaseBackupPayload['data']['modules'],
       lessons: db
@@ -889,8 +1178,32 @@ export function restoreDatabaseBackup(payload: unknown): {
       insSetting.run(r.key, r.value, typeof r.updated_at === 'string' ? r.updated_at : now);
     }
 
+    if (Array.isArray(data.courses)) {
+      db.exec('DELETE FROM student_courses;');
+      db.exec('DELETE FROM courses;');
+      const insCourse = db.prepare(
+        `INSERT INTO courses (id, title, description, thumbnail_url, badge, sort_order, is_published, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of data.courses as Array<Record<string, unknown>>) {
+        const id = Number(r.id);
+        if (!Number.isInteger(id) || id <= 0 || typeof r.title !== 'string') continue;
+        insCourse.run(
+          id,
+          r.title,
+          typeof r.description === 'string' ? r.description : '',
+          typeof r.thumbnail_url === 'string' ? r.thumbnail_url : '',
+          typeof r.badge === 'string' ? r.badge : '',
+          Number.isInteger(Number(r.sort_order)) ? Number(r.sort_order) : 1,
+          r.is_published ? 1 : 0,
+          typeof r.created_at === 'string' ? r.created_at : now,
+          typeof r.updated_at === 'string' ? r.updated_at : now
+        );
+      }
+    }
+
     const insModule = db.prepare(
-      'INSERT INTO modules (id, title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      'INSERT INTO modules (id, course_id, title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
     );
     let modCount = 0;
     for (const r of modules) {
@@ -898,6 +1211,7 @@ export function restoreDatabaseBackup(payload: unknown): {
       if (!Number.isInteger(id) || id <= 0 || typeof r.title !== 'string') continue;
       insModule.run(
         id,
+        Number.isInteger(Number(r.course_id)) && Number(r.course_id) > 0 ? Number(r.course_id) : null,
         r.title,
         typeof r.description === 'string' ? r.description : '',
         Number.isInteger(Number(r.sort_order)) ? Number(r.sort_order) : 1,
@@ -1067,6 +1381,19 @@ export function restoreDatabaseBackup(payload: unknown): {
           typeof r.created_at === 'string' ? r.created_at : now,
           typeof r.updated_at === 'string' ? r.updated_at : now
         );
+      }
+    }
+
+    if (Array.isArray(data.student_courses)) {
+      db.exec('DELETE FROM student_courses;');
+      const insSc = db.prepare(
+        'INSERT OR IGNORE INTO student_courses (student_id, course_id, granted_at) VALUES (?, ?, ?)'
+      );
+      for (const r of data.student_courses as Array<Record<string, unknown>>) {
+        const sid = Number(r.student_id);
+        const cid = Number(r.course_id);
+        if (!Number.isInteger(sid) || !Number.isInteger(cid)) continue;
+        insSc.run(sid, cid, typeof r.granted_at === 'string' ? r.granted_at : now);
       }
     }
 

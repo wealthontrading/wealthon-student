@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import type {
   AcademyInfo,
+  AdminCourse,
   AdminModule,
   AdminStats,
   AdminStudentDetail,
@@ -56,6 +57,7 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
   const [adminUser, setAdminUser] = useState(initialAdmin);
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [students, setStudents] = useState<AdminStudentRow[]>([]);
+  const [courses, setCourses] = useState<AdminCourse[]>([]);
   const [modules, setModules] = useState<AdminModule[]>([]);
   const [academy, setAcademy] = useState<AcademyInfo | null>(null);
   const [loading, setLoading] = useState(true);
@@ -72,6 +74,16 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
   const [resetTarget, setResetTarget] = useState<AdminStudentRow | null>(null);
   const [resetPasswordVal, setResetPasswordVal] = useState('');
   const [resetting, setResetting] = useState(false);
+
+  // Approve / manage course access modal
+  const [courseAccessTarget, setCourseAccessTarget] = useState<{
+    id: number;
+    name: string;
+    email: string;
+    mode: 'approve' | 'edit';
+  } | null>(null);
+  const [selectedCourseIds, setSelectedCourseIds] = useState<number[]>([]);
+  const [savingCourseAccess, setSavingCourseAccess] = useState(false);
 
   // Delete student modal
   const [deleteStudentTarget, setDeleteStudentTarget] = useState<AdminStudentRow | null>(null);
@@ -154,7 +166,10 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
 
   const loadCourses = useCallback(async () => {
     try {
-      const data = await apiRequest<{ modules: AdminModule[] }>('/api/admin/course');
+      const data = await apiRequest<{ courses: AdminCourse[]; modules: AdminModule[] }>(
+        '/api/admin/courses'
+      );
+      setCourses(data.courses);
       setModules(data.modules);
     } catch (err) {
       handleAuthFail(err);
@@ -217,16 +232,24 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
 
   async function updateStudentStatus(
     id: number,
-    patch: { approvalStatus?: 'pending' | 'approved' | 'rejected'; isActive?: boolean; planTier?: PlanTier },
+    patch: {
+      approvalStatus?: 'pending' | 'approved' | 'rejected';
+      isActive?: boolean;
+      planTier?: PlanTier;
+      courseIds?: number[];
+    },
     successMsg: string
   ) {
     try {
-      const res = await apiRequest<{ student: AdminStudentDetail }>(
+      const res = await apiRequest<{ student: AdminStudentDetail; courses?: AdminCourse[] }>(
         `/api/admin/students/${id}/status`,
         { method: 'PATCH', json: patch }
       );
       if (selectedDetail?.student.id === id) {
         setSelectedDetail(res.student);
+      }
+      if (res.courses) {
+        setCourses(res.courses);
       }
       await Promise.all([loadStudents(), loadOverview()]);
       onNotify('success', successMsg);
@@ -234,6 +257,66 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
       if (!handleAuthFail(err)) {
         onNotify('error', err instanceof ApiError ? err.message : 'Unable to update student.');
       }
+    }
+  }
+
+  function openCourseAccessModal(
+    student: { id: number; name: string; email: string; assignedCourseIds?: number[] },
+    mode: 'approve' | 'edit'
+  ) {
+    const existing = student.assignedCourseIds ?? [];
+    if (mode === 'approve' && existing.length === 0) {
+      const firstPublished = courses.find((c) => c.isPublished) ?? courses[0];
+      setSelectedCourseIds(firstPublished ? [firstPublished.id] : []);
+    } else {
+      setSelectedCourseIds([...existing]);
+    }
+    setCourseAccessTarget({ id: student.id, name: student.name, email: student.email, mode });
+  }
+
+  function toggleCourseSelection(courseId: number) {
+    setSelectedCourseIds((prev) =>
+      prev.includes(courseId) ? prev.filter((id) => id !== courseId) : [...prev, courseId]
+    );
+  }
+
+  async function handleSaveCourseAccess(e: React.FormEvent) {
+    e.preventDefault();
+    if (!courseAccessTarget) return;
+    setSavingCourseAccess(true);
+    try {
+      if (courseAccessTarget.mode === 'approve') {
+        await updateStudentStatus(
+          courseAccessTarget.id,
+          { approvalStatus: 'approved', isActive: true, courseIds: selectedCourseIds },
+          `${courseAccessTarget.name} approved with access to ${selectedCourseIds.length} ${
+            selectedCourseIds.length === 1 ? 'course' : 'courses'
+          }.`
+        );
+      } else {
+        const res = await apiRequest<{ student: AdminStudentDetail; courses: AdminCourse[] }>(
+          `/api/admin/students/${courseAccessTarget.id}/courses`,
+          { method: 'PUT', json: { courseIds: selectedCourseIds } }
+        );
+        if (selectedDetail?.student.id === courseAccessTarget.id) {
+          setSelectedDetail(res.student);
+        }
+        setCourses(res.courses);
+        await Promise.all([loadStudents(), loadOverview()]);
+        onNotify(
+          'success',
+          `Course access updated for ${courseAccessTarget.name} (${selectedCourseIds.length} ${
+            selectedCourseIds.length === 1 ? 'course' : 'courses'
+          }).`
+        );
+      }
+      setCourseAccessTarget(null);
+    } catch (err) {
+      if (!handleAuthFail(err)) {
+        onNotify('error', err instanceof ApiError ? err.message : 'Unable to save course access.');
+      }
+    } finally {
+      setSavingCourseAccess(false);
     }
   }
 
@@ -823,13 +906,7 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                               <div className="flex items-center gap-2 shrink-0">
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    void updateStudentStatus(
-                                      s.id,
-                                      { approvalStatus: 'approved', isActive: true },
-                                      `${s.name} approved and granted course access.`
-                                    )
-                                  }
+                                  onClick={() => openCourseAccessModal(s, 'approve')}
                                   className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg whitespace-nowrap shrink-0"
                                 >
                                   <Check className="w-3.5 h-3.5" />
@@ -858,6 +935,12 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                     <section className="lg:col-span-4 bg-white rounded-2xl border border-[#E5E0F2] p-6 space-y-4">
                       <h2 className="text-lg font-semibold text-[#19122B]">Quick Controls</h2>
                       <div className="space-y-2.5 text-sm">
+                        <div className="flex justify-between py-2 border-b border-[#EFEBF7]">
+                          <span className="text-[#5B5273]">Courses</span>
+                          <span className="font-mono font-semibold tabular-nums">
+                            {stats.totalCourses ?? courses.length} ({stats.publishedCourses ?? courses.filter((c) => c.isPublished).length} live)
+                          </span>
+                        </div>
                         <div className="flex justify-between py-2 border-b border-[#EFEBF7]">
                           <span className="text-[#5B5273]">Course Modules</span>
                           <span className="font-mono font-semibold tabular-nums">
@@ -1038,6 +1121,18 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                                     <span className="text-[#7C7394]">Legacy signup</span>
                                   )}
                                 </div>
+                                {s.approvalStatus === 'approved' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openCourseAccessModal(s, 'edit')}
+                                    className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#4C1D95] hover:underline"
+                                  >
+                                    <BookOpen className="w-3 h-3" />
+                                    <span>
+                                      {s.assignedCourseIds?.length ?? 0}/{courses.length || 0} Courses
+                                    </span>
+                                  </button>
+                                )}
                               </td>
                               <td className="py-3.5 px-4 min-w-[150px]">
                                 <ProgressBar value={s.overallProgressPercentage} showLabel size="sm" />
@@ -1066,15 +1161,9 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                                   {s.approvalStatus !== 'approved' && (
                                     <button
                                       type="button"
-                                      onClick={() =>
-                                        void updateStudentStatus(
-                                          s.id,
-                                          { approvalStatus: 'approved', isActive: true },
-                                          `${s.name} approved.`
-                                        )
-                                      }
+                                      onClick={() => openCourseAccessModal(s, 'approve')}
                                       className="p-1.5 text-[#15803D] hover:bg-[#F0FDF4] rounded-lg border border-[#BBF7D0]"
-                                      title="Approve student"
+                                      title="Approve student & select courses"
                                       aria-label="Approve student"
                                     >
                                       <UserCheck className="w-3.5 h-3.5" />
@@ -1098,21 +1187,31 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                                     </button>
                                   )}
                                   {s.approvalStatus === 'approved' && (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        void updateStudentStatus(
-                                          s.id,
-                                          { isActive: !s.isActive },
-                                          s.isActive
-                                            ? `${s.name} deactivated.`
-                                            : `${s.name} reactivated.`
-                                        )
-                                      }
-                                      className="px-2.5 py-1 text-xs font-medium rounded-lg border border-[#E5E0F2] hover:bg-[#F5F2FF] whitespace-nowrap shrink-0"
-                                    >
-                                      {s.isActive ? 'Deactivate' : 'Activate'}
-                                    </button>
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={() => openCourseAccessModal(s, 'edit')}
+                                        className="px-2.5 py-1 text-xs font-semibold text-[#4C1D95] border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg whitespace-nowrap shrink-0"
+                                        title="Manage course access"
+                                      >
+                                        Courses
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void updateStudentStatus(
+                                            s.id,
+                                            { isActive: !s.isActive },
+                                            s.isActive
+                                              ? `${s.name} deactivated.`
+                                              : `${s.name} reactivated.`
+                                          )
+                                        }
+                                        className="px-2.5 py-1 text-xs font-medium rounded-lg border border-[#E5E0F2] hover:bg-[#F5F2FF] whitespace-nowrap shrink-0"
+                                      >
+                                        {s.isActive ? 'Deactivate' : 'Activate'}
+                                      </button>
+                                    </>
                                   )}
                                   <button
                                     type="button"
@@ -1163,6 +1262,8 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
               {/* ========= C. COURSE MANAGEMENT ========= */}
               {tab === 'courses' && (
                 <AdminCourseManager
+                  courses={courses}
+                  onCoursesChange={setCourses}
                   modules={modules}
                   onModulesChange={setModules}
                   onRefreshStats={() => void loadOverview()}
@@ -1422,8 +1523,8 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                     <div>
                       <h1 className="text-xl font-bold text-[#19122B]">Admin Credentials</h1>
                       <p className="text-sm text-[#5B5273] mt-1">
-                        Update your administrator ID or change your password. Passwords are stored
-                        using salted cryptographic hashing.
+                        Your Admin ID and password stay saved permanently for life once set — they
+                        are never reset on restart and only change when you update them here.
                       </p>
                     </div>
 
@@ -1596,9 +1697,10 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                         <div>
                           <h2 className="text-lg font-bold text-[#19122B]">Data Protection &amp; Backup</h2>
                           <p className="text-sm text-[#5B5273] mt-0.5 leading-relaxed">
-                            Your student accounts, progress, modules, lessons, and notices are never cleared
-                            automatically without admin permission. Download a backup anytime to keep a safe
-                            offline copy or restore after a server move.
+                            Your admin login, student accounts, course access, progress, courses,
+                            modules, lessons, quick links, and notices are never cleared by the app.
+                            <strong> Always download a backup before any hosting update or redeploy</strong>{' '}
+                            so you can safely restore everything in one click if your server rebuilds.
                           </p>
                         </div>
                       </div>
@@ -1680,6 +1782,26 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                   <div className="flex items-center gap-2 shrink-0 print:hidden">
                     <button
                       type="button"
+                      onClick={() =>
+                        openCourseAccessModal(
+                          {
+                            id: selectedDetail.student.id,
+                            name: selectedDetail.student.name,
+                            email: selectedDetail.student.email,
+                            assignedCourseIds: selectedDetail.assignedCourseIds,
+                          },
+                          'edit'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] rounded-lg"
+                    >
+                      <BookOpen className="w-3.5 h-3.5" />
+                      <span>
+                        Courses ({selectedDetail.assignedCourseIds?.length ?? 0}/{courses.length || 0})
+                      </span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => window.print()}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#4C1D95] border border-[#DDD6FE] bg-white hover:bg-[#F5F2FF] rounded-lg"
                     >
@@ -1732,9 +1854,16 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
                         className="rounded-xl border border-[#E5E0F2] p-4 space-y-3"
                       >
                         <div className="flex items-center justify-between gap-4">
-                          <h3 className="text-sm font-semibold text-[#19122B]">
-                            {mod.moduleTitle}
-                          </h3>
+                          <div className="min-w-0">
+                            {mod.courseTitle && (
+                              <p className="text-[11px] font-semibold text-[#5B21B6] truncate">
+                                {mod.courseTitle}
+                              </p>
+                            )}
+                            <h3 className="text-sm font-semibold text-[#19122B]">
+                              {mod.moduleTitle}
+                            </h3>
+                          </div>
                           <span className="font-mono text-xs font-semibold text-[#4C1D95] tabular-nums shrink-0">
                             {mod.progressPercentage}%
                           </span>
@@ -1814,6 +1943,138 @@ export function AdminPortal({ initialAdmin, onLogout, onNotify }: AdminPortalPro
               >
                 {resetting ? 'Resetting…' : 'Reset Password'}
               </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Approve Student & Manage Course Access Modal */}
+      {courseAccessTarget && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#19122B]/60 sm:backdrop-blur-[2px]">
+          <form
+            onSubmit={handleSaveCourseAccess}
+            className="w-full max-w-lg bg-white rounded-2xl border border-[#E5E0F2] shadow-2xl overflow-hidden animate-fade-in"
+          >
+            <div className="px-5 py-4 border-b border-[#E5E0F2] bg-[#FAF9FE] flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[#5B21B6]">
+                  {courseAccessTarget.mode === 'approve'
+                    ? 'Approve Student & Select Courses'
+                    : 'Manage Course Access'}
+                </p>
+                <h3 className="text-base font-bold text-[#19122B] truncate">
+                  {courseAccessTarget.name}
+                </h3>
+                <p className="text-xs text-[#7C7394] truncate">{courseAccessTarget.email}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCourseAccessTarget(null)}
+                className="p-1.5 text-[#5B5273] hover:text-[#19122B] rounded-lg"
+                aria-label="Close modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <p className="text-xs sm:text-sm text-[#5B5273] leading-relaxed">
+                Select which course(s) this student can unlock and watch. Unselected courses will
+                appear <strong>Locked</strong> in the student portal and cannot be opened.
+              </p>
+
+              {courses.length === 0 ? (
+                <p className="text-sm text-[#7C7394] py-4 text-center">
+                  No courses available yet. Create a course first under Course Content.
+                </p>
+              ) : (
+                <div className="space-y-2 max-h-[45vh] overflow-y-auto pr-1">
+                  {courses.map((course) => {
+                    const checked = selectedCourseIds.includes(course.id);
+                    return (
+                      <label
+                        key={course.id}
+                        className={`flex items-start gap-3 p-3 rounded-xl border cursor-pointer transition-colors ${
+                          checked
+                            ? 'bg-[#F5F2FF] border-[#7C3AED]'
+                            : 'bg-white border-[#E5E0F2] hover:bg-[#FAF9FE]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleCourseSelection(course.id)}
+                          className="w-4 h-4 mt-0.5 accent-[#4C1D95] shrink-0"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-sm font-semibold text-[#19122B] leading-snug">
+                              {course.title}
+                            </span>
+                            {!course.isPublished && (
+                              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#FEF3C7] text-[#B45309]">
+                                Hidden
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-[#7C7394] mt-0.5 font-mono tabular-nums">
+                            {course.totalModules} {course.totalModules === 1 ? 'module' : 'modules'} ·{' '}
+                            {course.totalLessons} {course.totalLessons === 1 ? 'lesson' : 'lessons'}
+                          </p>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+                <span className="text-[#5B5273] font-medium">
+                  {selectedCourseIds.length} of {courses.length} selected
+                </span>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCourseIds(courses.map((c) => c.id))}
+                    className="font-semibold text-[#4C1D95] hover:underline"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCourseIds([])}
+                    className="font-medium text-[#7C7394] hover:text-[#19122B]"
+                  >
+                    Clear
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2.5 pt-2 border-t border-[#EFEBF7]">
+                <button
+                  type="button"
+                  onClick={() => setCourseAccessTarget(null)}
+                  className="w-full sm:w-auto px-4 py-2 text-sm font-medium text-[#5B5273] border border-[#E5E0F2] rounded-lg hover:bg-[#F5F2FF]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingCourseAccess}
+                  className={`w-full sm:w-auto px-5 py-2 text-sm font-semibold text-white rounded-lg inline-flex items-center justify-center gap-2 disabled:opacity-60 ${
+                    courseAccessTarget.mode === 'approve'
+                      ? 'bg-[#15803D] hover:bg-[#166534]'
+                      : 'bg-[#4C1D95] hover:bg-[#3B0764]'
+                  }`}
+                >
+                  {savingCourseAccess && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>
+                    {courseAccessTarget.mode === 'approve'
+                      ? 'Approve & Grant Access'
+                      : 'Save Course Access'}
+                  </span>
+                </button>
+              </div>
             </div>
           </form>
         </div>

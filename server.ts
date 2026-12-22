@@ -23,6 +23,7 @@ import { checkpointDatabase, db, getAcademySettings, initDatabase, UPLOADS_DIR }
 import {
   buildStudentDashboard,
   exportDatabaseBackup,
+  getAdminCourses,
   getAdminModules,
   getAdminStats,
   getAdminStudentDetail,
@@ -33,6 +34,7 @@ import {
   getQuickLinksForStudent,
   mapStudentProfile,
   restoreDatabaseBackup,
+  setStudentCourses,
 } from './src/server/progress.js';
 import { defaultYouTubeThumbnail, isSafeMediaUrl, parseVideoSource } from './src/server/youtube.js';
 
@@ -346,6 +348,7 @@ app.post('/api/auth/student/register', (req: Request, res: Response) => {
     `INSERT INTO students (name, email, mobile, password_hash, password_salt, approval_status, is_active, created_at, terms_accepted, terms_accepted_at)
      VALUES (?, ?, ?, ?, ?, 'pending', 1, ?, 1, ?)`
   ).run(name, email, mobile, hash, salt, now, now);
+  checkpointDatabase();
 
   res.status(201).json({
     message:
@@ -593,6 +596,7 @@ app.post('/api/auth/admin/setup', (req: Request, res: Response) => {
   db.prepare(
     "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at, session_id, device_label, last_seen_at) VALUES (?, 'admin', ?, ?, ?, ?, ?, ?)"
   ).run(tokenHash, userId, now, expiresAt, sessionId, deviceLabel, now);
+  checkpointDatabase();
 
   res.setHeader(
     'Set-Cookie',
@@ -808,6 +812,7 @@ app.post('/api/student/change-password', requireStudent, (req: AuthenticatedRequ
     salt,
     req.sessionUser!.userId
   );
+  checkpointDatabase();
 
   res.json({ message: 'Your password has been updated successfully.' });
 });
@@ -826,16 +831,27 @@ app.post(
 
     const lesson = db
       .prepare(
-        `SELECT l.id, l.duration_seconds
+        `SELECT l.id, l.duration_seconds, m.course_id
          FROM lessons l
          INNER JOIN modules m ON m.id = l.module_id
-         WHERE l.id = ? AND m.is_published = 1 AND l.is_published = 1`
+         LEFT JOIN courses c ON c.id = m.course_id
+         WHERE l.id = ? AND m.is_published = 1 AND l.is_published = 1 AND (c.id IS NULL OR c.is_published = 1)`
       )
-      .get(lessonId) as { id: number; duration_seconds: number } | undefined;
+      .get(lessonId) as { id: number; duration_seconds: number; course_id: number | null } | undefined;
 
     if (!lesson) {
       res.status(404).json({ error: 'Lesson not found.' });
       return;
+    }
+
+    if (lesson.course_id) {
+      const enrolled = db
+        .prepare('SELECT 1 FROM student_courses WHERE student_id = ? AND course_id = ?')
+        .get(studentId, lesson.course_id);
+      if (!enrolled) {
+        res.status(403).json({ error: 'You do not have access to this course.' });
+        return;
+      }
     }
 
     const rawCurrentTime = Number(req.body?.currentTimeSeconds);
@@ -1022,6 +1038,7 @@ app.patch('/api/admin/students/:id/status', requireAdmin, (req: AuthenticatedReq
   const approvalStatus = req.body?.approvalStatus;
   const planTier = req.body?.planTier;
   const isActive = req.body?.isActive;
+  const courseIds = req.body?.courseIds;
 
   const existing = db.prepare('SELECT id FROM students WHERE id = ?').get(id) as { id: number } | undefined;
   if (!existing) {
@@ -1047,7 +1064,33 @@ app.patch('/api/admin/students/:id/status', requireAdmin, (req: AuthenticatedReq
     }
   }
 
-  res.json({ student: getAdminStudentDetail(id) });
+  if (Array.isArray(courseIds)) {
+    setStudentCourses(id, courseIds);
+  }
+
+  checkpointDatabase();
+  res.json({ student: getAdminStudentDetail(id), courses: getAdminCourses() });
+});
+
+app.put('/api/admin/students/:id/courses', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid student ID.' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM students WHERE id = ?').get(id) as { id: number } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+  if (!Array.isArray(req.body?.courseIds)) {
+    res.status(400).json({ error: 'Please provide a valid list of course IDs.' });
+    return;
+  }
+
+  setStudentCourses(id, req.body.courseIds);
+  checkpointDatabase();
+  res.json({ student: getAdminStudentDetail(id), courses: getAdminCourses() });
 });
 
 app.post('/api/admin/students/:id/reset-password', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -1076,6 +1119,7 @@ app.post('/api/admin/students/:id/reset-password', requireAdmin, (req: Authentic
     id
   );
   db.prepare("DELETE FROM sessions WHERE user_type = 'student' AND user_id = ?").run(id);
+  checkpointDatabase();
 
   res.json({ message: 'Student password reset successfully. All previous sessions have been signed out.' });
 });
@@ -1092,6 +1136,7 @@ app.delete('/api/admin/students/:id', requireAdmin, (req: AuthenticatedRequest, 
     res.status(404).json({ error: 'Student not found.' });
     return;
   }
+  checkpointDatabase();
   res.json({ ok: true });
 });
 
@@ -1137,6 +1182,7 @@ app.post('/api/admin/notices', requireAdmin, (req: AuthenticatedRequest, res: Re
   db.prepare(
     'INSERT INTO notices (title, message, is_important, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
   ).run(title, message, isImportant ? 1 : 0, now, now);
+  checkpointDatabase();
 
   res.status(201).json({ notices: getAllNoticesAdmin(), message: 'Notice published to all students.' });
 });
@@ -1176,6 +1222,7 @@ app.put('/api/admin/notices/:id', requireAdmin, (req: AuthenticatedRequest, res:
     new Date().toISOString(),
     id
   );
+  checkpointDatabase();
 
   res.json({ notices: getAllNoticesAdmin(), message: 'Notice updated.' });
 });
@@ -1191,6 +1238,7 @@ app.delete('/api/admin/notices/:id', requireAdmin, (req: AuthenticatedRequest, r
     res.status(404).json({ error: 'Notice not found.' });
     return;
   }
+  checkpointDatabase();
   res.json({ notices: getAllNoticesAdmin(), message: 'Notice deleted.' });
 });
 
@@ -1252,6 +1300,7 @@ app.post('/api/admin/quick-links', requireAdmin, (req: AuthenticatedRequest, res
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(title, description, url, imageUrl, badge, sortOrder, isPublished ? 1 : 0, now, now);
 
+  checkpointDatabase();
   res.status(201).json({ links: getAllQuickLinksAdmin(), message: 'Quick link added.' });
 });
 
@@ -1320,6 +1369,7 @@ app.put('/api/admin/quick-links/:id', requireAdmin, (req: AuthenticatedRequest, 
      WHERE id = ?`
   ).run(title, description, url, imageUrl, badge, sortOrder, isPublished, new Date().toISOString(), id);
 
+  checkpointDatabase();
   res.json({ links: getAllQuickLinksAdmin(), message: 'Quick link updated.' });
 });
 
@@ -1334,12 +1384,142 @@ app.delete('/api/admin/quick-links/:id', requireAdmin, (req: AuthenticatedReques
     res.status(404).json({ error: 'Quick link not found.' });
     return;
   }
+  checkpointDatabase();
   res.json({ links: getAllQuickLinksAdmin(), message: 'Quick link deleted.' });
 });
 
-// Course Management — Modules & Lessons
-app.get('/api/admin/course', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
-  res.json({ modules: getAdminModules() });
+// Course Management — Courses, Modules & Lessons
+app.get('/api/admin/courses', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ courses: getAdminCourses(), modules: getAdminModules() });
+});
+
+app.post('/api/admin/courses', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+  const badge = typeof req.body?.badge === 'string' ? req.body.badge.trim().slice(0, 40) : '';
+  const thumbnailUrl = typeof req.body?.thumbnailUrl === 'string' ? req.body.thumbnailUrl.trim() : '';
+  const isPublished = req.body?.isPublished !== false;
+
+  if (title.length < 2 || title.length > 180) {
+    res.status(400).json({ error: 'Course title must be 2 to 180 characters.' });
+    return;
+  }
+  if (thumbnailUrl && !isSafeMediaUrl(thumbnailUrl)) {
+    res.status(400).json({ error: 'Course cover URL must be an uploaded image or valid http(s) URL.' });
+    return;
+  }
+
+  const maxOrderRow = db.prepare('SELECT MAX(sort_order) AS max_order FROM courses').get() as {
+    max_order: number | null;
+  };
+  const sortOrder =
+    Number.isInteger(Number(req.body?.sortOrder)) && Number(req.body?.sortOrder) > 0
+      ? Number(req.body.sortOrder)
+      : (maxOrderRow.max_order ?? 0) + 1;
+
+  const now = new Date().toISOString();
+  const result = db
+    .prepare(
+      `INSERT INTO courses (title, description, thumbnail_url, badge, sort_order, is_published, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(title, description.slice(0, 1200), thumbnailUrl, badge, sortOrder, isPublished ? 1 : 0, now, now);
+
+  checkpointDatabase();
+  res.status(201).json({
+    id: Number(result.lastInsertRowid),
+    courses: getAdminCourses(),
+    modules: getAdminModules(),
+  });
+});
+
+app.put('/api/admin/courses/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid course ID.' });
+    return;
+  }
+  const existing = db
+    .prepare(
+      'SELECT id, title, description, thumbnail_url, badge, sort_order, is_published FROM courses WHERE id = ?'
+    )
+    .get(id) as
+    | {
+        id: number;
+        title: string;
+        description: string;
+        thumbnail_url: string;
+        badge: string;
+        sort_order: number;
+        is_published: number;
+      }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Course not found.' });
+    return;
+  }
+
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : existing.title;
+  const description =
+    typeof req.body?.description === 'string' ? req.body.description.trim() : existing.description;
+  const badge =
+    typeof req.body?.badge === 'string' ? req.body.badge.trim().slice(0, 40) : existing.badge;
+  const thumbnailUrl =
+    typeof req.body?.thumbnailUrl === 'string' ? req.body.thumbnailUrl.trim() : existing.thumbnail_url;
+  const sortOrder =
+    req.body?.sortOrder !== undefined && Number.isInteger(Number(req.body.sortOrder))
+      ? Math.max(1, Number(req.body.sortOrder))
+      : existing.sort_order;
+  const isPublished =
+    typeof req.body?.isPublished === 'boolean' ? (req.body.isPublished ? 1 : 0) : existing.is_published;
+
+  if (title.length < 2 || title.length > 180) {
+    res.status(400).json({ error: 'Course title must be 2 to 180 characters.' });
+    return;
+  }
+  if (thumbnailUrl && !isSafeMediaUrl(thumbnailUrl)) {
+    res.status(400).json({ error: 'Course cover URL must be an uploaded image or valid http(s) URL.' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE courses
+     SET title = ?, description = ?, thumbnail_url = ?, badge = ?, sort_order = ?, is_published = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(title, description.slice(0, 1200), thumbnailUrl, badge, sortOrder, isPublished, new Date().toISOString(), id);
+
+  checkpointDatabase();
+  res.json({ courses: getAdminCourses(), modules: getAdminModules() });
+});
+
+app.delete('/api/admin/courses/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid course ID.' });
+    return;
+  }
+  const existing = db.prepare('SELECT id FROM courses WHERE id = ?').get(id) as { id: number } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Course not found.' });
+    return;
+  }
+  db.exec('BEGIN TRANSACTION;');
+  try {
+    db.prepare('DELETE FROM modules WHERE course_id = ?').run(id);
+    db.prepare('DELETE FROM student_courses WHERE course_id = ?').run(id);
+    db.prepare('DELETE FROM courses WHERE id = ?').run(id);
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+  checkpointDatabase();
+  res.json({ courses: getAdminCourses(), modules: getAdminModules() });
+});
+
+app.get('/api/admin/course', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const courseId = req.query.courseId ? parsePositiveInt(req.query.courseId) ?? undefined : undefined;
+  res.json({ courses: getAdminCourses(), modules: getAdminModules(courseId) });
 });
 
 app.post('/api/admin/modules', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -1352,9 +1532,29 @@ app.post('/api/admin/modules', requireAdmin, (req: AuthenticatedRequest, res: Re
     return;
   }
 
-  const maxOrderRow = db.prepare('SELECT MAX(sort_order) AS max_order FROM modules').get() as {
-    max_order: number | null;
-  };
+  let courseId = req.body?.courseId !== undefined ? parsePositiveInt(req.body.courseId) : null;
+  if (!courseId) {
+    const firstCourse = db
+      .prepare('SELECT id FROM courses ORDER BY sort_order ASC, id ASC LIMIT 1')
+      .get() as { id: number } | undefined;
+    courseId = firstCourse?.id ?? null;
+  } else {
+    const courseExists = db.prepare('SELECT id FROM courses WHERE id = ?').get(courseId) as
+      | { id: number }
+      | undefined;
+    if (!courseExists) {
+      res.status(404).json({ error: 'Selected course not found.' });
+      return;
+    }
+  }
+
+  const maxOrderRow = courseId
+    ? (db.prepare('SELECT MAX(sort_order) AS max_order FROM modules WHERE course_id = ?').get(courseId) as {
+        max_order: number | null;
+      })
+    : (db.prepare('SELECT MAX(sort_order) AS max_order FROM modules').get() as {
+        max_order: number | null;
+      });
   const sortOrder = Number.isInteger(Number(req.body?.sortOrder)) && Number(req.body?.sortOrder) > 0
     ? Number(req.body.sortOrder)
     : (maxOrderRow.max_order ?? 0) + 1;
@@ -1362,11 +1562,16 @@ app.post('/api/admin/modules', requireAdmin, (req: AuthenticatedRequest, res: Re
   const now = new Date().toISOString();
   const result = db
     .prepare(
-      'INSERT INTO modules (title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
+      'INSERT INTO modules (course_id, title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
     )
-    .run(title, description.slice(0, 800), sortOrder, isPublished ? 1 : 0, now, now);
+    .run(courseId, title, description.slice(0, 800), sortOrder, isPublished ? 1 : 0, now, now);
 
-  res.status(201).json({ id: Number(result.lastInsertRowid), modules: getAdminModules() });
+  checkpointDatabase();
+  res.status(201).json({
+    id: Number(result.lastInsertRowid),
+    courses: getAdminCourses(),
+    modules: getAdminModules(),
+  });
 });
 
 app.put('/api/admin/modules/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -1375,12 +1580,38 @@ app.put('/api/admin/modules/:id', requireAdmin, (req: AuthenticatedRequest, res:
     res.status(400).json({ error: 'Invalid module ID.' });
     return;
   }
-  const existing = db.prepare('SELECT id, title, description, sort_order, is_published FROM modules WHERE id = ?').get(id) as
-    | { id: number; title: string; description: string; sort_order: number; is_published: number }
+  const existing = db
+    .prepare('SELECT id, course_id, title, description, sort_order, is_published FROM modules WHERE id = ?')
+    .get(id) as
+    | {
+        id: number;
+        course_id: number | null;
+        title: string;
+        description: string;
+        sort_order: number;
+        is_published: number;
+      }
     | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Module not found.' });
     return;
+  }
+
+  let courseId = existing.course_id;
+  if (req.body?.courseId !== undefined) {
+    const parsedCourseId = parsePositiveInt(req.body.courseId);
+    if (!parsedCourseId) {
+      res.status(400).json({ error: 'Invalid course ID.' });
+      return;
+    }
+    const courseExists = db.prepare('SELECT id FROM courses WHERE id = ?').get(parsedCourseId) as
+      | { id: number }
+      | undefined;
+    if (!courseExists) {
+      res.status(404).json({ error: 'Selected course not found.' });
+      return;
+    }
+    courseId = parsedCourseId;
   }
 
   const title = typeof req.body?.title === 'string' ? req.body.title.trim() : existing.title;
@@ -1398,10 +1629,11 @@ app.put('/api/admin/modules/:id', requireAdmin, (req: AuthenticatedRequest, res:
   }
 
   db.prepare(
-    'UPDATE modules SET title = ?, description = ?, sort_order = ?, is_published = ?, updated_at = ? WHERE id = ?'
-  ).run(title, description.slice(0, 800), sortOrder, isPublished, new Date().toISOString(), id);
+    'UPDATE modules SET course_id = ?, title = ?, description = ?, sort_order = ?, is_published = ?, updated_at = ? WHERE id = ?'
+  ).run(courseId, title, description.slice(0, 800), sortOrder, isPublished, new Date().toISOString(), id);
 
-  res.json({ modules: getAdminModules() });
+  checkpointDatabase();
+  res.json({ courses: getAdminCourses(), modules: getAdminModules() });
 });
 
 app.delete('/api/admin/modules/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -1415,7 +1647,8 @@ app.delete('/api/admin/modules/:id', requireAdmin, (req: AuthenticatedRequest, r
     res.status(404).json({ error: 'Module not found.' });
     return;
   }
-  res.json({ modules: getAdminModules() });
+  checkpointDatabase();
+  res.json({ courses: getAdminCourses(), modules: getAdminModules() });
 });
 
 app.post('/api/admin/lessons', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -1488,7 +1721,12 @@ app.post('/api/admin/lessons', requireAdmin, (req: AuthenticatedRequest, res: Re
       now
     );
 
-  res.status(201).json({ id: Number(result.lastInsertRowid), modules: getAdminModules() });
+  checkpointDatabase();
+  res.status(201).json({
+    id: Number(result.lastInsertRowid),
+    courses: getAdminCourses(),
+    modules: getAdminModules(),
+  });
 });
 
 app.put('/api/admin/lessons/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -1576,7 +1814,8 @@ app.put('/api/admin/lessons/:id', requireAdmin, (req: AuthenticatedRequest, res:
     id
   );
 
-  res.json({ modules: getAdminModules() });
+  checkpointDatabase();
+  res.json({ courses: getAdminCourses(), modules: getAdminModules() });
 });
 
 app.post('/api/admin/lessons/reorder', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -1610,7 +1849,8 @@ app.post('/api/admin/lessons/reorder', requireAdmin, (req: AuthenticatedRequest,
     siblings.forEach((s, i) => upd.run(i + 1, now, s.id));
   }
 
-  res.json({ modules: getAdminModules() });
+  checkpointDatabase();
+  res.json({ courses: getAdminCourses(), modules: getAdminModules() });
 });
 
 app.delete('/api/admin/lessons/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -1624,7 +1864,8 @@ app.delete('/api/admin/lessons/:id', requireAdmin, (req: AuthenticatedRequest, r
     res.status(404).json({ error: 'Lesson not found.' });
     return;
   }
-  res.json({ modules: getAdminModules() });
+  checkpointDatabase();
+  res.json({ courses: getAdminCourses(), modules: getAdminModules() });
 });
 
 app.post('/api/admin/upload-thumbnail', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -1699,6 +1940,7 @@ app.put('/api/admin/settings/academy', requireAdmin, (req: AuthenticatedRequest,
     }
   }
 
+  checkpointDatabase();
   res.json({ academy: getAcademySettings(), message: 'Academy information updated successfully.' });
 });
 
@@ -1739,6 +1981,7 @@ app.post('/api/admin/settings/password', requireAdmin, (req: AuthenticatedReques
     );
   }
 
+  checkpointDatabase();
   res.json({
     admin: { id: admin.id, adminId: finalAdminId, updatedAt: now },
     message: 'Admin account credentials updated securely.',
@@ -1824,6 +2067,8 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const imagesDir = path.resolve(process.cwd(), 'src', 'assets', 'images');
+    app.use('/src/assets/images', express.static(imagesDir, { fallthrough: true }));
     app.use(express.static(distDir));
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));
