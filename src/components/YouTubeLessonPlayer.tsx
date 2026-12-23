@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import type { LessonProgressView, StudentLesson } from '../shared/types';
 import { formatDuration } from '../lib/api';
-import { saveLessonProgress } from '../lib/firestoreStore';
+import { saveLessonProgress } from '../lib/serverStore';
 import { BullLoader } from './BrandUI';
 
 interface YTPlayerInstance {
@@ -255,14 +255,14 @@ const DrivePreviewFrame = React.memo(function DrivePreviewFrame({
 });
 
 interface YouTubeLessonPlayerProps {
-  studentUid: string;
   lesson: StudentLesson;
-  onProgressSaved: (lessonId: string, progress: LessonProgressView) => void;
+  studentUid: string;
+  onProgressSaved?: (progress: LessonProgressView) => void;
 }
 
 export function YouTubeLessonPlayer({
-  studentUid,
   lesson,
+  studentUid,
   onProgressSaved,
 }: YouTubeLessonPlayerProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -277,8 +277,8 @@ export function YouTubeLessonPlayer({
   const isPlayingRef = useRef<boolean>(false);
   const syncingRef = useRef<boolean>(false);
   const lessonIdRef = useRef<string>(lesson.id);
-  const courseIdRef = useRef<string>(lesson.courseId || 'course_1');
-  const moduleIdRef = useRef<string>(lesson.moduleId);
+  const courseIdRef = useRef<string>(lesson.courseId || '');
+  const moduleIdRef = useRef<string>(lesson.moduleId || '');
   const studentUidRef = useRef<string>(studentUid);
   const onProgressSavedRef = useRef(onProgressSaved);
 
@@ -394,8 +394,8 @@ export function YouTubeLessonPlayer({
   }, [isPseudoFullscreen]);
 
   lessonIdRef.current = lesson.id;
-  courseIdRef.current = lesson.courseId || 'course_1';
-  moduleIdRef.current = lesson.moduleId;
+  courseIdRef.current = lesson.courseId || '';
+  moduleIdRef.current = lesson.moduleId || '';
   studentUidRef.current = studentUid;
   onProgressSavedRef.current = onProgressSaved;
 
@@ -418,24 +418,19 @@ export function YouTubeLessonPlayer({
       if (document.visibilityState !== 'visible' && !keepalive) return;
       const prev = lastSyncedTimeRef.current;
       const next = dur > 0 ? Math.min(dur, elapsed) : elapsed;
-      const delta = Math.max(0, Math.min(60, next - prev));
       lastSyncedTimeRef.current = next;
       lastSampleTimeRef.current = next;
-      if (!studentUidRef.current) return;
-      void saveLessonProgress(studentUidRef.current, {
+      void saveLessonProgress({
         lessonId: lessonIdRef.current,
-        courseId: courseIdRef.current,
-        moduleId: moduleIdRef.current,
-        currentPositionSeconds: next,
+        currentTimeSeconds: next,
+        previousTimeSeconds: prev,
         durationSeconds: dur,
-        watchedDeltaSeconds: delta,
-        markCompleted: false,
+        event,
       })
         .then((saved) => {
-          onProgressSavedRef.current(lessonIdRef.current, saved);
+          onProgressSavedRef.current?.(saved);
         })
         .catch(() => {});
-      void event;
     };
 
     const tickTimer = window.setInterval(() => {
@@ -456,9 +451,9 @@ export function YouTubeLessonPlayer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isGoogleDrive, lesson.id, googleDriveId]);
 
-  const syncYouTubeProgress = async (event: 'tick' | 'pause' | 'ended', _keepalive = false) => {
+  const syncYouTubeProgress = async (event: 'tick' | 'pause' | 'ended', keepalive = false) => {
     const player = playerRef.current;
-    if (!player || !studentUidRef.current) return;
+    if (!player) return;
 
     let current = lastSampleTimeRef.current;
     let duration = knownDurationRef.current;
@@ -475,25 +470,22 @@ export function YouTubeLessonPlayer({
     }
 
     const prev = lastSyncedTimeRef.current;
-    const delta = Math.max(0, Math.min(60, current - prev));
     lastSampleTimeRef.current = current;
     lastSyncedTimeRef.current = current;
 
-    if (syncingRef.current && event !== 'ended' && event !== 'pause') return;
+    if (!keepalive && syncingRef.current) return;
     syncingRef.current = true;
     try {
-      const saved = await saveLessonProgress(studentUidRef.current, {
+      const saved = await saveLessonProgress({
         lessonId: lessonIdRef.current,
-        courseId: courseIdRef.current,
-        moduleId: moduleIdRef.current,
-        currentPositionSeconds: current,
+        currentTimeSeconds: current,
+        previousTimeSeconds: prev,
         durationSeconds: duration,
-        watchedDeltaSeconds: delta,
-        markCompleted: event === 'ended',
+        event,
       });
-      onProgressSavedRef.current(lessonIdRef.current, saved);
+      onProgressSavedRef.current?.(saved);
     } catch {
-      // Silent background save
+      // Silent background sync
     } finally {
       syncingRef.current = false;
     }
@@ -616,7 +608,7 @@ export function YouTubeLessonPlayer({
                       setInitialSettling(false);
                       setHasStarted(false);
                     }
-                  }, 2800);
+                  }, 5500);
                 }
               } catch {
                 setWaitingForReady(false);
@@ -836,21 +828,13 @@ export function YouTubeLessonPlayer({
       window.removeEventListener('pagehide', handlePageHide);
 
       if (playerRef.current) {
-        const delta = Math.max(
-          0,
-          Math.min(60, lastSampleTimeRef.current - lastSyncedTimeRef.current)
-        );
-        if (studentUidRef.current) {
-          void saveLessonProgress(studentUidRef.current, {
-            lessonId: lessonIdRef.current,
-            courseId: courseIdRef.current,
-            moduleId: moduleIdRef.current,
-            currentPositionSeconds: lastSampleTimeRef.current,
-            durationSeconds: knownDurationRef.current,
-            watchedDeltaSeconds: delta,
-            markCompleted: false,
-          }).catch(() => {});
-        }
+        void saveLessonProgress({
+          lessonId: lessonIdRef.current,
+          currentTimeSeconds: lastSampleTimeRef.current,
+          previousTimeSeconds: lastSyncedTimeRef.current,
+          durationSeconds: knownDurationRef.current,
+          event: 'pause',
+        }).catch(() => {});
         try {
           playerRef.current.destroy();
         } catch {

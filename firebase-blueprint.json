@@ -2,130 +2,157 @@
   "entities": {
     "AdminUser": {
       "title": "AdminUser",
-      "description": "Authorized academy administrator role document keyed by Firebase Auth UID.",
+      "description": "Authorized academy administrator record controlling RBAC access.",
       "type": "object",
       "properties": {
-        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 5,
+          "maxLength": 160
+        },
+        "adminId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
       },
-      "required": ["uid", "email", "createdAt"]
+      "required": ["uid", "email", "adminId", "createdAt", "updatedAt"]
     },
     "AcademySettings": {
       "title": "AcademySettings",
-      "description": "Global academy branding, support contact, and student announcement.",
+      "description": "Academy metadata and support contact configuration.",
       "type": "object",
       "properties": {
-        "academyName": { "type": "string", "minLength": 2, "maxLength": 120 },
-        "courseName": { "type": "string", "minLength": 2, "maxLength": 180 },
-        "tagline": { "type": "string", "maxLength": 240 },
+        "academyName": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "courseName": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "tagline": { "type": "string", "maxLength": 300 },
         "supportEmail": { "type": "string", "maxLength": 160 },
         "supportPhone": { "type": "string", "maxLength": 30 },
-        "courseOverview": { "type": "string", "maxLength": 1200 },
-        "announcement": { "type": "string", "maxLength": 600 },
+        "courseOverview": { "type": "string", "maxLength": 2000 },
+        "announcement": { "type": "string", "maxLength": 1000 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["academyName", "courseName", "tagline", "supportEmail", "supportPhone", "courseOverview", "announcement", "updatedAt"]
+      "required": [
+        "academyName",
+        "courseName",
+        "tagline",
+        "supportEmail",
+        "supportPhone",
+        "courseOverview",
+        "announcement",
+        "updatedAt"
+      ]
     },
     "MigrationSentinel": {
       "title": "MigrationSentinel",
-      "description": "One-time cloud seed marker ensuring initial academy content is created only once.",
+      "description": "Idempotent one-time data seed sentinel preventing repeated imports.",
       "type": "object",
       "properties": {
-        "seededV1": { "type": "boolean" },
-        "seededAt": { "type": "string", "format": "date-time" },
-        "seededBy": { "type": "string", "maxLength": 160 }
+        "seedVersion": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["seededV1", "seededAt", "seededBy"]
+      "required": ["seedVersion", "completedAt", "updatedAt"]
     },
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Student account record keyed by Firebase Auth UID with approval, plan tier, and assigned course IDs.",
+      "description": "Private student account profile containing PII isolated per owner.",
       "type": "object",
       "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
-        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
-        "mobile": { "type": "string", "minLength": 7, "maxLength": 20, "pattern": "^[0-9+\\-\\s()]{7,20}$" },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 160 },
+        "mobile": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 24,
+          "pattern": "^[0-9+\\-\\s()]{7,24}$"
+        },
         "approvalStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "planTier": { "type": "string", "enum": ["basic", "premium"] },
         "isActive": { "type": "boolean" },
+        "assignedCourseIds": { "type": "array" },
         "termsAccepted": { "type": "boolean" },
-        "termsAcceptedAt": { "type": ["string", "null"], "format": "date-time" },
-        "assignedCourseIds": { "type": "array", "maxItems": 50, "items": { "type": "string" } },
+        "termsAcceptedAt": { "type": "string", "maxLength": 64 },
+        "lastLoginAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" },
-        "lastLoginAt": { "type": "string", "format": "date-time" }
-      },
-      "required": [
-        "ownerId", "name", "email", "mobile", "approvalStatus", "planTier",
-        "isActive", "termsAccepted", "termsAcceptedAt", "assignedCourseIds",
-        "createdAt", "updatedAt", "lastLoginAt"
-      ]
-    },
-    "LessonProgress": {
-      "title": "LessonProgress",
-      "description": "Per-student lesson watch progress synced across all devices.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "lessonId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "moduleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "lastPositionSeconds": { "type": "number", "minimum": 0, "maximum": 36000 },
-        "maxWatchedSeconds": { "type": "number", "minimum": 0, "maximum": 36000 },
-        "watchedSecondsTotal": { "type": "number", "minimum": 0, "maximum": 360000 },
-        "videoDurationSeconds": { "type": "number", "minimum": 0, "maximum": 36000 },
-        "watchedPercentage": { "type": "number", "minimum": 0, "maximum": 100 },
-        "isCompleted": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "ownerId", "lessonId", "courseId", "moduleId",
-        "lastPositionSeconds", "maxWatchedSeconds", "watchedSecondsTotal",
-        "videoDurationSeconds", "watchedPercentage", "isCompleted", "updatedAt"
+        "ownerId",
+        "name",
+        "email",
+        "mobile",
+        "approvalStatus",
+        "planTier",
+        "isActive",
+        "assignedCourseIds",
+        "termsAccepted",
+        "termsAcceptedAt",
+        "lastLoginAt",
+        "createdAt",
+        "updatedAt"
       ]
-    },
-    "NoticeReadMeta": {
-      "title": "NoticeReadMeta",
-      "description": "Tracks when the student last opened the Notices tab.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "lastReadAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "lastReadAt"]
     },
     "Course": {
       "title": "Course",
-      "description": "Course catalog record containing modules and video lessons.",
+      "description": "Top-level course catalog entry managed by academy administrators.",
       "type": "object",
       "properties": {
-        "title": { "type": "string", "minLength": 2, "maxLength": 180 },
-        "description": { "type": "string", "maxLength": 1200 },
-        "thumbnailUrl": { "type": "string", "maxLength": 500 },
-        "badge": { "type": "string", "maxLength": 40 },
-        "sortOrder": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "title": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 1500 },
+        "thumbnailUrl": { "type": "string", "maxLength": 600 },
+        "badge": { "type": "string", "maxLength": 60 },
+        "sortOrder": { "type": "number" },
         "isPublished": { "type": "boolean" },
-        "totalModules": { "type": "number", "minimum": 0, "maximum": 500 },
-        "totalLessons": { "type": "number", "minimum": 0, "maximum": 5000 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "title", "description", "thumbnailUrl", "badge", "sortOrder",
-        "isPublished", "totalModules", "totalLessons", "createdAt", "updatedAt"
+        "title",
+        "description",
+        "thumbnailUrl",
+        "badge",
+        "sortOrder",
+        "isPublished",
+        "createdAt",
+        "updatedAt"
       ]
     },
     "CourseModule": {
       "title": "CourseModule",
-      "description": "Module belonging to a specific course.",
+      "description": "Training module belonging to a course managed by academy admins.",
       "type": "object",
       "properties": {
-        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "title": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "courseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": { "type": "string", "minLength": 2, "maxLength": 200 },
         "description": { "type": "string", "maxLength": 1000 },
-        "sortOrder": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "sortOrder": { "type": "number" },
         "isPublished": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -134,69 +161,238 @@
     },
     "Lesson": {
       "title": "Lesson",
-      "description": "Individual video lesson within a course module.",
+      "description": "Individual video lesson record belonging to a course module.",
       "type": "object",
       "properties": {
-        "courseId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "moduleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "moduleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "courseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": { "type": "string", "minLength": 2, "maxLength": 200 },
         "description": { "type": "string", "maxLength": 1500 },
-        "youtubeUrl": { "type": "string", "minLength": 5, "maxLength": 600 },
-        "youtubeVideoId": { "type": "string", "minLength": 3, "maxLength": 64 },
-        "thumbnailUrl": { "type": "string", "maxLength": 500 },
-        "durationSeconds": { "type": "number", "minimum": 0, "maximum": 36000 },
-        "sortOrder": { "type": "number", "minimum": 0, "maximum": 10000 },
+        "youtubeUrl": { "type": "string", "minLength": 5, "maxLength": 500 },
+        "youtubeVideoId": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "thumbnailUrl": { "type": "string", "maxLength": 600 },
+        "durationSeconds": { "type": "number" },
+        "sortOrder": { "type": "number" },
         "isPublished": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "courseId", "moduleId", "title", "description", "youtubeUrl", "youtubeVideoId",
-        "thumbnailUrl", "durationSeconds", "sortOrder", "isPublished", "createdAt", "updatedAt"
+        "moduleId",
+        "courseId",
+        "title",
+        "description",
+        "youtubeUrl",
+        "youtubeVideoId",
+        "thumbnailUrl",
+        "durationSeconds",
+        "sortOrder",
+        "isPublished",
+        "createdAt",
+        "updatedAt"
       ]
     },
-    "QuickLink": {
-      "title": "QuickLink",
-      "description": "External broker, tool, or community card shown in Quick Links.",
+    "LessonProgress": {
+      "title": "LessonProgress",
+      "description": "Per-student lesson playback progress synced across devices.",
       "type": "object",
       "properties": {
-        "title": { "type": "string", "minLength": 2, "maxLength": 140 },
-        "description": { "type": "string", "maxLength": 500 },
-        "url": { "type": "string", "minLength": 5, "maxLength": 600 },
-        "imageUrl": { "type": "string", "maxLength": 500 },
-        "badge": { "type": "string", "maxLength": 40 },
-        "sortOrder": { "type": "number", "minimum": 0, "maximum": 10000 },
-        "isPublished": { "type": "boolean" },
-        "createdAt": { "type": "string", "format": "date-time" },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "lessonId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "courseId": { "type": "string", "maxLength": 128 },
+        "moduleId": { "type": "string", "maxLength": 128 },
+        "lastPositionSeconds": { "type": "number" },
+        "maxWatchedSeconds": { "type": "number" },
+        "watchedSecondsTotal": { "type": "number" },
+        "videoDurationSeconds": { "type": "number" },
+        "watchedPercentage": { "type": "number" },
+        "isCompleted": { "type": "boolean" },
+        "lastWatchedAt": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["title", "description", "url", "imageUrl", "badge", "sortOrder", "isPublished", "createdAt", "updatedAt"]
+      "required": [
+        "ownerId",
+        "lessonId",
+        "courseId",
+        "moduleId",
+        "lastPositionSeconds",
+        "maxWatchedSeconds",
+        "watchedSecondsTotal",
+        "videoDurationSeconds",
+        "watchedPercentage",
+        "isCompleted",
+        "lastWatchedAt",
+        "updatedAt"
+      ]
     },
-    "Notice": {
-      "title": "Notice",
-      "description": "Academy announcement visible to signed-in students.",
+    "NoticeRead": {
+      "title": "NoticeRead",
+      "description": "Tracks read notices per student.",
       "type": "object",
       "properties": {
-        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
-        "message": { "type": "string", "minLength": 2, "maxLength": 2000 },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "noticeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "readAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "noticeId", "readAt"]
+    },
+    "AcademyNotice": {
+      "title": "AcademyNotice",
+      "description": "Announcement published by academy administrators for students.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "message": { "type": "string", "minLength": 2, "maxLength": 2500 },
         "isImportant": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["title", "message", "isImportant", "createdAt", "updatedAt"]
+    },
+    "QuickLink": {
+      "title": "QuickLink",
+      "description": "Broker, tool, and community quick link card managed by admins.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 500 },
+        "url": { "type": "string", "minLength": 5, "maxLength": 600 },
+        "imageUrl": { "type": "string", "maxLength": 600 },
+        "badge": { "type": "string", "maxLength": 60 },
+        "sortOrder": { "type": "number" },
+        "isPublished": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title",
+        "description",
+        "url",
+        "imageUrl",
+        "badge",
+        "sortOrder",
+        "isPublished",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Issue ticket submitted by a student with administrator reply and resolution status.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "studentName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "studentEmail": { "type": "string", "format": "email", "minLength": 5, "maxLength": 160 },
+        "studentMobile": { "type": "string", "maxLength": 24 },
+        "subject": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "reason": { "type": "string", "minLength": 3, "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["open", "replied", "resolved"] },
+        "adminReply": { "type": "string", "maxLength": 2500 },
+        "repliedAt": { "type": "string", "maxLength": 64 },
+        "studentHasUnreadReply": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId",
+        "studentName",
+        "studentEmail",
+        "studentMobile",
+        "subject",
+        "reason",
+        "status",
+        "adminReply",
+        "repliedAt",
+        "studentHasUnreadReply",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
-    "/admins/{adminUid}": { "schema": "#/entities/AdminUser", "description": "Admin role documents" },
-    "/settings/academy": { "schema": "#/entities/AcademySettings", "description": "Academy branding and support settings" },
-    "/settings/migrations": { "schema": "#/entities/MigrationSentinel", "description": "One-time initial seed sentinel" },
-    "/users/{userId}": { "schema": "#/entities/UserProfile", "description": "Private student profiles" },
-    "/users/{userId}/progress/{lessonId}": { "schema": "#/entities/LessonProgress", "description": "Cross-device lesson progress" },
-    "/users/{userId}/meta/{docId}": { "schema": "#/entities/NoticeReadMeta", "description": "Student notice read marker" },
-    "/courses/{courseId}": { "schema": "#/entities/Course", "description": "Course catalog entries" },
-    "/courses/{courseId}/modules/{moduleId}": { "schema": "#/entities/CourseModule", "description": "Modules inside a course" },
-    "/courses/{courseId}/modules/{moduleId}/lessons/{lessonId}": { "schema": "#/entities/Lesson", "description": "Video lessons inside a module" },
-    "/quickLinks/{linkId}": { "schema": "#/entities/QuickLink", "description": "Student portal quick links" },
-    "/notices/{noticeId}": { "schema": "#/entities/Notice", "description": "Academy notices" }
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Role lookup table granting admin permissions only to verified administrators."
+    },
+    "/settings/academy": {
+      "schema": { "$ref": "#/entities/AcademySettings" },
+      "description": "Global academy metadata and support contact settings."
+    },
+    "/settings/migrations": {
+      "schema": { "$ref": "#/entities/MigrationSentinel" },
+      "description": "Idempotent one-time migration marker."
+    },
+    "/courses/{courseId}": {
+      "schema": { "$ref": "#/entities/Course" },
+      "description": "Multi-course catalog managed exclusively by academy administrators."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private student profiles isolated to the owner and verified admins."
+    },
+    "/users/{userId}/progress/{lessonId}": {
+      "schema": { "$ref": "#/entities/LessonProgress" },
+      "description": "Per-student lesson progress records strictly owned by userId."
+    },
+    "/users/{userId}/noticeReads/{noticeId}": {
+      "schema": { "$ref": "#/entities/NoticeRead" },
+      "description": "Tracks read notices per student."
+    },
+    "/modules/{moduleId}": {
+      "schema": { "$ref": "#/entities/CourseModule" },
+      "description": "Course modules managed exclusively by academy administrators."
+    },
+    "/modules/{moduleId}/lessons/{lessonId}": {
+      "schema": { "$ref": "#/entities/Lesson" },
+      "description": "Lessons belonging to a module, readable by authorized students and writable only by admins."
+    },
+    "/notices/{noticeId}": {
+      "schema": { "$ref": "#/entities/AcademyNotice" },
+      "description": "Academy notices published by administrators and readable by signed-in verified users."
+    },
+    "/quickLinks/{linkId}": {
+      "schema": { "$ref": "#/entities/QuickLink" },
+      "description": "Quick links managed by administrators and readable by signed-in verified users."
+    },
+    "/tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "Student support tickets isolated to the submitting student and verified administrators."
+    }
   }
 }

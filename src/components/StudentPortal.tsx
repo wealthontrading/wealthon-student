@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -11,6 +11,7 @@ import {
   Crown,
   Headphones,
   LayoutDashboard,
+  LifeBuoy,
   Link2,
   Loader2,
   Lock,
@@ -30,27 +31,33 @@ import type {
   StudentDashboardSummary,
   StudentLesson,
   StudentProfile,
+  SupportTicketItem,
 } from '../shared/types';
 import { formatDate, formatDateTime, formatDuration } from '../lib/api';
 import {
-  changeCurrentUserPassword,
-  fetchQuickLinks,
-  fetchStudentDashboard,
-  fetchStudentNotices,
-  formatAuthError,
-  markAllNoticesRead,
-  subscribeCoursesCatalog,
-  subscribeNotices,
-  subscribeQuickLinks,
-  subscribeStudentProgress,
+  changeStudentPassword,
+  loadFullStudentDashboard,
+  loadQuickLinks,
+  loadStudentNotices,
+  loadStudentTickets,
+  markNoticesRead,
   updateStudentOwnProfile,
-} from '../lib/firestoreStore';
+} from '../lib/serverStore';
 import { AcademyLogo, BullLoader, ProgressBar, SafeThumbnail } from './BrandUI';
 import { YouTubeLessonPlayer } from './YouTubeLessonPlayer';
 import { PWAInstallButton } from './PWAInstallButton';
 import { TradingJournalPage, UpgradeToPremiumPage } from './BasicPlanPages';
+import { StudentTicketsPage } from './StudentTicketsPage';
 
-type StudentTab = 'dashboard' | 'course' | 'quick-links' | 'notices' | 'upgrade' | 'journal' | 'profile';
+type StudentTab =
+  | 'dashboard'
+  | 'course'
+  | 'quick-links'
+  | 'notices'
+  | 'tickets'
+  | 'upgrade'
+  | 'journal'
+  | 'profile';
 
 const PREMIUM_SUPPORT_PHONE = '8547742160';
 const PREMIUM_SUPPORT_WA = 'https://wa.me/918547742160';
@@ -65,7 +72,7 @@ interface StudentPortalProps {
 
 export function StudentPortal({
   initialStudent,
-  isAdminPreview,
+  isAdminPreview = false,
   onSwitchToAdminView,
   onLogout,
   onNotify,
@@ -92,6 +99,10 @@ export function StudentPortal({
   const [loadingQuickLinks, setLoadingQuickLinks] = useState(false);
   const [quickLinksError, setQuickLinksError] = useState<string | null>(null);
 
+  // Support tickets state
+  const [tickets, setTickets] = useState<SupportTicketItem[]>([]);
+  const [loadingTickets, setLoadingTickets] = useState(true);
+
   // Profile state
   const [profileName, setProfileName] = useState(initialStudent.name);
   const [profileMobile, setProfileMobile] = useState(initialStudent.mobile);
@@ -117,15 +128,22 @@ export function StudentPortal({
   const [supportOtherText, setSupportOtherText] = useState('');
   const [supportFormError, setSupportFormError] = useState<string | null>(null);
 
-  const assignedCoursesKey = (initialStudent.assignedCourseIds ?? []).join(',');
+  const dashboardRef = useRef<StudentDashboardSummary | null>(null);
+  dashboardRef.current = dashboard;
+  const tabRef = useRef<StudentTab>(tab);
+  tabRef.current = tab;
+  const selectedCourseIdRef = useRef<string | null>(selectedCourseId);
+  selectedCourseIdRef.current = selectedCourseId;
 
-  const fetchDashboard = useCallback(async () => {
+  const fetchDashboard = useCallback(async (opts?: { silent?: boolean }) => {
+    const isSilent = Boolean(opts?.silent && dashboardRef.current);
     try {
-      setError(null);
-      const data = await fetchStudentDashboard(initialStudent.id, {
-        isAdminPreview,
-      });
+      if (!isSilent) {
+        setError(null);
+      }
+      const data = await loadFullStudentDashboard(isAdminPreview);
       setDashboard(data);
+      setError(null);
       setUnreadNoticeCount(data.unreadNoticeCount ?? 0);
       setProfileName(data.student.name);
       setProfileMobile(data.student.mobile);
@@ -142,201 +160,129 @@ export function StudentPortal({
         return data.modules[0]?.id ?? null;
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load your course dashboard.');
+      // Never wipe out or close an already-open dashboard/video player on a background refresh error
+      if (!dashboardRef.current && !isSilent) {
+        setError(err instanceof Error ? err.message : 'Unable to load your course dashboard.');
+      }
     } finally {
       setLoading(false);
     }
-  }, [initialStudent.id, isAdminPreview]);
+  }, [isAdminPreview]);
 
   useEffect(() => {
     void fetchDashboard();
-  }, [fetchDashboard, assignedCoursesKey]);
+  }, [fetchDashboard]);
 
-  const applyProgressMapToDashboard = useCallback(
-    (progressMap: Map<string, LessonProgressView>) => {
-      setDashboard((prev) => {
-        if (!prev) return prev;
-        let totalLessons = 0;
-        let completedLessons = 0;
-        let totalPctSum = 0;
-
-        const nextCourses = prev.courses.map((course) => {
-          if (!course.isUnlocked) return course;
-          let courseCompleted = 0;
-          let coursePctSum = 0;
-          let courseTotal = 0;
-
-          const nextModules = course.modules.map((mod) => {
-            let modCompleted = 0;
-            let modPctSum = 0;
-            const nextLessons = mod.lessons.map((lesson) => {
-              const incoming = progressMap.get(lesson.id);
-              const progress = incoming
-                ? {
-                    ...lesson.progress,
-                    ...incoming,
-                    videoDurationSeconds:
-                      incoming.videoDurationSeconds > 0
-                        ? incoming.videoDurationSeconds
-                        : lesson.progress.videoDurationSeconds,
-                  }
-                : lesson.progress;
-              if (progress.isCompleted) {
-                modCompleted += 1;
-                courseCompleted += 1;
-                completedLessons += 1;
-              }
-              modPctSum += progress.watchedPercentage;
-              coursePctSum += progress.watchedPercentage;
-              totalPctSum += progress.watchedPercentage;
-              courseTotal += 1;
-              totalLessons += 1;
-              return { ...lesson, progress };
-            });
-
-            return {
-              ...mod,
-              completedLessons: modCompleted,
-              progressPercentage:
-                nextLessons.length > 0
-                  ? Math.round((modPctSum / nextLessons.length) * 10) / 10
-                  : 0,
-              lessons: nextLessons,
-            };
-          });
-
-          return {
-            ...course,
-            completedLessons: courseCompleted,
-            progressPercentage:
-              courseTotal > 0 ? Math.round((coursePctSum / courseTotal) * 10) / 10 : 0,
-            modules: nextModules,
-          };
-        });
-
-        const nextAllModules = nextCourses.flatMap((c) => (c.isUnlocked ? c.modules : []));
-        const overallProgressPercentage =
-          totalLessons > 0 ? Math.round((totalPctSum / totalLessons) * 10) / 10 : 0;
-
-        return {
-          ...prev,
-          courses: nextCourses,
-          modules: nextAllModules,
-          completedLessons,
-          pendingLessons: Math.max(0, totalLessons - completedLessons),
-          overallProgressPercentage,
-          courseCompleted: totalLessons > 0 && completedLessons === totalLessons,
-        };
-      });
-    },
-    []
-  );
-
-  // Sync course catalog, watch progress, notices, and quick links in real time across devices
-  useEffect(() => {
-    const unsubCourses = subscribeCoursesCatalog(() => {
-      void fetchDashboard();
-    });
-    const unsubProgress = subscribeStudentProgress(initialStudent.id, (progressMap) => {
-      applyProgressMapToDashboard(progressMap);
-    });
-    const unsubNotices = subscribeNotices((items) => {
-      setNotices(items);
-    });
-    const unsubQuickLinks = subscribeQuickLinks(false, (links) => {
-      setQuickLinks(links);
-    });
-    return () => {
-      unsubCourses();
-      unsubProgress();
-      unsubNotices();
-      unsubQuickLinks();
-    };
-  }, [initialStudent.id, fetchDashboard, applyProgressMapToDashboard]);
-
-  const handleProgressSaved = useCallback((lessonId: string, progress: LessonProgressView) => {
+  // Patch lesson progress silently in place so the video player never unmounts or refetches the full dashboard every 10s
+  const handleLessonProgressSaved = useCallback((saved: LessonProgressView) => {
     setDashboard((prev) => {
       if (!prev) return prev;
-      let totalLessons = 0;
-      let completedLessons = 0;
-      let totalPctSum = 0;
-
-      const nextCourses = prev.courses.map((course) => {
-        if (!course.isUnlocked) return course;
-        let courseCompleted = 0;
-        let coursePctSum = 0;
-        let courseTotal = 0;
-
-        const nextModules = course.modules.map((mod) => {
-          let modCompleted = 0;
-          let modPctSum = 0;
-          const nextLessons = mod.lessons.map((lesson) => {
-            const p = lesson.id === lessonId ? progress : lesson.progress;
-            if (p.isCompleted) {
-              modCompleted += 1;
-              courseCompleted += 1;
-              completedLessons += 1;
-            }
-            modPctSum += p.watchedPercentage;
-            coursePctSum += p.watchedPercentage;
-            totalPctSum += p.watchedPercentage;
-            courseTotal += 1;
-            totalLessons += 1;
-            return lesson.id === lessonId ? { ...lesson, progress } : lesson;
-          });
+      const updateModules = (mods: typeof prev.modules) =>
+        mods.map((mod) => {
+          if (!mod.lessons.some((l) => l.id === saved.lessonId)) return mod;
+          const nextLessons = mod.lessons.map((l) =>
+            l.id === saved.lessonId
+              ? {
+                  ...l,
+                  durationSeconds:
+                    saved.videoDurationSeconds > 0
+                      ? Math.round(saved.videoDurationSeconds)
+                      : l.durationSeconds,
+                  progress: saved,
+                }
+              : l
+          );
+          const completedCount = nextLessons.filter((l) => l.progress.isCompleted).length;
+          const pctSum = nextLessons.reduce(
+            (sum, l) => sum + (l.progress.isCompleted ? 100 : l.progress.watchedPercentage || 0),
+            0
+          );
           return {
             ...mod,
-            completedLessons: modCompleted,
+            lessons: nextLessons,
+            completedLessons: completedCount,
             progressPercentage:
               nextLessons.length > 0
-                ? Math.round((modPctSum / nextLessons.length) * 10) / 10
+                ? Math.round((pctSum / nextLessons.length) * 10) / 10
                 : 0,
-            lessons: nextLessons,
           };
         });
 
+      const nextCourses = (prev.courses ?? []).map((course) => {
+        const hasLesson = course.modules.some((m) =>
+          m.lessons.some((l) => l.id === saved.lessonId)
+        );
+        if (!hasLesson) return course;
+        const nextMods = updateModules(course.modules);
+        const totalLessons = nextMods.reduce((sum, m) => sum + m.lessons.length, 0);
+        const completedLessons = nextMods.reduce((sum, m) => sum + m.completedLessons, 0);
+        const pctSum = nextMods.reduce(
+          (sum, m) =>
+            sum +
+            m.lessons.reduce(
+              (s, l) => s + (l.progress.isCompleted ? 100 : l.progress.watchedPercentage || 0),
+              0
+            ),
+          0
+        );
         return {
           ...course,
-          completedLessons: courseCompleted,
+          modules: nextMods,
+          totalLessons,
+          completedLessons,
           progressPercentage:
-            courseTotal > 0 ? Math.round((coursePctSum / courseTotal) * 10) / 10 : 0,
-          modules: nextModules,
+            totalLessons > 0 ? Math.round((pctSum / totalLessons) * 10) / 10 : 0,
         };
       });
 
-      const nextAllModules = nextCourses.flatMap((c) => (c.isUnlocked ? c.modules : []));
+      const nextModules = updateModules(prev.modules);
+      const totalLessons = nextModules.reduce((sum, m) => sum + m.lessons.length, 0);
+      const completedLessons = nextModules.reduce((sum, m) => sum + m.completedLessons, 0);
+      const pctSum = nextModules.reduce(
+        (sum, m) =>
+          sum +
+          m.lessons.reduce(
+            (s, l) => s + (l.progress.isCompleted ? 100 : l.progress.watchedPercentage || 0),
+            0
+          ),
+        0
+      );
+      const overallPct =
+        totalLessons > 0 ? Math.round((pctSum / totalLessons) * 10) / 10 : 0;
+
       return {
         ...prev,
         courses: nextCourses,
-        modules: nextAllModules,
+        modules: nextModules,
+        totalLessons,
         completedLessons,
         pendingLessons: Math.max(0, totalLessons - completedLessons),
-        overallProgressPercentage:
-          totalLessons > 0 ? Math.round((totalPctSum / totalLessons) * 10) / 10 : 0,
-        courseCompleted: totalLessons > 0 && completedLessons === totalLessons,
+        overallProgressPercentage: overallPct,
+        courseCompleted: totalLessons > 0 && completedLessons >= totalLessons,
       };
     });
   }, []);
 
   const loadNotices = useCallback(
     async (markRead = false) => {
+      if (isAdminPreview) {
+        setNotices([]);
+        setUnreadNoticeCount(0);
+        return;
+      }
       setLoadingNotices(true);
       try {
-        if (markRead) {
-          await markAllNoticesRead(initialStudent.id);
-        }
-        const data = await fetchStudentNotices(initialStudent.id);
+        const data = markRead ? await markNoticesRead() : await loadStudentNotices();
         setNotices(data.notices);
-        const nextUnread = markRead ? 0 : data.unreadCount;
-        setUnreadNoticeCount(nextUnread);
-        setDashboard((prev) => (prev ? { ...prev, unreadNoticeCount: nextUnread } : prev));
-      } catch {
-        // Non-fatal
+        setUnreadNoticeCount(data.unreadCount);
+        setDashboard((prev) => (prev ? { ...prev, unreadNoticeCount: data.unreadCount } : prev));
+      } catch (err) {
+        onNotify('error', err instanceof Error ? err.message : 'Unable to load notices.');
       } finally {
         setLoadingNotices(false);
       }
     },
-    [initialStudent.id]
+    [isAdminPreview, onNotify]
   );
 
   useEffect(() => {
@@ -345,24 +291,62 @@ export function StudentPortal({
     }
   }, [tab, loadNotices]);
 
-  const loadQuickLinks = useCallback(async () => {
+  const loadQuickLinksList = useCallback(async () => {
     setLoadingQuickLinks(true);
     setQuickLinksError(null);
     try {
-      const links = await fetchQuickLinks(false);
+      const links = await loadQuickLinks(isAdminPreview);
       setQuickLinks(links);
     } catch (err) {
       setQuickLinksError(err instanceof Error ? err.message : 'Unable to load quick links.');
     } finally {
       setLoadingQuickLinks(false);
     }
-  }, []);
+  }, [isAdminPreview]);
 
   useEffect(() => {
     if (tab === 'quick-links') {
-      void loadQuickLinks();
+      void loadQuickLinksList();
     }
-  }, [tab, loadQuickLinks]);
+  }, [tab, loadQuickLinksList]);
+
+  const refreshTickets = useCallback(async () => {
+    if (isAdminPreview) {
+      setTickets([]);
+      setLoadingTickets(false);
+      return;
+    }
+    try {
+      const list = await loadStudentTickets();
+      setTickets(list);
+    } catch {
+      // Ignore transient errors
+    } finally {
+      setLoadingTickets(false);
+    }
+  }, [isAdminPreview]);
+
+  useEffect(() => {
+    void refreshTickets();
+  }, [refreshTickets, tab]);
+
+  // Refresh dashboard, notices, and ticket replies when returning to the tab — skip while actively watching a class video
+  useEffect(() => {
+    const onFocus = () => {
+      if (tabRef.current === 'course' && selectedCourseIdRef.current !== null) {
+        return;
+      }
+      void fetchDashboard({ silent: true });
+      void refreshTickets();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [fetchDashboard, refreshTickets]);
+
+  const unreadTicketRepliesCount = useMemo(
+    () => tickets.filter((t) => t.studentHasUnreadReply).length,
+    [tickets]
+  );
 
   const coursesList = useMemo(() => dashboard?.courses ?? [], [dashboard]);
 
@@ -461,10 +445,7 @@ export function StudentPortal({
     e.preventDefault();
     setSavingProfile(true);
     try {
-      const updated = await updateStudentOwnProfile(initialStudent.id, {
-        name: profileName,
-        mobile: profileMobile,
-      });
+      const updated = await updateStudentOwnProfile(profileName, profileMobile);
       setDashboard((prev) => (prev ? { ...prev, student: updated } : prev));
       onNotify('success', 'Profile details updated.');
     } catch (err) {
@@ -482,13 +463,13 @@ export function StudentPortal({
     }
     setSavingPassword(true);
     try {
-      await changeCurrentUserPassword(currentPassword, newPassword);
+      const message = await changeStudentPassword(currentPassword, newPassword);
       setCurrentPassword('');
       setNewPassword('');
       setConfirmNewPassword('');
-      onNotify('success', 'Password updated successfully.');
+      onNotify('success', message);
     } catch (err) {
-      onNotify('error', formatAuthError(err));
+      onNotify('error', err instanceof Error ? err.message : 'Failed to update password.');
     } finally {
       setSavingPassword(false);
     }
@@ -581,9 +562,15 @@ export function StudentPortal({
       icon: Bell,
       badgeCount: unreadNoticeCount > 0 ? unreadNoticeCount : undefined,
     },
+    {
+      id: 'tickets',
+      label: 'Raise Ticket',
+      shortLabel: 'Ticket',
+      icon: LifeBuoy,
+      badgeCount: unreadTicketRepliesCount > 0 ? unreadTicketRepliesCount : undefined,
+    },
     ...(!isPremium
       ? [
-          { id: 'upgrade' as StudentTab, label: 'Upgrade to Premium', shortLabel: 'Upgrade', icon: Crown },
           { id: 'journal' as StudentTab, label: 'Trading Journal', shortLabel: 'Journal', icon: BookMarked },
         ]
       : []),
@@ -644,16 +631,32 @@ export function StudentPortal({
             );
           })}
 
-          {isPremium && (
-            <button
-              type="button"
-              onClick={openSupportModal}
-              className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] transition-colors whitespace-nowrap shrink-0 mt-3"
-            >
-              <Headphones className="w-4 h-4 shrink-0" />
-              <span>Support</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (isPremium) {
+                openSupportModal();
+              } else {
+                setTab('upgrade');
+              }
+            }}
+            className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 mt-3 ${
+              !isPremium && tab === 'upgrade'
+                ? 'bg-[#4C1D95] text-white'
+                : 'text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] ring-1 ring-[#C4B5FD]'
+            }`}
+          >
+            <span className="flex items-center gap-2.5 min-w-0">
+              <span className="relative flex items-center justify-center shrink-0">
+                <Headphones className="w-4 h-4 shrink-0" />
+                <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
+                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#059669]" />
+                </span>
+              </span>
+              <span className="truncate text-[13px]">Mentor &amp; Technical Support</span>
+            </span>
+          </button>
         </nav>
 
         <div className="p-4 border-t border-[#E5E0F2] space-y-3 shrink-0 bg-white">
@@ -665,7 +668,7 @@ export function StudentPortal({
             </p>
             <ProgressBar value={dashboard?.overallProgressPercentage ?? 0} size="sm" className="mt-2" />
           </div>
-          {onSwitchToAdminView && (
+          {isAdminPreview && onSwitchToAdminView && (
             <button
               type="button"
               onClick={onSwitchToAdminView}
@@ -752,16 +755,31 @@ export function StudentPortal({
                 );
               })}
 
-              {isPremium && (
-                <button
-                  type="button"
-                  onClick={openSupportModal}
-                  className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] transition-colors mt-3"
-                >
+              <button
+                type="button"
+                onClick={() => {
+                  if (isPremium) {
+                    openSupportModal();
+                  } else {
+                    setTab('upgrade');
+                    setMobileMenuOpen(false);
+                  }
+                }}
+                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold transition-colors mt-3 ${
+                  !isPremium && tab === 'upgrade'
+                    ? 'bg-[#4C1D95] text-white'
+                    : 'text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] ring-1 ring-[#C4B5FD]'
+                }`}
+              >
+                <span className="relative flex items-center justify-center shrink-0">
                   <Headphones className="w-4 h-4" />
-                  <span>Support · {supportPhone}</span>
-                </button>
-              )}
+                  <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
+                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#059669]" />
+                  </span>
+                </span>
+                <span>Mentor &amp; Technical Support</span>
+              </button>
             </nav>
             <div className="p-4 border-t border-[#E5E0F2] space-y-3 shrink-0 bg-white">
               <PWAInstallButton variant="drawer" onNotify={onNotify} />
@@ -772,7 +790,7 @@ export function StudentPortal({
                 </p>
                 <ProgressBar value={dashboard?.overallProgressPercentage ?? 0} size="sm" className="mt-2" />
               </div>
-              {onSwitchToAdminView && (
+              {isAdminPreview && onSwitchToAdminView && (
                 <button
                   type="button"
                   onClick={() => {
@@ -822,11 +840,13 @@ export function StudentPortal({
                       ? 'Quick Links'
                       : tab === 'notices'
                         ? 'Notices'
-                        : tab === 'upgrade'
-                          ? 'Upgrade'
-                          : tab === 'journal'
-                            ? 'Trading Journal'
-                            : 'Profile'}
+                        : tab === 'tickets'
+                          ? 'Raise Ticket'
+                          : tab === 'upgrade'
+                            ? 'Mentor & Technical Support'
+                            : tab === 'journal'
+                              ? 'Trading Journal'
+                              : 'Profile'}
               </p>
               <p className="text-xs text-[#7C7394] truncate hidden sm:block">
                 {dashboard?.courseName || 'Algo Trading Setup'}
@@ -834,13 +854,13 @@ export function StudentPortal({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-4 shrink-0 min-w-0">
+          <div className="flex items-center gap-2 shrink-0 min-w-0">
             <button
               type="button"
               onClick={() => setTab('profile')}
               className="flex items-center gap-1 sm:gap-1.5 text-xs sm:text-sm text-[#5B5273] hover:text-[#4C1D95] whitespace-nowrap shrink-0"
             >
-              <span className="font-semibold text-[#19122B] max-w-[92px] sm:max-w-[180px] lg:max-w-none truncate">
+              <span className="font-semibold text-[#19122B] max-w-[140px] sm:max-w-[220px] lg:max-w-none truncate">
                 {currentStudent.name}
               </span>
               <span aria-hidden="true" className="text-[#C4B5FD]">·</span>
@@ -848,31 +868,6 @@ export function StudentPortal({
                 {planLabel}
               </span>
             </button>
-
-            <PWAInstallButton variant="header" onNotify={onNotify} />
-
-            {isPremium && (
-              <button
-                type="button"
-                onClick={openSupportModal}
-                aria-label="Support"
-                className="inline-flex items-center gap-1.5 p-2 sm:px-3 sm:py-1.5 bg-[#F3EFFE] hover:bg-[#EDE9FE] text-[#4C1D95] text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
-              >
-                <Headphones className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
-                <span className="hidden sm:inline">Support</span>
-              </button>
-            )}
-
-            {dashboard?.continueLessonId && tab !== 'course' && (
-              <button
-                type="button"
-                onClick={() => openLesson(dashboard.continueLessonId!)}
-                className="hidden sm:inline-flex px-4 py-2 bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 items-center gap-1.5"
-              >
-                <Play className="w-3.5 h-3.5" />
-                <span>Continue Learning</span>
-              </button>
-            )}
           </div>
         </header>
 
@@ -1204,14 +1199,8 @@ export function StudentPortal({
                               className="flex-1 py-2 px-3 rounded-lg bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
                             >
                               <Headphones className="w-3.5 h-3.5" />
-                              <span>Priority Support</span>
+                              <span>Mentor &amp; Technical Support</span>
                             </button>
-                            <a
-                              href={`tel:${supportPhone}`}
-                              className="py-2 px-3 rounded-lg border border-[#DDD6FE] text-[#4C1D95] hover:bg-[#F5F2FF] text-xs font-mono font-semibold tabular-nums transition-colors whitespace-nowrap"
-                            >
-                              {supportPhone}
-                            </a>
                           </div>
                         )}
                       </section>
@@ -1405,9 +1394,9 @@ export function StudentPortal({
                         <>
                           <div className="bg-white w-full rounded-none sm:rounded-2xl border-b sm:border border-[#E5E0F2] p-0 sm:p-3">
                             <YouTubeLessonPlayer
-                              studentUid={currentStudent.id}
                               lesson={activeEntry.lesson}
-                              onProgressSaved={handleProgressSaved}
+                              studentUid={currentStudent.id}
+                              onProgressSaved={handleLessonProgressSaved}
                             />
                           </div>
 
@@ -1674,6 +1663,17 @@ export function StudentPortal({
                 </div>
               )}
 
+              {/* ========= RAISE TICKET TAB ========= */}
+              {tab === 'tickets' && (
+                <StudentTicketsPage
+                  student={currentStudent}
+                  tickets={tickets}
+                  onTicketsChange={setTickets}
+                  loading={loadingTickets}
+                  onNotify={onNotify}
+                />
+              )}
+
               {/* ========= PROFILE TAB ========= */}
               {tab === 'profile' && (
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 animate-fade-in">
@@ -1796,30 +1796,23 @@ export function StudentPortal({
                   {isPremium && (
                     <section className="lg:col-span-2 bg-[#F5F2FF] rounded-2xl border border-[#DDD6FE] p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div>
-                        <h3 className="text-base font-semibold text-[#250B52]">Premium Support</h3>
+                        <h3 className="text-base font-semibold text-[#250B52]">
+                          Mentor &amp; Technical Support
+                        </h3>
                         <p className="text-sm text-[#5B5273] mt-0.5">
-                          Reach WealthOn Trading Academy support directly on{' '}
-                          <span className="font-mono font-semibold text-[#4C1D95] tabular-nums">
-                            {supportPhone}
-                          </span>
-                          .
+                          Reach WealthOn Trading Academy mentors directly on WhatsApp for course
+                          and technical assistance.
                         </p>
                       </div>
-                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0 w-full sm:w-auto">
+                      <div className="flex items-stretch sm:items-center gap-2 shrink-0 w-full sm:w-auto">
                         <button
                           type="button"
                           onClick={openSupportModal}
-                          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap"
+                          className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap w-full sm:w-auto"
                         >
                           <Headphones className="w-4 h-4" />
                           <span>WhatsApp Support</span>
                         </button>
-                        <a
-                          href={`tel:${supportPhone}`}
-                          className="inline-flex items-center justify-center px-4 py-2.5 bg-white border border-[#DDD6FE] text-[#4C1D95] hover:bg-[#EDE9FE] text-sm font-semibold rounded-lg transition-colors whitespace-nowrap"
-                        >
-                          Call
-                        </a>
                       </div>
                     </section>
                   )}
@@ -1846,7 +1839,7 @@ export function StudentPortal({
                       <p className="text-sm font-medium text-[#991B1B]">{quickLinksError}</p>
                       <button
                         type="button"
-                        onClick={() => void loadQuickLinks()}
+                        onClick={() => void loadQuickLinksList()}
                         className="px-4 py-2 bg-[#4C1D95] text-white text-sm font-semibold rounded-lg"
                       >
                         Retry
@@ -1915,11 +1908,11 @@ export function StudentPortal({
               {tab === 'upgrade' && !isPremium && (
                 <UpgradeToPremiumPage
                   student={dashboard.student}
-                  supportPhone={supportPhone}
                   onOpenJournal={() => {
                     setTab('journal');
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
+                  onNotify={onNotify}
                 />
               )}
 
@@ -1981,12 +1974,18 @@ export function StudentPortal({
                 <button
                   type="button"
                   onClick={() => setTab('upgrade')}
-                  className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
-                    tab === 'upgrade' ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
+                  className={`relative flex flex-col items-center justify-center gap-1 text-[10px] font-semibold transition-colors ${
+                    tab === 'upgrade' ? 'text-[#4C1D95]' : 'text-[#059669] notice-blink'
                   }`}
                 >
-                  <Crown className="w-5 h-5" />
-                  <span>Upgrade</span>
+                  <span className="relative">
+                    <Headphones className="w-5 h-5" />
+                    <span className="absolute -top-1 -right-1.5 flex h-2.5 w-2.5">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
+                      <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#059669] border border-white" />
+                    </span>
+                  </span>
+                  <span>Support</span>
                 </button>
                 <button
                   type="button"
@@ -2016,9 +2015,15 @@ export function StudentPortal({
               <button
                 type="button"
                 onClick={openSupportModal}
-                className="flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-[#4C1D95] transition-colors"
+                className="relative flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-[#059669] notice-blink transition-colors"
               >
-                <Headphones className="w-5 h-5" />
+                <span className="relative">
+                  <Headphones className="w-5 h-5" />
+                  <span className="absolute -top-1 -right-1.5 flex h-2.5 w-2.5">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
+                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#059669] border border-white" />
+                  </span>
+                </span>
                 <span>Support</span>
               </button>
             )}
@@ -2026,7 +2031,7 @@ export function StudentPortal({
         </nav>
       </div>
 
-      {/* Premium Support Checklist Form Modal → WhatsApp */}
+      {/* Mentor & Technical Support Checklist Form Modal → WhatsApp */}
       {isPremium && supportModalOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/55 sm:backdrop-blur-[2px]"
@@ -2042,10 +2047,10 @@ export function StudentPortal({
                   <Headphones className="w-4 h-4" />
                 </div>
                 <div>
-                  <h2 className="text-base font-bold text-[#250B52]">Premium Support</h2>
-                  <p className="text-xs text-[#5B5273] font-mono tabular-nums">
-                    WhatsApp · {supportPhone}
-                  </p>
+                  <h2 className="text-base font-bold text-[#250B52]">
+                    Mentor &amp; Technical Support
+                  </h2>
+                  <p className="text-xs text-[#5B5273]">Direct WhatsApp Support</p>
                 </div>
               </div>
               <button

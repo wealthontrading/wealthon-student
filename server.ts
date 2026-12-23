@@ -21,6 +21,7 @@ import {
 } from './src/server/auth.js';
 import { checkpointDatabase, db, getAcademySettings, initDatabase, UPLOADS_DIR } from './src/server/db.js';
 import {
+  buildAdminStudentPreviewDashboard,
   buildStudentDashboard,
   exportDatabaseBackup,
   getAdminCourses,
@@ -30,8 +31,12 @@ import {
   getAdminStudentsList,
   getAllNoticesAdmin,
   getAllQuickLinksAdmin,
+  getAllTicketsAdmin,
+  getAllUpgradeRequestsAdmin,
   getNoticesForStudent,
   getQuickLinksForStudent,
+  getTicketsForStudent,
+  getUpgradeRequestsForStudent,
   mapStudentProfile,
   restoreDatabaseBackup,
   setStudentCourses,
@@ -46,6 +51,7 @@ const SEGMENT_SECONDS = 5;
 const MAX_STUDENT_DEVICES = 2;
 
 app.disable('x-powered-by');
+app.disable('etag');
 app.set('trust proxy', 1);
 const defaultJsonParser = express.json({ limit: '4mb' });
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -57,9 +63,14 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 });
 
 // Security response headers (keep framing allowed for AI Studio preview iframe)
-app.use((_req: Request, res: Response, next: NextFunction) => {
+app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+  }
   next();
 });
 
@@ -729,6 +740,117 @@ app.get('/api/student/dashboard', requireStudent, (req: AuthenticatedRequest, re
   res.json(dashboard);
 });
 
+app.get('/api/student/tickets', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  res.json({ tickets: getTicketsForStudent(req.sessionUser!.userId) });
+});
+
+app.post('/api/student/tickets', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  const student = db
+    .prepare('SELECT id, name, email, mobile FROM students WHERE id = ?')
+    .get(studentId) as { id: number; name: string; email: string; mobile: string } | undefined;
+  if (!student) {
+    res.status(404).json({ error: 'Student profile not found.' });
+    return;
+  }
+
+  const subjectRaw = typeof req.body?.subject === 'string' ? req.body.subject.trim() : '';
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  if (reason.length < 3 || reason.length > 2000) {
+    res.status(400).json({ error: 'Please describe your issue (3 to 2000 characters).' });
+    return;
+  }
+  const subject = subjectRaw.slice(0, 140) || 'Course Support Request';
+  const now = new Date().toISOString();
+
+  const result = db
+    .prepare(
+      `INSERT INTO support_tickets
+        (student_id, student_name, student_email, student_mobile, subject, reason, status, admin_reply, replied_at, student_has_unread_reply, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'open', '', NULL, 0, ?, ?)`
+    )
+    .run(student.id, student.name, student.email, student.mobile || '', subject, reason, now, now);
+  checkpointDatabase();
+
+  res.status(201).json({
+    id: Number(result.lastInsertRowid),
+    tickets: getTicketsForStudent(studentId),
+    message: 'Your support ticket has been submitted.',
+  });
+});
+
+app.post('/api/student/tickets/mark-read', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  const rawIds = Array.isArray(req.body?.ticketIds) ? req.body.ticketIds : null;
+  if (rawIds && rawIds.length > 0) {
+    const validIds = rawIds
+      .map((v: unknown) => parsePositiveInt(v))
+      .filter((v: number | null): v is number => v !== null);
+    if (validIds.length > 0) {
+      db.prepare(
+        `UPDATE support_tickets SET student_has_unread_reply = 0 WHERE student_id = ? AND id IN (${validIds.map(() => '?').join(',')})`
+      ).run(studentId, ...validIds);
+    }
+  } else {
+    db.prepare('UPDATE support_tickets SET student_has_unread_reply = 0 WHERE student_id = ?').run(studentId);
+  }
+  res.json({ tickets: getTicketsForStudent(studentId) });
+});
+
+app.get('/api/student/upgrade-requests', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  res.json({ requests: getUpgradeRequestsForStudent(req.sessionUser!.userId) });
+});
+
+app.post('/api/student/upgrade-requests', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  const student = db
+    .prepare('SELECT id, name, email, mobile, plan_tier FROM students WHERE id = ?')
+    .get(studentId) as
+    | { id: number; name: string; email: string; mobile: string; plan_tier: string }
+    | undefined;
+  if (!student) {
+    res.status(404).json({ error: 'Student profile not found.' });
+    return;
+  }
+
+  if (typeof req.body?.wantsUpgrade !== 'boolean') {
+    res.status(400).json({ error: 'Please select Yes or No before submitting.' });
+    return;
+  }
+
+  const wantsUpgrade = req.body.wantsUpgrade;
+  const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 1000) : '';
+  const now = new Date().toISOString();
+
+  // Amount is server-authoritative (₹1,000)
+  const result = db
+    .prepare(
+      `INSERT INTO upgrade_requests
+        (student_id, student_name, student_email, student_mobile, current_plan, amount_inr, wants_upgrade, note, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1000, ?, ?, 'pending', ?, ?)`
+    )
+    .run(
+      student.id,
+      student.name,
+      student.email,
+      student.mobile || '',
+      student.plan_tier === 'premium' ? 'premium' : 'basic',
+      wantsUpgrade ? 1 : 0,
+      note,
+      now,
+      now
+    );
+  checkpointDatabase();
+
+  res.status(201).json({
+    id: Number(result.lastInsertRowid),
+    requests: getUpgradeRequestsForStudent(studentId),
+    message: wantsUpgrade
+      ? 'Your upgrade request for ₹1,000 has been sent to the admin team.'
+      : 'Your response has been saved.',
+  });
+});
+
 app.get('/api/student/notices', requireStudent, (req: AuthenticatedRequest, res: Response) => {
   res.json(getNoticesForStudent(req.sessionUser!.userId));
 });
@@ -1008,10 +1130,127 @@ app.get('/api/admin/overview', requireAdmin, (_req: AuthenticatedRequest, res: R
   });
 });
 
+app.get('/api/admin/student-preview', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const admin = db
+    .prepare('SELECT admin_id FROM admin_accounts WHERE id = ?')
+    .get(req.sessionUser!.userId) as { admin_id: string } | undefined;
+  res.json(buildAdminStudentPreviewDashboard(admin?.admin_id || 'Admin'));
+});
+
 app.get('/api/admin/students', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
   const search = typeof req.query.search === 'string' ? req.query.search : '';
   const status = typeof req.query.status === 'string' ? req.query.status : 'all';
   res.json({ students: getAdminStudentsList(search, status) });
+});
+
+app.post('/api/admin/students', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const mobile = typeof req.body?.mobile === 'string' ? req.body.mobile.trim() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const planTier = req.body?.planTier === 'premium' ? 'premium' : 'basic';
+  const assignedCourseIds = Array.isArray(req.body?.assignedCourseIds) ? req.body.assignedCourseIds : [];
+
+  if (name.length < 2 || name.length > 100) {
+    res.status(400).json({ error: 'Please enter the student full name (2 to 100 characters).' });
+    return;
+  }
+  if (!isValidEmail(email)) {
+    res.status(400).json({ error: 'Please enter a valid student email address.' });
+    return;
+  }
+  if (!isValidMobile(mobile)) {
+    res.status(400).json({ error: 'Please enter a valid mobile number (7 to 15 digits).' });
+    return;
+  }
+  if (password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'Initial password must be at least 6 characters long.' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT id FROM students WHERE LOWER(email) = ?').get(email) as
+    | { id: number }
+    | undefined;
+  if (existing) {
+    res.status(409).json({ error: 'A student with this email address already exists.' });
+    return;
+  }
+
+  const { hash, salt } = hashPassword(password);
+  const now = new Date().toISOString();
+  const result = db
+    .prepare(
+      `INSERT INTO students (name, email, mobile, password_hash, password_salt, approval_status, plan_tier, is_active, created_at, terms_accepted, terms_accepted_at)
+       VALUES (?, ?, ?, ?, ?, 'approved', ?, 1, ?, 1, ?)`
+    )
+    .run(name, email, mobile, hash, salt, planTier, now, now);
+  const studentId = Number(result.lastInsertRowid);
+  if (assignedCourseIds.length > 0) {
+    setStudentCourses(studentId, assignedCourseIds);
+  }
+  checkpointDatabase();
+
+  const detail = getAdminStudentDetail(studentId);
+  res.status(201).json({ student: detail?.student, detail });
+});
+
+app.put('/api/admin/students/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid student ID.' });
+    return;
+  }
+  const existing = db
+    .prepare('SELECT id, name, email, mobile, plan_tier FROM students WHERE id = ?')
+    .get(id) as
+    | { id: number; name: string; email: string; mobile: string; plan_tier: string }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : existing.name;
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : existing.email;
+  const mobile = typeof req.body?.mobile === 'string' ? req.body.mobile.trim() : existing.mobile;
+  const planTier =
+    req.body?.planTier === 'premium' || req.body?.planTier === 'basic'
+      ? req.body.planTier
+      : existing.plan_tier;
+
+  if (name.length < 2 || name.length > 100) {
+    res.status(400).json({ error: 'Please enter a valid student name.' });
+    return;
+  }
+  if (!isValidEmail(email)) {
+    res.status(400).json({ error: 'Please enter a valid email address.' });
+    return;
+  }
+  if (!isValidMobile(mobile)) {
+    res.status(400).json({ error: 'Please enter a valid mobile number.' });
+    return;
+  }
+
+  const emailTaken = db
+    .prepare('SELECT id FROM students WHERE LOWER(email) = LOWER(?) AND id != ?')
+    .get(email, id) as { id: number } | undefined;
+  if (emailTaken) {
+    res.status(409).json({ error: 'Another student is already using that email address.' });
+    return;
+  }
+
+  db.prepare('UPDATE students SET name = ?, email = ?, mobile = ?, plan_tier = ? WHERE id = ?').run(
+    name,
+    email,
+    mobile,
+    planTier,
+    id
+  );
+  if (Array.isArray(req.body?.assignedCourseIds)) {
+    setStudentCourses(id, req.body.assignedCourseIds);
+  }
+  checkpointDatabase();
+  res.json({ student: getAdminStudentDetail(id) });
 });
 
 app.get('/api/admin/students/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
@@ -1157,6 +1396,129 @@ app.post('/api/admin/students/:id/logout-devices', requireAdmin, (req: Authentic
     cleared: Number(result.changes || 0),
     message: 'All active student devices have been signed out.',
   });
+});
+
+// Support Tickets Management
+app.get('/api/admin/tickets', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ tickets: getAllTicketsAdmin() });
+});
+
+app.patch('/api/admin/tickets/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid ticket ID.' });
+    return;
+  }
+  const existing = db
+    .prepare('SELECT id, admin_reply, status FROM support_tickets WHERE id = ?')
+    .get(id) as { id: number; admin_reply: string; status: string } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Support ticket not found.' });
+    return;
+  }
+
+  const adminReply =
+    typeof req.body?.adminReply === 'string' ? req.body.adminReply.trim().slice(0, 2500) : existing.admin_reply;
+  const status =
+    req.body?.status === 'open' || req.body?.status === 'replied' || req.body?.status === 'resolved'
+      ? req.body.status
+      : adminReply
+        ? 'replied'
+        : existing.status;
+  const now = new Date().toISOString();
+  const hasReplyChange = adminReply !== existing.admin_reply && adminReply.length > 0;
+  const repliedAt = adminReply.length > 0 ? now : null;
+
+  db.prepare(
+    `UPDATE support_tickets
+     SET admin_reply = ?, status = ?, replied_at = COALESCE(?, replied_at),
+         student_has_unread_reply = CASE WHEN ? THEN 1 ELSE student_has_unread_reply END,
+         updated_at = ?
+     WHERE id = ?`
+  ).run(adminReply, status, repliedAt, hasReplyChange ? 1 : 0, now, id);
+  checkpointDatabase();
+
+  res.json({ tickets: getAllTicketsAdmin() });
+});
+
+app.delete('/api/admin/tickets/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid ticket ID.' });
+    return;
+  }
+  const result = db.prepare('DELETE FROM support_tickets WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Support ticket not found.' });
+    return;
+  }
+  checkpointDatabase();
+  res.json({ ok: true, tickets: getAllTicketsAdmin() });
+});
+
+// Upgrade Requests Management (Basic → Premium ₹1,000)
+app.get('/api/admin/upgrade-requests', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ requests: getAllUpgradeRequestsAdmin() });
+});
+
+app.patch('/api/admin/upgrade-requests/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid request ID.' });
+    return;
+  }
+  const existing = db
+    .prepare('SELECT id, student_id, status FROM upgrade_requests WHERE id = ?')
+    .get(id) as { id: number; student_id: number; status: string } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Upgrade request not found.' });
+    return;
+  }
+
+  const nextStatus =
+    req.body?.status === 'pending' || req.body?.status === 'approved' || req.body?.status === 'declined'
+      ? req.body.status
+      : existing.status;
+  const upgradeStudent = Boolean(req.body?.upgradeStudent) && nextStatus === 'approved';
+  const now = new Date().toISOString();
+
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.prepare('UPDATE upgrade_requests SET status = ?, updated_at = ? WHERE id = ?').run(
+      nextStatus,
+      now,
+      id
+    );
+    if (upgradeStudent) {
+      db.prepare("UPDATE students SET plan_tier = 'premium' WHERE id = ?").run(existing.student_id);
+      db.prepare("UPDATE upgrade_requests SET current_plan = 'premium', updated_at = ? WHERE id = ?").run(
+        now,
+        id
+      );
+    }
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
+  }
+  checkpointDatabase();
+
+  res.json({ requests: getAllUpgradeRequestsAdmin(), upgraded: upgradeStudent });
+});
+
+app.delete('/api/admin/upgrade-requests/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid request ID.' });
+    return;
+  }
+  const result = db.prepare('DELETE FROM upgrade_requests WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Upgrade request not found.' });
+    return;
+  }
+  checkpointDatabase();
+  res.json({ ok: true, requests: getAllUpgradeRequestsAdmin() });
 });
 
 // Notices Management
@@ -1642,10 +2004,27 @@ app.delete('/api/admin/modules/:id', requireAdmin, (req: AuthenticatedRequest, r
     res.status(400).json({ error: 'Invalid module ID.' });
     return;
   }
-  const result = db.prepare('DELETE FROM modules WHERE id = ?').run(id);
-  if (result.changes === 0) {
+  const existing = db.prepare('SELECT id FROM modules WHERE id = ?').get(id) as
+    | { id: number }
+    | undefined;
+  if (!existing) {
     res.status(404).json({ error: 'Module not found.' });
     return;
+  }
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    db.prepare(
+      'DELETE FROM watch_segments WHERE lesson_id IN (SELECT id FROM lessons WHERE module_id = ?)'
+    ).run(id);
+    db.prepare(
+      'DELETE FROM lesson_progress WHERE lesson_id IN (SELECT id FROM lessons WHERE module_id = ?)'
+    ).run(id);
+    db.prepare('DELETE FROM lessons WHERE module_id = ?').run(id);
+    db.prepare('DELETE FROM modules WHERE id = ?').run(id);
+    db.exec('COMMIT;');
+  } catch (err) {
+    db.exec('ROLLBACK;');
+    throw err;
   }
   checkpointDatabase();
   res.json({ courses: getAdminCourses(), modules: getAdminModules() });

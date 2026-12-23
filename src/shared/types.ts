@@ -1,5 +1,29 @@
 export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type PlanTier = 'basic' | 'premium';
+export type TicketStatus = 'open' | 'replied' | 'resolved';
+export type UpgradeRequestStatus = 'pending' | 'approved' | 'declined';
+
+export interface UpgradeRequestItem {
+  id: string;
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  studentMobile: string;
+  currentPlan: PlanTier;
+  amountInr: number;
+  wantsUpgrade: boolean;
+  note: string;
+  status: UpgradeRequestStatus;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminAccountRecord {
+  uid: string;
+  adminId: string;
+  email: string;
+  updatedAt: string;
+}
 
 export interface AcademyInfo {
   academyName: string;
@@ -11,12 +35,6 @@ export interface AcademyInfo {
   announcement: string;
 }
 
-export interface AdminAccountRecord {
-  uid: string;
-  email: string;
-  createdAt: string;
-}
-
 export interface StudentProfile {
   id: string;
   name: string;
@@ -25,11 +43,11 @@ export interface StudentProfile {
   approvalStatus: ApprovalStatus;
   planTier: PlanTier;
   isActive: boolean;
+  assignedCourseIds: string[];
   createdAt: string;
   lastLoginAt: string | null;
   termsAccepted?: boolean;
   termsAcceptedAt?: string | null;
-  assignedCourseIds?: string[];
 }
 
 export interface LessonProgressView {
@@ -45,8 +63,8 @@ export interface LessonProgressView {
 
 export interface StudentLesson {
   id: string;
-  courseId?: string;
   moduleId: string;
+  courseId?: string;
   title: string;
   description: string;
   youtubeUrl: string;
@@ -115,6 +133,22 @@ export interface QuickLinkItem {
   badge: string;
   sortOrder: number;
   isPublished: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SupportTicketItem {
+  id: string;
+  ownerId: string;
+  studentName: string;
+  studentEmail: string;
+  studentMobile: string;
+  subject: string;
+  reason: string;
+  status: TicketStatus;
+  adminReply: string;
+  repliedAt: string | null;
+  studentHasUnreadReply: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -218,8 +252,8 @@ export interface AdminStudentDetail {
 
 export interface AdminLesson {
   id: string;
-  courseId?: string;
   moduleId: string;
+  courseId?: string;
   title: string;
   description: string;
   youtubeUrl: string;

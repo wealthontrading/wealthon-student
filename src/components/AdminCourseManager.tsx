@@ -17,7 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import type { AdminCourse, AdminLesson, AdminModule } from '../shared/types';
-import { ApiError, apiRequest, formatDuration, parseVideoSourceClient } from '../lib/api';
+import { apiRequest, formatDuration, parseVideoSourceClient } from '../lib/api';
 import {
   deleteAdminCourse,
   deleteAdminLesson,
@@ -26,7 +26,7 @@ import {
   saveAdminCourse,
   saveAdminLesson,
   saveAdminModule,
-} from '../lib/firestoreStore';
+} from '../lib/serverStore';
 import { ConfirmModal, SafeThumbnail } from './BrandUI';
 
 interface AdminCourseManagerProps {
@@ -74,7 +74,6 @@ export function AdminCourseManager({
   const [lessonModalOpen, setLessonModalOpen] = useState(false);
   const [editingLesson, setEditingLesson] = useState<AdminLesson | null>(null);
   const [lessonModuleId, setLessonModuleId] = useState<string>('');
-  const [lessonCourseId, setLessonCourseId] = useState<string>('');
   const [lessonTitle, setLessonTitle] = useState('');
   const [lessonDesc, setLessonDesc] = useState('');
   const [lessonYoutubeUrl, setLessonYoutubeUrl] = useState('');
@@ -88,8 +87,8 @@ export function AdminCourseManager({
   // Delete confirmation
   const [deleteTarget, setDeleteTarget] = useState<
     | { type: 'course'; id: string; title: string }
-    | { type: 'module'; id: string; courseId: string; title: string }
-    | { type: 'lesson'; id: string; courseId: string; moduleId: string; title: string }
+    | { type: 'module'; id: string; title: string }
+    | { type: 'lesson'; id: string; moduleId: string; title: string }
     | null
   >(null);
 
@@ -102,6 +101,12 @@ export function AdminCourseManager({
     if (!selectedCourse) return [];
     return modules.filter((m) => (m.courseId ?? courses[0]?.id ?? '') === selectedCourse.id);
   }, [modules, selectedCourse, courses]);
+
+  function applyCatalog(next: { courses: AdminCourse[]; modules: AdminModule[] }) {
+    onCoursesChange(next.courses);
+    onModulesChange(next.modules);
+    onRefreshStats();
+  }
 
   function openNewCourseModal() {
     setEditingCourse(null);
@@ -146,8 +151,8 @@ export function AdminCourseManager({
       });
       setCourseThumbUrl(res.url);
       onNotify('success', 'Course cover uploaded.');
-    } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Failed to upload course cover.');
+    } catch {
+      onNotify('info', 'Direct upload unavailable. Please paste an image URL instead.');
     } finally {
       setUploadingCourseCover(false);
       e.target.value = '';
@@ -158,18 +163,16 @@ export function AdminCourseManager({
     e.preventDefault();
     setSavingCourse(true);
     try {
-      const res = await saveAdminCourse({
-        id: editingCourse?.id,
+      const payload = {
         title: courseTitle,
         description: courseDesc,
         badge: courseBadge,
         thumbnailUrl: courseThumbUrl,
         sortOrder: courseOrder,
         isPublished: coursePublished,
-      });
-      onCoursesChange(res.courses);
-      onModulesChange(res.modules);
-      onRefreshStats();
+      };
+      const next = await saveAdminCourse(editingCourse ? editingCourse.id : null, payload);
+      applyCatalog(next);
       setCourseModalOpen(false);
       onNotify('success', editingCourse ? 'Course updated.' : 'New course created.');
     } catch (err) {
@@ -181,14 +184,8 @@ export function AdminCourseManager({
 
   async function toggleCoursePublish(course: AdminCourse) {
     try {
-      const res = await saveAdminCourse({
-        id: course.id,
-        title: course.title,
-        isPublished: !course.isPublished,
-      });
-      onCoursesChange(res.courses);
-      onModulesChange(res.modules);
-      onRefreshStats();
+      const next = await saveAdminCourse(course.id, { isPublished: !course.isPublished });
+      applyCatalog(next);
       onNotify('info', course.isPublished ? 'Course hidden from students.' : 'Course published.');
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to update course visibility.');
@@ -218,24 +215,17 @@ export function AdminCourseManager({
 
   async function handleSaveModule(e: React.FormEvent) {
     e.preventDefault();
-    const targetCourseId = modCourseId ?? selectedCourse?.id ?? courses[0]?.id;
-    if (!targetCourseId) {
-      onNotify('error', 'Please select a course first.');
-      return;
-    }
     setSavingModule(true);
     try {
-      const res = await saveAdminModule({
-        id: editingModule?.id,
-        courseId: targetCourseId,
+      const payload = {
+        courseId: modCourseId ?? selectedCourse?.id ?? courses[0]?.id,
         title: modTitle,
         description: modDesc,
         sortOrder: modOrder,
         isPublished: modPublished,
-      });
-      onCoursesChange(res.courses);
-      onModulesChange(res.modules);
-      onRefreshStats();
+      };
+      const next = await saveAdminModule(editingModule ? editingModule.id : null, payload);
+      applyCatalog(next);
       setModuleModalOpen(false);
       onNotify('success', editingModule ? 'Module updated.' : 'New module created.');
     } catch (err) {
@@ -246,27 +236,17 @@ export function AdminCourseManager({
   }
 
   async function toggleModulePublish(mod: AdminModule) {
-    const cid = mod.courseId ?? selectedCourse?.id ?? courses[0]?.id;
-    if (!cid) return;
     try {
-      const res = await saveAdminModule({
-        id: mod.id,
-        courseId: cid,
-        title: mod.title,
-        isPublished: !mod.isPublished,
-      });
-      onCoursesChange(res.courses);
-      onModulesChange(res.modules);
-      onRefreshStats();
+      const next = await saveAdminModule(mod.id, { isPublished: !mod.isPublished });
+      applyCatalog(next);
       onNotify('info', mod.isPublished ? 'Module hidden from students.' : 'Module published.');
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to update module visibility.');
     }
   }
 
-  function openNewLessonModal(courseId: string, moduleId: string) {
+  function openNewLessonModal(moduleId: string) {
     setEditingLesson(null);
-    setLessonCourseId(courseId);
     setLessonModuleId(moduleId);
     setLessonTitle('');
     setLessonDesc('');
@@ -278,9 +258,8 @@ export function AdminCourseManager({
     setLessonModalOpen(true);
   }
 
-  function openEditLessonModal(lesson: AdminLesson, fallbackCourseId: string) {
+  function openEditLessonModal(lesson: AdminLesson) {
     setEditingLesson(lesson);
-    setLessonCourseId(lesson.courseId ?? fallbackCourseId);
     setLessonModuleId(lesson.moduleId);
     setLessonTitle(lesson.title);
     setLessonDesc(lesson.description);
@@ -313,8 +292,8 @@ export function AdminCourseManager({
       });
       setLessonThumbUrl(res.url);
       onNotify('success', 'Thumbnail uploaded.');
-    } catch (err) {
-      onNotify('error', err instanceof ApiError ? err.message : 'Failed to upload thumbnail.');
+    } catch {
+      onNotify('info', 'Direct upload unavailable. Please paste an image URL instead.');
     } finally {
       setUploadingThumb(false);
       e.target.value = '';
@@ -328,16 +307,9 @@ export function AdminCourseManager({
       onNotify('error', 'Please enter a valid YouTube video URL or Google Drive video share link.');
       return;
     }
-    const targetCourseId = lessonCourseId || selectedCourse?.id || courses[0]?.id || '';
-    if (!targetCourseId || !lessonModuleId) {
-      onNotify('error', 'Please select a valid course and module.');
-      return;
-    }
     setSavingLesson(true);
     try {
-      const res = await saveAdminLesson({
-        id: editingLesson?.id,
-        courseId: targetCourseId,
+      const payload = {
         moduleId: lessonModuleId,
         title: lessonTitle,
         description: lessonDesc,
@@ -345,10 +317,22 @@ export function AdminCourseManager({
         thumbnailUrl: lessonThumbUrl,
         durationSeconds: Math.max(0, Math.round(lessonDurationMin * 60 + lessonDurationSec)),
         isPublished: lessonPublished,
-      });
-      onCoursesChange(res.courses);
-      onModulesChange(res.modules);
-      onRefreshStats();
+      };
+      const ownerMod = modules.find((m) => m.id === lessonModuleId);
+      const next = await saveAdminLesson(
+        editingLesson ? editingLesson.id : null,
+        lessonModuleId,
+        {
+          title: lessonTitle,
+          description: lessonDesc,
+          youtubeUrl: lessonYoutubeUrl,
+          thumbnailUrl: lessonThumbUrl,
+          durationSeconds: Math.max(0, Math.round(lessonDurationMin * 60 + lessonDurationSec)),
+          sortOrder: editingLesson ? editingLesson.sortOrder : (ownerMod?.lessons.length ?? 0) + 1,
+          isPublished: lessonPublished,
+        }
+      );
+      applyCatalog(next);
       setLessonModalOpen(false);
       onNotify('success', editingLesson ? 'Lesson updated.' : 'Lesson added to module.');
     } catch (err) {
@@ -358,34 +342,21 @@ export function AdminCourseManager({
     }
   }
 
-  async function handleReorderLesson(
-    courseId: string,
-    moduleId: string,
-    lessonId: string,
-    direction: 'up' | 'down'
-  ) {
+  async function handleReorderLesson(lesson: AdminLesson, direction: 'up' | 'down') {
     try {
-      const res = await reorderAdminLesson(courseId, moduleId, lessonId, direction);
-      onCoursesChange(res.courses);
-      onModulesChange(res.modules);
+      const next = await reorderAdminLesson(lesson.id, direction);
+      applyCatalog(next);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Unable to reorder lesson.');
     }
   }
 
-  async function toggleLessonPublish(lesson: AdminLesson, fallbackCourseId: string) {
-    const cid = lesson.courseId ?? fallbackCourseId;
+  async function toggleLessonPublish(lesson: AdminLesson) {
     try {
-      const res = await saveAdminLesson({
-        id: lesson.id,
-        courseId: cid,
-        moduleId: lesson.moduleId,
-        title: lesson.title,
+      const next = await saveAdminLesson(lesson.id, lesson.moduleId, {
         isPublished: !lesson.isPublished,
       });
-      onCoursesChange(res.courses);
-      onModulesChange(res.modules);
-      onRefreshStats();
+      applyCatalog(next);
       onNotify('info', lesson.isPublished ? 'Lesson hidden from students.' : 'Lesson published.');
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Unable to update lesson.');
@@ -395,18 +366,16 @@ export function AdminCourseManager({
   async function handleConfirmDelete() {
     if (!deleteTarget) return;
     try {
-      const res =
+      const next =
         deleteTarget.type === 'course'
           ? await deleteAdminCourse(deleteTarget.id)
           : deleteTarget.type === 'module'
-            ? await deleteAdminModule(deleteTarget.courseId, deleteTarget.id)
-            : await deleteAdminLesson(deleteTarget.courseId, deleteTarget.moduleId, deleteTarget.id);
-      onCoursesChange(res.courses);
-      onModulesChange(res.modules);
+            ? await deleteAdminModule(deleteTarget.id)
+            : await deleteAdminLesson(deleteTarget.id);
+      applyCatalog(next);
       if (deleteTarget.type === 'course' && selectedCourseId === deleteTarget.id) {
         setSelectedCourseId(null);
       }
-      onRefreshStats();
       const label =
         deleteTarget.type === 'course'
           ? 'Course'
@@ -705,7 +674,7 @@ export function AdminCourseManager({
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => openNewLessonModal(mod.courseId ?? selectedCourse.id, mod.id)}
+                        onClick={() => openNewLessonModal(mod.id)}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] rounded-lg whitespace-nowrap shrink-0"
                       >
                         <Plus className="w-3.5 h-3.5" />
@@ -734,12 +703,7 @@ export function AdminCourseManager({
                       <button
                         type="button"
                         onClick={() =>
-                          setDeleteTarget({
-                            type: 'module',
-                            id: mod.id,
-                            courseId: mod.courseId ?? selectedCourse.id,
-                            title: mod.title,
-                          })
+                          setDeleteTarget({ type: 'module', id: mod.id, title: mod.title })
                         }
                         className="p-1.5 text-[#5B5273] hover:text-[#B91C1C] bg-white border border-[#E5E0F2] rounded-lg"
                         aria-label="Delete module"
@@ -754,7 +718,7 @@ export function AdminCourseManager({
                       <span>No lessons inside this module yet.</span>
                       <button
                         type="button"
-                        onClick={() => openNewLessonModal(mod.courseId ?? selectedCourse.id, mod.id)}
+                        onClick={() => openNewLessonModal(mod.id)}
                         className="self-start sm:self-auto text-xs font-semibold text-[#5B21B6] hover:underline whitespace-nowrap"
                       >
                         Add first lesson
@@ -814,14 +778,7 @@ export function AdminCourseManager({
                             <button
                               type="button"
                               disabled={idx === 0}
-                              onClick={() =>
-                                void handleReorderLesson(
-                                  mod.courseId ?? selectedCourse.id,
-                                  mod.id,
-                                  lesson.id,
-                                  'up'
-                                )
-                              }
+                              onClick={() => void handleReorderLesson(lesson, 'up')}
                               className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] disabled:opacity-30 rounded-lg border border-[#E5E0F2]"
                               aria-label="Move lesson up"
                             >
@@ -830,14 +787,7 @@ export function AdminCourseManager({
                             <button
                               type="button"
                               disabled={idx === mod.lessons.length - 1}
-                              onClick={() =>
-                                void handleReorderLesson(
-                                  mod.courseId ?? selectedCourse.id,
-                                  mod.id,
-                                  lesson.id,
-                                  'down'
-                                )
-                              }
+                              onClick={() => void handleReorderLesson(lesson, 'down')}
                               className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] disabled:opacity-30 rounded-lg border border-[#E5E0F2]"
                               aria-label="Move lesson down"
                             >
@@ -845,9 +795,7 @@ export function AdminCourseManager({
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                void toggleLessonPublish(lesson, mod.courseId ?? selectedCourse.id)
-                              }
+                              onClick={() => void toggleLessonPublish(lesson)}
                               className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] rounded-lg border border-[#E5E0F2]"
                               title={lesson.isPublished ? 'Hide lesson' : 'Publish lesson'}
                               aria-label={lesson.isPublished ? 'Hide lesson' : 'Publish lesson'}
@@ -860,9 +808,7 @@ export function AdminCourseManager({
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                openEditLessonModal(lesson, mod.courseId ?? selectedCourse.id)
-                              }
+                              onClick={() => openEditLessonModal(lesson)}
                               className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] rounded-lg border border-[#E5E0F2]"
                               aria-label="Edit lesson"
                             >
@@ -874,8 +820,7 @@ export function AdminCourseManager({
                                 setDeleteTarget({
                                   type: 'lesson',
                                   id: lesson.id,
-                                  courseId: mod.courseId ?? selectedCourse.id,
-                                  moduleId: mod.id,
+                                  moduleId: lesson.moduleId,
                                   title: lesson.title,
                                 })
                               }
@@ -1064,7 +1009,7 @@ export function AdminCourseManager({
                 value={modCourseId ?? ''}
                 disabled={Boolean(editingModule)}
                 onChange={(e) => setModCourseId(e.target.value)}
-                className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm bg-white disabled:bg-[#F5F2FF] disabled:text-[#5B5273] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#5B21B6]"
+                className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm bg-white disabled:bg-[#F5F2FF] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#5B21B6]"
               >
                 {courses.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -1167,7 +1112,7 @@ export function AdminCourseManager({
                   value={lessonModuleId}
                   disabled={Boolean(editingLesson)}
                   onChange={(e) => setLessonModuleId(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm bg-white disabled:bg-[#F5F2FF] disabled:text-[#5B5273] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#5B21B6]"
+                  className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm bg-white disabled:bg-[#F5F2FF] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#5B21B6]"
                 >
                   {(courseModules.length > 0 ? courseModules : modules).map((m) => (
                     <option key={m.id} value={m.id}>

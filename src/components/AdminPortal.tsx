@@ -1,17 +1,19 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   Bell,
   BookOpen,
   Check,
+  Crown,
   Download,
   Eye,
-  EyeOff,
   KeyRound,
   LayoutDashboard,
+  LifeBuoy,
   Link2,
   Loader2,
   LogOut,
+  Mail,
   Menu,
   Pencil,
   Plus,
@@ -28,6 +30,7 @@ import {
 } from 'lucide-react';
 import type {
   AcademyInfo,
+  AdminAccountRecord,
   AdminCourse,
   AdminModule,
   AdminStats,
@@ -36,38 +39,44 @@ import type {
   NoticeItem,
   PlanTier,
   QuickLinkItem,
+  SupportTicketItem,
+  UpgradeRequestItem,
 } from '../shared/types';
 import { formatDate, formatDateTime, formatDuration } from '../lib/api';
 import {
-  changeCurrentUserPassword,
   createAdminStudentAccount,
   deleteAdminNotice,
   deleteAdminStudent,
-  exportCloudBackup,
-  fetchAcademyInfo,
-  fetchAdminCoursesAndModules,
-  fetchAdminNotices,
-  fetchAdminOverview,
-  fetchAdminStudentDetail,
-  fetchAdminStudents,
-  fetchQuickLinks,
-  formatAuthError,
-  requestPasswordResetEmail,
-  saveAcademyInfo,
+  exportDatabaseBackupJson,
+  getAdminStudentDetail,
+  loadAdminPortalSnapshot,
+  resetAdminStudentPassword,
+  restoreDatabaseBackupJson,
+  saveAcademySettings,
   saveAdminNotice,
-  subscribeAdminStudents,
-  updateAdminStudentCourses,
-  updateAdminStudentStatus,
-} from '../lib/firestoreStore';
+  updateAdminCredentials,
+  updateAdminStudent,
+} from '../lib/serverStore';
 import { AcademyLogo, BullLoader, ConfirmModal, ProgressBar } from './BrandUI';
 import { AdminCourseManager } from './AdminCourseManager';
 import { AdminQuickLinksManager } from './AdminQuickLinksManager';
+import { AdminTicketsManager } from './AdminTicketsManager';
+import { AdminUpgradeRequestsManager } from './AdminUpgradeRequestsManager';
 import { PWAInstallButton } from './PWAInstallButton';
 
-type AdminTab = 'dashboard' | 'students' | 'courses' | 'quick-links' | 'notices' | 'progress' | 'settings';
+type AdminTab =
+  | 'dashboard'
+  | 'students'
+  | 'courses'
+  | 'quick-links'
+  | 'notices'
+  | 'tickets'
+  | 'upgrade-requests'
+  | 'progress'
+  | 'settings';
 
 interface AdminPortalProps {
-  initialAdmin: { id: string; adminId: string; updatedAt: string };
+  initialAdmin: AdminAccountRecord;
   onSwitchToStudentView?: () => void;
   onLogout: () => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
@@ -82,9 +91,9 @@ export function AdminPortal({
   const [tab, setTab] = useState<AdminTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [adminUser] = useState(initialAdmin);
+  const [adminUser, setAdminUser] = useState<AdminAccountRecord>(initialAdmin);
   const [stats, setStats] = useState<AdminStats | null>(null);
-  const [students, setStudents] = useState<AdminStudentRow[]>([]);
+  const [allStudents, setAllStudents] = useState<AdminStudentRow[]>([]);
   const [courses, setCourses] = useState<AdminCourse[]>([]);
   const [modules, setModules] = useState<AdminModule[]>([]);
   const [academy, setAcademy] = useState<AcademyInfo | null>(null);
@@ -98,30 +107,28 @@ export function AdminPortal({
   const [selectedDetail, setSelectedDetail] = useState<AdminStudentDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
-  // Reset password modal (sends secure password reset email)
+  // Reset password modal (sets temporary password directly)
   const [resetTarget, setResetTarget] = useState<AdminStudentRow | null>(null);
+  const [resetPasswordInput, setResetPasswordInput] = useState('');
   const [resetting, setResetting] = useState(false);
 
   // Add Student modal
   const [addStudentOpen, setAddStudentOpen] = useState(false);
-  const [newStuName, setNewStuName] = useState('');
-  const [newStuEmail, setNewStuEmail] = useState('');
-  const [newStuMobile, setNewStuMobile] = useState('');
-  const [newStuPassword, setNewStuPassword] = useState('');
-  const [showNewStuPass, setShowNewStuPass] = useState(false);
-  const [newStuPlan, setNewStuPlan] = useState<PlanTier>('basic');
-  const [newStuApproved, setNewStuApproved] = useState(true);
-  const [newStuCourseIds, setNewStuCourseIds] = useState<string[]>([]);
+  const [addName, setAddName] = useState('');
+  const [addEmail, setAddEmail] = useState('');
+  const [addMobile, setAddMobile] = useState('');
+  const [addPassword, setAddPassword] = useState('');
+  const [addPlan, setAddPlan] = useState<PlanTier>('basic');
+  const [addCourseIds, setAddCourseIds] = useState<string[]>([]);
   const [creatingStudent, setCreatingStudent] = useState(false);
 
   // Edit Student modal
   const [editStudentTarget, setEditStudentTarget] = useState<AdminStudentRow | null>(null);
-  const [editStuName, setEditStuName] = useState('');
-  const [editStuEmail, setEditStuEmail] = useState('');
-  const [editStuMobile, setEditStuMobile] = useState('');
-  const [editStuPlan, setEditStuPlan] = useState<PlanTier>('basic');
+  const [editName, setEditName] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [editMobile, setEditMobile] = useState('');
+  const [editPlan, setEditPlan] = useState<PlanTier>('basic');
   const [savingEditStudent, setSavingEditStudent] = useState(false);
-  const [sendingEditReset, setSendingEditReset] = useState(false);
 
   // Approve / manage course access modal
   const [courseAccessTarget, setCourseAccessTarget] = useState<{
@@ -149,6 +156,7 @@ export function AdminPortal({
   const [quickLinks, setQuickLinks] = useState<QuickLinkItem[]>([]);
 
   // Account settings forms
+  const [newAdminId, setNewAdminId] = useState(initialAdmin.adminId);
   const [currentAdminPass, setCurrentAdminPass] = useState('');
   const [newAdminPass, setNewAdminPass] = useState('');
   const [confirmAdminPass, setConfirmAdminPass] = useState('');
@@ -165,94 +173,73 @@ export function AdminPortal({
   });
   const [savingAcademy, setSavingAcademy] = useState(false);
 
-  // Backup state
+  // Export / Restore state
   const [downloadingBackup, setDownloadingBackup] = useState(false);
+  const [restoringBackup, setRestoringBackup] = useState(false);
 
-  const loadOverview = useCallback(async () => {
+  // Support tickets state
+  const [tickets, setTickets] = useState<SupportTicketItem[]>([]);
+  const [upgradeRequests, setUpgradeRequests] = useState<UpgradeRequestItem[]>([]);
+
+  const snapshotSeqRef = useRef(0);
+
+  const refreshSnapshot = useCallback(async () => {
+    const seq = ++snapshotSeqRef.current;
     try {
-      const data = await fetchAdminOverview();
-      setStats(data.stats);
-      setAcademy(data.academy);
-      setAcademyForm(data.academy);
-      setCourses(data.courses);
-      setModules(data.modules);
-      setNotices(data.notices);
-      setQuickLinks(data.quickLinks);
+      const snap = await loadAdminPortalSnapshot();
+      if (seq !== snapshotSeqRef.current) return;
+      setStats(snap.stats);
+      setAcademy(snap.academy);
+      setAcademyForm(snap.academy);
+      setAllStudents(snap.students);
+      setCourses(snap.courses);
+      setModules(snap.modules);
+      setNotices(snap.notices);
+      setQuickLinks(snap.quickLinks);
+      setTickets(snap.tickets);
+      setUpgradeRequests(snap.upgradeRequests);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Unable to load dashboard overview.');
-    }
-  }, [onNotify]);
-
-  const loadStudents = useCallback(
-    async (search = searchQuery, status = statusFilter) => {
-      try {
-        const list = await fetchAdminStudents(search, status);
-        setStudents(list);
-      } catch (err) {
-        onNotify('error', err instanceof Error ? err.message : 'Unable to load students.');
+      if (seq === snapshotSeqRef.current) {
+        onNotify('error', err instanceof Error ? err.message : 'Unable to load academy records.');
       }
-    },
-    [searchQuery, statusFilter, onNotify]
-  );
-
-  const loadCourses = useCallback(async () => {
-    try {
-      const data = await fetchAdminCoursesAndModules();
-      setCourses(data.courses);
-      setModules(data.modules);
-    } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Unable to load courses.');
+    } finally {
+      if (seq === snapshotSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [onNotify]);
 
-  const loadSettings = useCallback(async () => {
-    try {
-      const info = await fetchAcademyInfo();
-      setAcademy(info);
-      setAcademyForm(info);
-    } catch {
-      // Non-fatal
-    }
-  }, []);
-
-  const loadNotices = useCallback(async () => {
-    try {
-      const list = await fetchAdminNotices();
-      setNotices(list);
-    } catch {
-      // Non-fatal
-    }
-  }, []);
-
-  const loadQuickLinks = useCallback(async () => {
-    try {
-      const list = await fetchQuickLinks(true);
-      setQuickLinks(list);
-    } catch {
-      // Non-fatal
-    }
-  }, []);
+  useEffect(() => {
+    void refreshSnapshot();
+  }, [refreshSnapshot]);
 
   useEffect(() => {
-    Promise.all([loadOverview(), loadStudents('', 'all')]).finally(() => setLoading(false));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    const onFocus = () => {
+      void refreshSnapshot();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [refreshSnapshot]);
 
-  useEffect(() => {
-    const t = window.setTimeout(() => {
-      void loadStudents(searchQuery, statusFilter);
-    }, 200);
-    return () => window.clearTimeout(t);
-  }, [searchQuery, statusFilter, loadStudents]);
+  const openTicketsCount = tickets.filter((t) => t.status === 'open').length;
+  const pendingUpgradeCount = upgradeRequests.filter(
+    (r) => r.status === 'pending' && r.wantsUpgrade
+  ).length;
 
-  // Keep student list & dashboard stats updated automatically across devices
-  useEffect(() => {
-    const unsub = subscribeAdminStudents(() => {
-      void loadStudents(searchQuery, statusFilter);
-      void loadOverview();
-    });
-    return () => unsub();
-  }, [searchQuery, statusFilter, loadStudents, loadOverview]);
+  const students = allStudents.filter((s) => {
+    const q = searchQuery.trim().toLowerCase();
+    const matchesSearch =
+      !q ||
+      s.name.toLowerCase().includes(q) ||
+      s.email.toLowerCase().includes(q) ||
+      s.mobile.toLowerCase().includes(q);
+    if (!matchesSearch) return false;
+    if (statusFilter === 'all') return true;
+    if (statusFilter === 'basic' || statusFilter === 'premium') return s.planTier === statusFilter;
+    if (statusFilter === 'active') return s.isActive;
+    if (statusFilter === 'inactive') return !s.isActive;
+    return s.approvalStatus === statusFilter;
+  });
 
   async function updateStudentStatus(
     id: string,
@@ -260,22 +247,17 @@ export function AdminPortal({
       approvalStatus?: 'pending' | 'approved' | 'rejected';
       isActive?: boolean;
       planTier?: PlanTier;
-      courseIds?: string[];
+      assignedCourseIds?: string[];
     },
     successMsg: string
   ) {
     try {
-      await updateAdminStudentStatus(id, {
-        approvalStatus: patch.approvalStatus,
-        isActive: patch.isActive,
-        planTier: patch.planTier,
-        assignedCourseIds: patch.courseIds,
-      });
+      await updateAdminStudent(id, patch);
       if (selectedDetail?.student.id === id) {
-        const refreshed = await fetchAdminStudentDetail(id);
+        const refreshed = await getAdminStudentDetail(id);
         setSelectedDetail(refreshed);
       }
-      await Promise.all([loadStudents(), loadOverview()]);
+      await refreshSnapshot();
       onNotify('success', successMsg);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Unable to update student.');
@@ -283,36 +265,39 @@ export function AdminPortal({
   }
 
   function openAddStudentModal() {
-    setNewStuName('');
-    setNewStuEmail('');
-    setNewStuMobile('');
-    setNewStuPassword('');
-    setShowNewStuPass(false);
-    setNewStuPlan('basic');
-    setNewStuApproved(true);
-    const firstCourse = courses.find((c) => c.isPublished) ?? courses[0];
-    setNewStuCourseIds(firstCourse ? [firstCourse.id] : []);
+    setAddName('');
+    setAddEmail('');
+    setAddMobile('');
+    setAddPassword('');
+    setAddPlan('basic');
+    const firstPublished = courses.find((c) => c.isPublished) ?? courses[0];
+    setAddCourseIds(firstPublished ? [firstPublished.id] : []);
     setAddStudentOpen(true);
+  }
+
+  function toggleAddCourse(courseId: string) {
+    setAddCourseIds((prev) =>
+      prev.includes(courseId) ? prev.filter((id) => id !== courseId) : [...prev, courseId]
+    );
   }
 
   async function handleCreateStudent(e: React.FormEvent) {
     e.preventDefault();
     setCreatingStudent(true);
     try {
-      await createAdminStudentAccount({
-        name: newStuName,
-        email: newStuEmail,
-        mobile: newStuMobile,
-        password: newStuPassword,
-        planTier: newStuPlan,
-        isApproved: newStuApproved,
-        assignedCourseIds: newStuCourseIds,
+      const created = await createAdminStudentAccount({
+        name: addName,
+        email: addEmail,
+        mobile: addMobile,
+        password: addPassword,
+        planTier: addPlan,
+        assignedCourseIds: addCourseIds,
       });
       setAddStudentOpen(false);
-      await Promise.all([loadStudents(), loadOverview()]);
-      onNotify('success', `Student account created for ${newStuName.trim()}.`);
+      await refreshSnapshot();
+      onNotify('success', `Student account created for ${created.name} (${created.email}).`);
     } catch (err) {
-      onNotify('error', formatAuthError(err));
+      onNotify('error', err instanceof Error ? err.message : 'Could not create student account.');
     } finally {
       setCreatingStudent(false);
     }
@@ -320,10 +305,10 @@ export function AdminPortal({
 
   function openEditStudentModal(s: AdminStudentRow) {
     setEditStudentTarget(s);
-    setEditStuName(s.name);
-    setEditStuEmail(s.email);
-    setEditStuMobile(s.mobile);
-    setEditStuPlan(s.planTier);
+    setEditName(s.name);
+    setEditEmail(s.email);
+    setEditMobile(s.mobile);
+    setEditPlan(s.planTier);
   }
 
   async function handleSaveEditStudent(e: React.FormEvent) {
@@ -331,36 +316,22 @@ export function AdminPortal({
     if (!editStudentTarget) return;
     setSavingEditStudent(true);
     try {
-      await updateAdminStudentStatus(editStudentTarget.id, {
-        name: editStuName,
-        email: editStuEmail,
-        mobile: editStuMobile,
-        planTier: editStuPlan,
+      await updateAdminStudent(editStudentTarget.id, {
+        name: editName,
+        email: editEmail,
+        mobile: editMobile,
+        planTier: editPlan,
       });
       if (selectedDetail?.student.id === editStudentTarget.id) {
-        const refreshed = await fetchAdminStudentDetail(editStudentTarget.id);
-        setSelectedDetail(refreshed);
+        setSelectedDetail(await getAdminStudentDetail(editStudentTarget.id));
       }
       setEditStudentTarget(null);
-      await Promise.all([loadStudents(), loadOverview()]);
-      onNotify('success', 'Student details updated.');
+      await refreshSnapshot();
+      onNotify('success', `Updated details for ${editName}.`);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Unable to update student.');
+      onNotify('error', err instanceof Error ? err.message : 'Could not update student details.');
     } finally {
       setSavingEditStudent(false);
-    }
-  }
-
-  async function handleSendEditResetEmail() {
-    if (!editStudentTarget) return;
-    setSendingEditReset(true);
-    try {
-      await requestPasswordResetEmail(editStudentTarget.email);
-      onNotify('success', `Password reset email sent to ${editStudentTarget.email}.`);
-    } catch (err) {
-      onNotify('error', formatAuthError(err));
-    } finally {
-      setSendingEditReset(false);
     }
   }
 
@@ -392,18 +363,19 @@ export function AdminPortal({
       if (courseAccessTarget.mode === 'approve') {
         await updateStudentStatus(
           courseAccessTarget.id,
-          { approvalStatus: 'approved', isActive: true, courseIds: selectedCourseIds },
+          { approvalStatus: 'approved', isActive: true, assignedCourseIds: selectedCourseIds },
           `${courseAccessTarget.name} approved with access to ${selectedCourseIds.length} ${
             selectedCourseIds.length === 1 ? 'course' : 'courses'
           }.`
         );
       } else {
-        await updateAdminStudentCourses(courseAccessTarget.id, selectedCourseIds);
+        await updateAdminStudent(courseAccessTarget.id, {
+          assignedCourseIds: selectedCourseIds,
+        });
         if (selectedDetail?.student.id === courseAccessTarget.id) {
-          const detail = await fetchAdminStudentDetail(courseAccessTarget.id);
-          setSelectedDetail(detail);
+          setSelectedDetail(await getAdminStudentDetail(courseAccessTarget.id));
         }
-        await Promise.all([loadStudents(), loadOverview()]);
+        await refreshSnapshot();
         onNotify(
           'success',
           `Course access updated for ${courseAccessTarget.name} (${selectedCourseIds.length} ${
@@ -423,7 +395,7 @@ export function AdminPortal({
     setLoadingDetail(true);
     setSelectedDetail(null);
     try {
-      const detail = await fetchAdminStudentDetail(studentId);
+      const detail = await getAdminStudentDetail(studentId);
       setSelectedDetail(detail);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Unable to load student report.');
@@ -435,13 +407,19 @@ export function AdminPortal({
   async function handleResetStudentPassword(e: React.FormEvent) {
     e.preventDefault();
     if (!resetTarget) return;
+    if (resetPasswordInput.length < 6) {
+      onNotify('error', 'New password must be at least 6 characters long.');
+      return;
+    }
     setResetting(true);
     try {
-      await requestPasswordResetEmail(resetTarget.email);
+      const msg = await resetAdminStudentPassword(resetTarget.id, resetPasswordInput);
       setResetTarget(null);
-      onNotify('success', `Password reset link sent to ${resetTarget.email}.`);
+      setResetPasswordInput('');
+      await refreshSnapshot();
+      onNotify('success', msg);
     } catch (err) {
-      onNotify('error', formatAuthError(err));
+      onNotify('error', err instanceof Error ? err.message : 'Password reset failed.');
     } finally {
       setResetting(false);
     }
@@ -454,7 +432,7 @@ export function AdminPortal({
       if (selectedDetail?.student.id === deleteStudentTarget.id) {
         setSelectedDetail(null);
       }
-      await Promise.all([loadStudents(), loadOverview()]);
+      await refreshSnapshot();
       onNotify('success', 'Student account removed.');
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Delete failed.');
@@ -481,16 +459,15 @@ export function AdminPortal({
     e.preventDefault();
     setSavingNotice(true);
     try {
-      const updated = await saveAdminNotice({
-        id: editingNotice?.id,
+      await saveAdminNotice(editingNotice?.id ?? null, {
         title: noticeTitle,
         message: noticeMessage,
         isImportant: noticeImportant,
       });
-      setNotices(updated);
+      const wasEditing = Boolean(editingNotice);
       resetNoticeForm();
-      void loadOverview();
-      onNotify('success', editingNotice ? 'Notice updated.' : 'Notice published.');
+      await refreshSnapshot();
+      onNotify('success', wasEditing ? 'Notice updated.' : 'Notice published.');
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to save notice.');
     } finally {
@@ -501,10 +478,9 @@ export function AdminPortal({
   async function handleConfirmDeleteNotice() {
     if (!deleteNoticeTarget) return;
     try {
-      const updated = await deleteAdminNotice(deleteNoticeTarget.id);
-      setNotices(updated);
+      await deleteAdminNotice(deleteNoticeTarget.id);
       if (editingNotice?.id === deleteNoticeTarget.id) resetNoticeForm();
-      void loadOverview();
+      await refreshSnapshot();
       onNotify('success', 'Notice deleted.');
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to delete notice.');
@@ -515,23 +491,28 @@ export function AdminPortal({
 
   async function handleSaveAdminCredentials(e: React.FormEvent) {
     e.preventDefault();
-    if (!newAdminPass) {
-      onNotify('error', 'Please enter a new password.');
+    if (!currentAdminPass) {
+      onNotify('error', 'Please enter your current admin password to save changes.');
       return;
     }
-    if (newAdminPass !== confirmAdminPass) {
+    if (newAdminPass && newAdminPass !== confirmAdminPass) {
       onNotify('error', 'New admin passwords do not match.');
       return;
     }
     setSavingAdminCreds(true);
     try {
-      await changeCurrentUserPassword(currentAdminPass, newAdminPass);
+      const res = await updateAdminCredentials({
+        currentPassword: currentAdminPass,
+        newAdminId,
+        newPassword: newAdminPass || undefined,
+      });
+      setAdminUser(res.admin);
       setCurrentAdminPass('');
       setNewAdminPass('');
       setConfirmAdminPass('');
-      onNotify('success', 'Admin password updated permanently.');
+      onNotify('success', res.message);
     } catch (err) {
-      onNotify('error', formatAuthError(err));
+      onNotify('error', err instanceof Error ? err.message : 'Could not update credentials.');
     } finally {
       setSavingAdminCreds(false);
     }
@@ -541,9 +522,10 @@ export function AdminPortal({
     e.preventDefault();
     setSavingAcademy(true);
     try {
-      const saved = await saveAcademyInfo(academyForm);
+      const saved = await saveAcademySettings(academyForm);
       setAcademy(saved);
-      onNotify('success', 'Academy settings saved.');
+      setAcademyForm(saved);
+      onNotify('success', 'Academy information updated.');
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to save academy settings.');
     } finally {
@@ -554,8 +536,8 @@ export function AdminPortal({
   async function handleDownloadBackup() {
     setDownloadingBackup(true);
     try {
-      const payload = await exportCloudBackup();
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const data = await exportDatabaseBackupJson();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       const dateStamp = new Date().toISOString().slice(0, 10);
@@ -565,7 +547,7 @@ export function AdminPortal({
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      onNotify('success', 'Academy backup JSON downloaded.');
+      onNotify('success', 'Full academy backup downloaded as JSON.');
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Unable to export backup.');
     } finally {
@@ -573,13 +555,25 @@ export function AdminPortal({
     }
   }
 
-  // Keep unused loader references quiet during refresh calls
-  void loadCourses;
-  void loadNotices;
-  void loadQuickLinks;
-  void loadSettings;
+  async function handleRestoreBackupFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setRestoringBackup(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await restoreDatabaseBackupJson(parsed);
+      await refreshSnapshot();
+      onNotify('success', res.message);
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : 'Unable to restore backup file.');
+    } finally {
+      setRestoringBackup(false);
+    }
+  }
 
-  const pendingQueue = students.filter((s) => s.approvalStatus === 'pending');
+  const pendingQueue = allStudents.filter((s) => s.approvalStatus === 'pending');
 
   const navItems: Array<{
     id: AdminTab;
@@ -606,6 +600,18 @@ export function AdminPortal({
       label: 'Notices',
       icon: Bell,
       count: notices.length ? notices.length : undefined,
+    },
+    {
+      id: 'tickets',
+      label: 'Support Tickets',
+      icon: LifeBuoy,
+      count: openTicketsCount > 0 ? openTicketsCount : undefined,
+    },
+    {
+      id: 'upgrade-requests',
+      label: 'Upgrade Requests',
+      icon: Crown,
+      count: pendingUpgradeCount > 0 ? pendingUpgradeCount : undefined,
     },
     { id: 'progress', label: 'Progress Reports', icon: BarChart3 },
     { id: 'settings', label: 'Account Settings', icon: Settings },
@@ -654,17 +660,17 @@ export function AdminPortal({
         </nav>
 
         <div className="p-4 border-t border-white/10 space-y-2.5">
+          <PWAInstallButton variant="dark-sidebar" onNotify={onNotify} />
           {onSwitchToStudentView && (
             <button
               type="button"
               onClick={onSwitchToStudentView}
-              className="w-full flex items-center gap-2.5 px-3.5 py-2 rounded-lg text-sm font-medium text-white bg-white/10 hover:bg-white/20 transition-colors"
+              className="w-full flex items-center gap-2.5 px-3.5 py-2 rounded-lg text-sm font-medium text-white bg-white/15 hover:bg-white/20 transition-colors"
             >
-              <BookOpen className="w-4 h-4" />
+              <Eye className="w-4 h-4" />
               <span>Student View</span>
             </button>
           )}
-          <PWAInstallButton variant="dark-sidebar" onNotify={onNotify} />
           <button
             type="button"
             onClick={onLogout}
@@ -722,6 +728,7 @@ export function AdminPortal({
               })}
             </nav>
             <div className="p-4 border-t border-white/10 space-y-2.5">
+              <PWAInstallButton variant="dark-sidebar" onNotify={onNotify} />
               {onSwitchToStudentView && (
                 <button
                   type="button"
@@ -731,11 +738,10 @@ export function AdminPortal({
                   }}
                   className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg text-sm font-medium text-white bg-white/15"
                 >
-                  <BookOpen className="w-4 h-4" />
+                  <Eye className="w-4 h-4" />
                   <span>Student View</span>
                 </button>
               )}
-              <PWAInstallButton variant="dark-sidebar" onNotify={onNotify} />
               <button
                 type="button"
                 onClick={onLogout}
@@ -772,15 +778,10 @@ export function AdminPortal({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <PWAInstallButton variant="header" onNotify={onNotify} />
             <button
               type="button"
               onClick={() => {
-                void loadOverview();
-                void loadStudents();
-                void loadCourses();
-                void loadQuickLinks();
-                void loadNotices();
+                void refreshSnapshot();
                 onNotify('info', 'Dashboard data refreshed.');
               }}
               className="px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold text-[#4C1D95] border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg transition-colors whitespace-nowrap shrink-0"
@@ -975,14 +976,14 @@ export function AdminPortal({
                     <div>
                       <h1 className="text-2xl font-bold text-[#19122B]">Student Management</h1>
                       <p className="text-sm text-[#5B5273] mt-1">
-                        Add students directly, review registrations, edit details, manage course
-                        access, and inspect individual learning reports.
+                        Create student accounts, approve or deactivate access, assign courses, edit
+                        details, and inspect individual learning records.
                       </p>
                     </div>
                     <button
                       type="button"
                       onClick={openAddStudentModal}
-                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0"
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold rounded-xl transition-colors whitespace-nowrap shrink-0"
                     >
                       <UserPlus className="w-4 h-4" />
                       <span>Add Student</span>
@@ -1132,23 +1133,9 @@ export function AdminPortal({
                               </td>
                               <td className="py-3.5 px-4 text-xs text-[#5B5273] whitespace-nowrap">
                                 <div>{formatDateTime(s.lastLoginAt)}</div>
-                                {typeof s.activeDevicesCount === 'number' && s.activeDevicesCount > 0 && (
-                                  <div className="text-[11px] font-semibold text-[#4C1D95] mt-0.5">
-                                    {s.activeDevicesCount}/2 devices active
-                                  </div>
-                                )}
                               </td>
                               <td className="py-3.5 px-4">
                                 <div className="flex items-center justify-end gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => openEditStudentModal(s)}
-                                    className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] rounded-lg border border-[#E5E0F2]"
-                                    title="Edit student details"
-                                    aria-label="Edit student"
-                                  >
-                                    <Pencil className="w-3.5 h-3.5" />
-                                  </button>
                                   {s.approvalStatus !== 'approved' && (
                                     <button
                                       type="button"
@@ -1206,6 +1193,15 @@ export function AdminPortal({
                                   )}
                                   <button
                                     type="button"
+                                    onClick={() => openEditStudentModal(s)}
+                                    className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] rounded-lg border border-[#E5E0F2]"
+                                    title="Edit student details"
+                                    aria-label="Edit student details"
+                                  >
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
                                     onClick={() => setResetTarget(s)}
                                     className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] rounded-lg border border-[#E5E0F2]"
                                     title="Send password reset email"
@@ -1251,10 +1247,16 @@ export function AdminPortal({
               {tab === 'courses' && (
                 <AdminCourseManager
                   courses={courses}
-                  onCoursesChange={setCourses}
+                  onCoursesChange={(next) => {
+                    snapshotSeqRef.current += 1;
+                    setCourses(next);
+                  }}
                   modules={modules}
-                  onModulesChange={setModules}
-                  onRefreshStats={() => void loadOverview()}
+                  onModulesChange={(next) => {
+                    snapshotSeqRef.current += 1;
+                    setModules(next);
+                  }}
+                  onRefreshStats={() => void refreshSnapshot()}
                   onNotify={onNotify}
                 />
               )}
@@ -1264,6 +1266,25 @@ export function AdminPortal({
                 <AdminQuickLinksManager
                   links={quickLinks}
                   onLinksChange={setQuickLinks}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {/* ========= C1B. SUPPORT TICKETS MANAGEMENT ========= */}
+              {tab === 'tickets' && (
+                <AdminTicketsManager
+                  tickets={tickets}
+                  onTicketsChange={setTickets}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {/* ========= C1C. UPGRADE REQUESTS MANAGEMENT ========= */}
+              {tab === 'upgrade-requests' && (
+                <AdminUpgradeRequestsManager
+                  requests={upgradeRequests}
+                  onRequestsChange={setUpgradeRequests}
+                  onStudentUpgraded={() => void refreshSnapshot()}
                   onNotify={onNotify}
                 />
               )}
@@ -1509,18 +1530,30 @@ export function AdminPortal({
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 animate-fade-in">
                   <section className="bg-white rounded-2xl border border-[#E5E0F2] p-6 space-y-5">
                     <div>
-                      <h1 className="text-xl font-bold text-[#19122B]">Change Admin Password</h1>
+                      <h1 className="text-xl font-bold text-[#19122B]">Admin Credentials</h1>
                       <p className="text-sm text-[#5B5273] mt-1">
-                        Your administrator email ({adminUser.adminId}) and password stay saved
-                        permanently across every site update and only change when you update them
-                        here.
+                        Your Admin ID and password stay saved permanently for life once set — they
+                        are never reset on restart and only change when you update them here.
                       </p>
                     </div>
 
                     <form onSubmit={handleSaveAdminCredentials} className="space-y-4">
                       <div>
                         <label className="block text-sm font-medium text-[#19122B] mb-1">
-                          Current Password
+                          Admin ID
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          minLength={4}
+                          value={newAdminId}
+                          onChange={(e) => setNewAdminId(e.target.value)}
+                          className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-sm font-medium text-[#19122B] mb-1">
+                          Current Password (required to save changes)
                         </label>
                         <input
                           type="password"
@@ -1532,15 +1565,14 @@ export function AdminPortal({
                       </div>
                       <div>
                         <label className="block text-sm font-medium text-[#19122B] mb-1">
-                          New Password
+                          New Password (leave blank to keep current)
                         </label>
                         <input
                           type="password"
-                          required
-                          minLength={6}
+                          minLength={8}
                           value={newAdminPass}
                           onChange={(e) => setNewAdminPass(e.target.value)}
-                          placeholder="Minimum 6 characters"
+                          placeholder="Minimum 8 characters"
                           className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
                         />
                       </div>
@@ -1550,8 +1582,7 @@ export function AdminPortal({
                         </label>
                         <input
                           type="password"
-                          required
-                          minLength={6}
+                          minLength={8}
                           value={confirmAdminPass}
                           onChange={(e) => setConfirmAdminPass(e.target.value)}
                           className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
@@ -1562,7 +1593,7 @@ export function AdminPortal({
                         disabled={savingAdminCreds}
                         className="px-5 py-2.5 bg-[#250B52] hover:bg-[#3B0764] disabled:opacity-60 text-white text-sm font-semibold rounded-lg"
                       >
-                        {savingAdminCreds ? 'Updating…' : 'Update Admin Password'}
+                        {savingAdminCreds ? 'Updating…' : 'Update Credentials'}
                       </button>
                     </form>
                   </section>
@@ -1673,12 +1704,11 @@ export function AdminPortal({
                           <ShieldCheck className="w-5 h-5" />
                         </div>
                         <div>
-                          <h2 className="text-lg font-bold text-[#19122B]">Data Protection &amp; Export</h2>
+                          <h2 className="text-lg font-bold text-[#19122B]">Backup &amp; Restore</h2>
                           <p className="text-sm text-[#5B5273] mt-0.5 leading-relaxed">
-                            All student accounts, passwords, course enrollments, watch progress,
-                            courses, lessons, quick links, and notices are stored persistently in
-                            shared cloud storage and stay intact across every site update and on
-                            every device. You can download a JSON copy anytime for your records.
+                            Download a full JSON backup of your students, course access, video
+                            progress, courses, modules, lessons, quick links, notices, and support
+                            tickets anytime. You can restore it with one click whenever needed.
                           </p>
                         </div>
                       </div>
@@ -1696,8 +1726,24 @@ export function AdminPortal({
                         ) : (
                           <Download className="w-4 h-4" />
                         )}
-                        <span>{downloadingBackup ? 'Preparing Export…' : 'Export Academy Data (JSON)'}</span>
+                        <span>{downloadingBackup ? 'Preparing Backup…' : 'Download Backup (JSON)'}</span>
                       </button>
+
+                      <label className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-white hover:bg-[#F5F2FF] border border-[#DDD6FE] text-[#4C1D95] text-sm font-semibold rounded-lg transition-colors cursor-pointer">
+                        {restoringBackup ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <KeyRound className="w-4 h-4" />
+                        )}
+                        <span>{restoringBackup ? 'Restoring…' : 'Restore Backup (JSON)'}</span>
+                        <input
+                          type="file"
+                          accept="application/json,.json"
+                          className="sr-only"
+                          disabled={restoringBackup}
+                          onChange={(e) => void handleRestoreBackupFile(e)}
+                        />
+                      </label>
                     </div>
                   </section>
                 </div>
@@ -1868,22 +1914,271 @@ export function AdminPortal({
         </div>
       )}
 
-      {/* Send Password Reset Email Modal */}
+      {/* Add Student Modal */}
+      {addStudentOpen && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#19122B]/60 sm:backdrop-blur-[2px] overflow-y-auto">
+          <form
+            onSubmit={handleCreateStudent}
+            className="w-full max-w-lg bg-white rounded-2xl border border-[#E5E0F2] shadow-2xl overflow-hidden my-6 animate-fade-in"
+          >
+            <div className="px-5 py-4 border-b border-[#E5E0F2] bg-[#FAF9FE] flex items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold text-[#5B21B6]">Create Account</p>
+                <h3 className="text-base font-bold text-[#19122B]">Add New Student</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddStudentOpen(false)}
+                className="p-1.5 text-[#5B5273] hover:text-[#19122B] rounded-lg"
+                aria-label="Close modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3.5 max-h-[75vh] overflow-y-auto">
+              <div>
+                <label className="block text-xs font-semibold text-[#19122B] mb-1">Full Name</label>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  value={addName}
+                  onChange={(e) => setAddName(e.target.value)}
+                  className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#19122B] mb-1">Email ID</label>
+                  <input
+                    type="email"
+                    required
+                    value={addEmail}
+                    onChange={(e) => setAddEmail(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#19122B] mb-1">Mobile Number</label>
+                  <input
+                    type="tel"
+                    required
+                    value={addMobile}
+                    onChange={(e) => setAddMobile(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-[#19122B] mb-1">
+                    Temporary Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={addPassword}
+                    onChange={(e) => setAddPassword(e.target.value)}
+                    placeholder="Minimum 6 characters"
+                    className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#19122B] mb-1">Plan</label>
+                  <select
+                    value={addPlan}
+                    onChange={(e) => setAddPlan(e.target.value as PlanTier)}
+                    className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm bg-white"
+                  >
+                    <option value="basic">Basic</option>
+                    <option value="premium">Premium</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#19122B] mb-1.5">
+                  Course Access ({addCourseIds.length} selected)
+                </label>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {courses.map((course) => {
+                    const checked = addCourseIds.includes(course.id);
+                    return (
+                      <label
+                        key={course.id}
+                        className={`flex items-start gap-2.5 p-2.5 rounded-lg border cursor-pointer text-xs ${
+                          checked
+                            ? 'bg-[#F5F2FF] border-[#7C3AED]'
+                            : 'bg-white border-[#E5E0F2] hover:bg-[#FAF9FE]'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleAddCourse(course.id)}
+                          className="w-4 h-4 mt-0.5 accent-[#4C1D95] shrink-0"
+                        />
+                        <span className="font-semibold text-[#19122B] leading-snug">
+                          {course.title}
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+              <p className="text-[11px] text-[#7C7394]">
+                The student account is approved immediately and stays saved permanently across
+                updates. A verification link is sent to the student&apos;s email automatically.
+              </p>
+              <div className="flex justify-end gap-2.5 pt-2 border-t border-[#EFEBF7]">
+                <button
+                  type="button"
+                  onClick={() => setAddStudentOpen(false)}
+                  className="px-4 py-2 text-sm font-medium text-[#5B5273] border border-[#E5E0F2] rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingStudent}
+                  className="px-5 py-2 text-sm font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 rounded-lg inline-flex items-center gap-2"
+                >
+                  {creatingStudent && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>{creatingStudent ? 'Creating…' : 'Create Student'}</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Student Modal */}
+      {editStudentTarget && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#19122B]/60 sm:backdrop-blur-[2px]">
+          <form
+            onSubmit={handleSaveEditStudent}
+            className="w-full max-w-md bg-white rounded-2xl border border-[#E5E0F2] shadow-2xl p-6 space-y-4 animate-fade-in"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-lg font-semibold text-[#19122B]">Edit Student Details</h3>
+              <button
+                type="button"
+                onClick={() => setEditStudentTarget(null)}
+                className="p-1 text-[#5B5273] hover:text-[#19122B]"
+                aria-label="Close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#19122B] mb-1">Full Name</label>
+              <input
+                type="text"
+                required
+                minLength={2}
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#19122B] mb-1">Email ID</label>
+              <input
+                type="email"
+                required
+                value={editEmail}
+                onChange={(e) => setEditEmail(e.target.value)}
+                className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-[#19122B] mb-1">Mobile Number</label>
+                <input
+                  type="tel"
+                  required
+                  value={editMobile}
+                  onChange={(e) => setEditMobile(e.target.value)}
+                  className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#19122B] mb-1">Plan</label>
+                <select
+                  value={editPlan}
+                  onChange={(e) => setEditPlan(e.target.value as PlanTier)}
+                  className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm bg-white"
+                >
+                  <option value="basic">Basic</option>
+                  <option value="premium">Premium</option>
+                </select>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const target = editStudentTarget;
+                setEditStudentTarget(null);
+                setResetTarget(target);
+              }}
+              className="w-full py-2 px-3 border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] text-[#4C1D95] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2"
+            >
+              <Mail className="w-3.5 h-3.5" />
+              <span>Set New Student Password</span>
+            </button>
+            <div className="flex justify-end gap-2.5 pt-2 border-t border-[#EFEBF7]">
+              <button
+                type="button"
+                onClick={() => setEditStudentTarget(null)}
+                className="px-4 py-2 text-sm font-medium text-[#5B5273] border border-[#E5E0F2] rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingEditStudent}
+                className="px-4 py-2 text-sm font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 rounded-lg"
+              >
+                {savingEditStudent ? 'Saving…' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Reset Student Password Modal */}
       {resetTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/55 sm:backdrop-blur-[2px]">
           <form
             onSubmit={handleResetStudentPassword}
             className="w-full max-w-md bg-white rounded-2xl border border-[#E5E0F2] shadow-xl p-6 space-y-4 animate-fade-in"
           >
-            <h3 className="text-lg font-semibold text-[#19122B]">Send Password Reset Link</h3>
+            <h3 className="text-lg font-semibold text-[#19122B]">Reset Student Password</h3>
             <p className="text-sm text-[#5B5273] leading-relaxed">
-              Send a secure password reset email to <strong>{resetTarget.name}</strong> (
-              {resetTarget.email}) so they can choose a new password.
+              Set a new temporary password for <strong>{resetTarget.name}</strong> ({resetTarget.email}
+              ). All previous devices will be signed out immediately.
             </p>
+            <div>
+              <label className="block text-sm font-medium text-[#19122B] mb-1">
+                New Temporary Password
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={resetPasswordInput}
+                onChange={(e) => setResetPasswordInput(e.target.value)}
+                placeholder="Minimum 6 characters"
+                className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
+              />
+            </div>
             <div className="flex justify-end gap-3 pt-2">
               <button
                 type="button"
-                onClick={() => setResetTarget(null)}
+                onClick={() => {
+                  setResetTarget(null);
+                  setResetPasswordInput('');
+                }}
                 className="px-4 py-2 text-sm font-medium text-[#5B5273] border border-[#E5E0F2] rounded-lg"
               >
                 Cancel
@@ -1894,273 +2189,7 @@ export function AdminPortal({
                 className="px-4 py-2 text-sm font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 rounded-lg inline-flex items-center gap-2"
               >
                 {resetting && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>{resetting ? 'Sending…' : 'Send Reset Email'}</span>
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Add Student Modal */}
-      {addStudentOpen && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#19122B]/60 sm:backdrop-blur-[2px] overflow-y-auto">
-          <form
-            onSubmit={handleCreateStudent}
-            className="w-full max-w-lg bg-white rounded-2xl border border-[#E5E0F2] shadow-2xl overflow-hidden my-6 animate-fade-in"
-          >
-            <div className="px-5 py-4 border-b border-[#E5E0F2] bg-[#FAF9FE] flex items-center justify-between gap-3">
-              <div>
-                <h3 className="text-base font-bold text-[#19122B]">Add New Student</h3>
-                <p className="text-xs text-[#5B5273]">
-                  Create a student ID and password with immediate course access.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setAddStudentOpen(false)}
-                className="p-1.5 text-[#5B5273] hover:text-[#19122B] rounded-lg"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="p-5 space-y-4 max-h-[70vh] overflow-y-auto">
-              <div>
-                <label className="block text-xs font-semibold text-[#5B5273] mb-1">Full Name</label>
-                <input
-                  type="text"
-                  required
-                  minLength={2}
-                  value={newStuName}
-                  onChange={(e) => setNewStuName(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[#5B5273] mb-1">Email ID</label>
-                  <input
-                    type="email"
-                    required
-                    value={newStuEmail}
-                    onChange={(e) => setNewStuEmail(e.target.value)}
-                    className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#5B5273] mb-1">
-                    Mobile Number
-                  </label>
-                  <input
-                    type="tel"
-                    required
-                    value={newStuMobile}
-                    onChange={(e) => setNewStuMobile(e.target.value)}
-                    className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[#5B5273] mb-1">
-                    Login Password
-                  </label>
-                  <div className="relative">
-                    <input
-                      type={showNewStuPass ? 'text' : 'password'}
-                      required
-                      minLength={6}
-                      value={newStuPassword}
-                      onChange={(e) => setNewStuPassword(e.target.value)}
-                      placeholder="Min 6 characters"
-                      className="w-full pl-3.5 pr-9 py-2 rounded-lg border border-[#DCD5EC] text-sm"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowNewStuPass((v) => !v)}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-[#7C7394]"
-                    >
-                      {showNewStuPass ? (
-                        <EyeOff className="w-3.5 h-3.5" />
-                      ) : (
-                        <Eye className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#5B5273] mb-1">Plan Tier</label>
-                  <select
-                    value={newStuPlan}
-                    onChange={(e) => setNewStuPlan(e.target.value as PlanTier)}
-                    className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm bg-white"
-                  >
-                    <option value="basic">Basic</option>
-                    <option value="premium">Premium</option>
-                  </select>
-                </div>
-              </div>
-
-              <label className="flex items-center gap-2.5 text-sm text-[#19122B] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={newStuApproved}
-                  onChange={(e) => setNewStuApproved(e.target.checked)}
-                  className="w-4 h-4 accent-[#4C1D95]"
-                />
-                <span>Approved &amp; Active immediately</span>
-              </label>
-
-              {courses.length > 0 && (
-                <div className="space-y-2 pt-1">
-                  <p className="text-xs font-semibold text-[#5B5273]">Assign Courses</p>
-                  <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                    {courses.map((c) => {
-                      const checked = newStuCourseIds.includes(c.id);
-                      return (
-                        <label
-                          key={c.id}
-                          className={`flex items-center gap-2.5 p-2.5 rounded-xl border text-xs cursor-pointer ${
-                            checked
-                              ? 'bg-[#F5F2FF] border-[#7C3AED] text-[#19122B] font-semibold'
-                              : 'bg-white border-[#E5E0F2] text-[#5B5273]'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              setNewStuCourseIds((prev) =>
-                                prev.includes(c.id)
-                                  ? prev.filter((x) => x !== c.id)
-                                  : [...prev, c.id]
-                              )
-                            }
-                            className="w-4 h-4 accent-[#4C1D95] shrink-0"
-                          />
-                          <span className="truncate">{c.title}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <div className="px-5 py-3.5 border-t border-[#E5E0F2] bg-[#FAF9FE] flex justify-end gap-2.5">
-              <button
-                type="button"
-                onClick={() => setAddStudentOpen(false)}
-                className="px-4 py-2 text-sm font-medium text-[#5B5273] border border-[#E5E0F2] bg-white rounded-lg"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={creatingStudent}
-                className="px-5 py-2 bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 text-white text-sm font-semibold rounded-lg inline-flex items-center gap-2"
-              >
-                {creatingStudent && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>Create Student</span>
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* Edit Student Details Modal */}
-      {editStudentTarget && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#19122B]/60 sm:backdrop-blur-[2px]">
-          <form
-            onSubmit={handleSaveEditStudent}
-            className="w-full max-w-md bg-white rounded-2xl border border-[#E5E0F2] shadow-2xl overflow-hidden animate-fade-in"
-          >
-            <div className="px-5 py-4 border-b border-[#E5E0F2] bg-[#FAF9FE] flex items-center justify-between">
-              <h3 className="text-base font-bold text-[#19122B]">Edit Student Details</h3>
-              <button
-                type="button"
-                onClick={() => setEditStudentTarget(null)}
-                className="p-1.5 text-[#5B5273] hover:text-[#19122B] rounded-lg"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-            <div className="p-5 space-y-3.5">
-              <div>
-                <label className="block text-xs font-semibold text-[#5B5273] mb-1">Full Name</label>
-                <input
-                  type="text"
-                  required
-                  minLength={2}
-                  value={editStuName}
-                  onChange={(e) => setEditStuName(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#5B5273] mb-1">Email ID</label>
-                <input
-                  type="email"
-                  required
-                  value={editStuEmail}
-                  onChange={(e) => setEditStuEmail(e.target.value)}
-                  className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-[#5B5273] mb-1">Mobile</label>
-                  <input
-                    type="tel"
-                    required
-                    value={editStuMobile}
-                    onChange={(e) => setEditStuMobile(e.target.value)}
-                    className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-[#5B5273] mb-1">Plan Tier</label>
-                  <select
-                    value={editStuPlan}
-                    onChange={(e) => setEditStuPlan(e.target.value as PlanTier)}
-                    className="w-full px-3.5 py-2 rounded-lg border border-[#DCD5EC] text-sm bg-white"
-                  >
-                    <option value="basic">Basic</option>
-                    <option value="premium">Premium</option>
-                  </select>
-                </div>
-              </div>
-              <div className="pt-2 border-t border-[#EFEBF7]">
-                <button
-                  type="button"
-                  disabled={sendingEditReset}
-                  onClick={() => void handleSendEditResetEmail()}
-                  className="w-full py-2 px-3 rounded-lg bg-[#F5F2FF] hover:bg-[#EDE9FE] border border-[#DDD6FE] text-[#4C1D95] text-xs font-semibold inline-flex items-center justify-center gap-2"
-                >
-                  {sendingEditReset ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <KeyRound className="w-3.5 h-3.5" />
-                  )}
-                  <span>Send Password Reset Email</span>
-                </button>
-              </div>
-            </div>
-            <div className="px-5 py-3.5 border-t border-[#E5E0F2] bg-[#FAF9FE] flex justify-end gap-2.5">
-              <button
-                type="button"
-                onClick={() => setEditStudentTarget(null)}
-                className="px-4 py-2 text-sm font-medium text-[#5B5273] border border-[#E5E0F2] bg-white rounded-lg"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={savingEditStudent}
-                className="px-5 py-2 bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-60 text-white text-sm font-semibold rounded-lg inline-flex items-center gap-2"
-              >
-                {savingEditStudent && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>Save Changes</span>
+                <span>{resetting ? 'Updating…' : 'Reset Password'}</span>
               </button>
             </div>
           </form>

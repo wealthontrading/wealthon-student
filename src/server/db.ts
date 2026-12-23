@@ -166,12 +166,45 @@ export function initDatabase(): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS support_tickets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      student_name TEXT NOT NULL,
+      student_email TEXT NOT NULL,
+      student_mobile TEXT NOT NULL DEFAULT '',
+      subject TEXT NOT NULL DEFAULT 'Course Support Request',
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'replied', 'resolved')),
+      admin_reply TEXT NOT NULL DEFAULT '',
+      replied_at TEXT,
+      student_has_unread_reply INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS upgrade_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      student_name TEXT NOT NULL,
+      student_email TEXT NOT NULL,
+      student_mobile TEXT NOT NULL DEFAULT '',
+      current_plan TEXT NOT NULL DEFAULT 'basic',
+      amount_inr INTEGER NOT NULL DEFAULT 1000,
+      wants_upgrade INTEGER NOT NULL DEFAULT 1,
+      note TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'declined')),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_lessons_module ON lessons(module_id, sort_order);
     CREATE INDEX IF NOT EXISTS idx_progress_student ON lesson_progress(student_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_type, user_id);
     CREATE INDEX IF NOT EXISTS idx_notice_reads_student ON notice_reads(student_id);
     CREATE INDEX IF NOT EXISTS idx_quick_links_order ON quick_links(sort_order, id);
     CREATE INDEX IF NOT EXISTS idx_student_courses_course ON student_courses(course_id);
+    CREATE INDEX IF NOT EXISTS idx_tickets_student ON support_tickets(student_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_upgrade_requests_student ON upgrade_requests(student_id, created_at);
   `);
 
   const now = new Date().toISOString();
@@ -282,141 +315,145 @@ export function initDatabase(): void {
     .get() as { value: string } | undefined;
 
   if (!importedFlag) {
-    // Safety guard: never wipe existing modules automatically even if settings flag was altered
+    // Safety guard: never re-seed once any modules or courses exist, and always persist the flag
     const existingModCount = (
       db.prepare('SELECT COUNT(*) AS count FROM modules').get() as { count: number }
     ).count;
-    if (existingModCount === 0) {
+    const existingCourseCount = (
+      db.prepare('SELECT COUNT(*) AS count FROM courses').get() as { count: number }
+    ).count;
+    if (existingModCount === 0 && existingCourseCount === 0) {
       const wealthOnCourse = [
-      {
-        title: 'Module 01 - Basics of Stock Market (Beginner)',
-        description: 'Foundation classes covering stock market essentials for beginners.',
-        lessons: [
-          {
-            title: 'Class 1',
-            description: 'Basics of Stock Market — Recorded Class 1.',
-            videoId: '_sdfew3BfAU',
-            thumb: '/assets/aistudio/thumbnails/v2_m1_class1.jpg',
-            durationSeconds: 0,
-          },
-          {
-            title: 'Class 2',
-            description: 'Basics of Stock Market — Recorded Class 2.',
-            videoId: 'Zi35tP9em5Y',
-            thumb: '/assets/aistudio/thumbnails/v2_m1_class2.jpg',
-            durationSeconds: 0,
-          },
-          {
-            title: 'Class 3',
-            description: 'Basics of Stock Market — Recorded Class 3.',
-            videoId: 'RIk4UMBUN3c',
-            thumb: '/assets/aistudio/thumbnails/v2_m1_class3.jpg',
-            durationSeconds: 0,
-          },
-        ],
-      },
-      {
-        title: 'Module 02 – Intraday Trading (Beginner)',
-        description: 'Core intraday trading concepts and beginner execution fundamentals.',
-        lessons: [
-          {
-            title: 'Class 1',
-            description: 'Intraday Trading (Beginner) — Recorded Class 1.',
-            videoId: '-n9hxzrgllc',
-            thumb: '/assets/aistudio/thumbnails/v2_m2_class1.jpg',
-            durationSeconds: 0,
-          },
-        ],
-      },
-      {
-        title: 'Module 03 - Candlestick Basics (Beginner)',
-        description: 'Learn candlestick anatomy, buyer/seller psychology, and key patterns.',
-        lessons: [
-          {
-            title: 'Class 1',
-            description: 'Candlestick Basics (Beginner) — Recorded Class 1.',
-            videoId: 'lNqpzE8rvnA',
-            thumb: '/assets/aistudio/thumbnails/v2_m3_class1.jpg',
-            durationSeconds: 0,
-          },
-        ],
-      },
-      {
-        title: 'Module 4 – Understanding the Trading Chart Interface',
-        description: 'Navigate trading charts, timeframes, tools, and workspace layouts confidently.',
-        lessons: [
-          {
-            title: 'Class 1',
-            description: 'Understanding the Trading Chart Interface — Recorded Class 1.',
-            videoId: 'DOtiOkF_cMU',
-            thumb: '/assets/aistudio/thumbnails/v2_m4_class1.jpg',
-            durationSeconds: 0,
-          },
-        ],
-      },
-      {
-        title: 'Module 5 – Understanding the Option Chain (Beginner Level)',
-        description: 'Read calls, puts, strikes, moneyness, and option chain structure.',
-        lessons: [
-          {
-            title: 'Class 1',
-            description: 'Understanding the Option Chain (Beginner Level) — Recorded Class 1.',
-            videoId: '-VDP6RL82RY',
-            thumb: '/assets/aistudio/thumbnails/v2_m5_class1.jpg',
-            durationSeconds: 0,
-          },
-        ],
-      },
-      {
-        title: 'Module 6 – Ready-Made Algo Deployment Guidance (Important)',
-        description: 'Step-by-step guidance for deploying the ready-made algorithmic setup safely.',
-        lessons: [
-          {
-            title: 'Algo Deploy Guidance Video 1',
-            description: 'Ready-Made Algo Deployment Guidance — Video 1.',
-            videoId: 'ob4_toCSULs',
-            thumb: '/assets/aistudio/thumbnails/v2_m6_video1.jpg',
-            durationSeconds: 0,
-          },
-        ],
-      },
-    ];
+        {
+          title: 'Module 01 - Basics of Stock Market (Beginner)',
+          description: 'Foundation classes covering stock market essentials for beginners.',
+          lessons: [
+            {
+              title: 'Class 1',
+              description: 'Basics of Stock Market — Recorded Class 1.',
+              videoId: '_sdfew3BfAU',
+              thumb: '/assets/aistudio/thumbnails/v2_m1_class1.jpg',
+              durationSeconds: 0,
+            },
+            {
+              title: 'Class 2',
+              description: 'Basics of Stock Market — Recorded Class 2.',
+              videoId: 'Zi35tP9em5Y',
+              thumb: '/assets/aistudio/thumbnails/v2_m1_class2.jpg',
+              durationSeconds: 0,
+            },
+            {
+              title: 'Class 3',
+              description: 'Basics of Stock Market — Recorded Class 3.',
+              videoId: 'RIk4UMBUN3c',
+              thumb: '/assets/aistudio/thumbnails/v2_m1_class3.jpg',
+              durationSeconds: 0,
+            },
+          ],
+        },
+        {
+          title: 'Module 02 – Intraday Trading (Beginner)',
+          description: 'Core intraday trading concepts and beginner execution fundamentals.',
+          lessons: [
+            {
+              title: 'Class 1',
+              description: 'Intraday Trading (Beginner) — Recorded Class 1.',
+              videoId: '-n9hxzrgllc',
+              thumb: '/assets/aistudio/thumbnails/v2_m2_class1.jpg',
+              durationSeconds: 0,
+            },
+          ],
+        },
+        {
+          title: 'Module 03 - Candlestick Basics (Beginner)',
+          description: 'Learn candlestick anatomy, buyer/seller psychology, and key patterns.',
+          lessons: [
+            {
+              title: 'Class 1',
+              description: 'Candlestick Basics (Beginner) — Recorded Class 1.',
+              videoId: 'lNqpzE8rvnA',
+              thumb: '/assets/aistudio/thumbnails/v2_m3_class1.jpg',
+              durationSeconds: 0,
+            },
+          ],
+        },
+        {
+          title: 'Module 4 – Understanding the Trading Chart Interface',
+          description: 'Navigate trading charts, timeframes, tools, and workspace layouts confidently.',
+          lessons: [
+            {
+              title: 'Class 1',
+              description: 'Understanding the Trading Chart Interface — Recorded Class 1.',
+              videoId: 'DOtiOkF_cMU',
+              thumb: '/assets/aistudio/thumbnails/v2_m4_class1.jpg',
+              durationSeconds: 0,
+            },
+          ],
+        },
+        {
+          title: 'Module 5 – Understanding the Option Chain (Beginner Level)',
+          description: 'Read calls, puts, strikes, moneyness, and option chain structure.',
+          lessons: [
+            {
+              title: 'Class 1',
+              description: 'Understanding the Option Chain (Beginner Level) — Recorded Class 1.',
+              videoId: '-VDP6RL82RY',
+              thumb: '/assets/aistudio/thumbnails/v2_m5_class1.jpg',
+              durationSeconds: 0,
+            },
+          ],
+        },
+        {
+          title: 'Module 6 – Ready-Made Algo Deployment Guidance (Important)',
+          description: 'Step-by-step guidance for deploying the ready-made algorithmic setup safely.',
+          lessons: [
+            {
+              title: 'Algo Deploy Guidance Video 1',
+              description: 'Ready-Made Algo Deployment Guidance — Video 1.',
+              videoId: 'ob4_toCSULs',
+              thumb: '/assets/aistudio/thumbnails/v2_m6_video1.jpg',
+              durationSeconds: 0,
+            },
+          ],
+        },
+      ];
 
-    const insertMod = db.prepare(
-      'INSERT INTO modules (title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)'
-    );
-    const insertLesson = db.prepare(
-      `INSERT INTO lessons
-        (module_id, title, description, youtube_url, youtube_video_id, thumbnail_url, duration_seconds, sort_order, is_published, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-    );
+      const insertMod = db.prepare(
+        'INSERT INTO modules (title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)'
+      );
+      const insertLesson = db.prepare(
+        `INSERT INTO lessons
+          (module_id, title, description, youtube_url, youtube_video_id, thumbnail_url, duration_seconds, sort_order, is_published, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
+      );
 
-    wealthOnCourse.forEach((mod, mIdx) => {
-      const modRes = insertMod.run(mod.title, mod.description, mIdx + 1, now, now);
-      const moduleId = Number(modRes.lastInsertRowid);
-      mod.lessons.forEach((lesson, lIdx) => {
-        insertLesson.run(
-          moduleId,
-          lesson.title,
-          lesson.description,
-          `https://www.youtube.com/watch?v=${lesson.videoId}`,
-          lesson.videoId,
-          lesson.thumb,
-          lesson.durationSeconds,
-          lIdx + 1,
-          now,
-          now
-        );
+      wealthOnCourse.forEach((mod, mIdx) => {
+        const modRes = insertMod.run(mod.title, mod.description, mIdx + 1, now, now);
+        const moduleId = Number(modRes.lastInsertRowid);
+        mod.lessons.forEach((lesson, lIdx) => {
+          insertLesson.run(
+            moduleId,
+            lesson.title,
+            lesson.description,
+            `https://www.youtube.com/watch?v=${lesson.videoId}`,
+            lesson.videoId,
+            lesson.thumb,
+            lesson.durationSeconds,
+            lIdx + 1,
+            now,
+            now
+          );
+        });
       });
-    });
-
-      db.prepare(
-        "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('seeded_wealthon_drive_v1', '1', ?)"
-      ).run(now);
-      db.prepare(
-        "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('cleared_initial_demo_v1', '1', ?)"
-      ).run(now);
     }
+
+    // Always mark seeded so deleting all modules later can NEVER re-insert defaults
+    db.prepare(
+      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('seeded_wealthon_drive_v1', '1', ?)"
+    ).run(now);
+    db.prepare(
+      "INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES ('cleared_initial_demo_v1', '1', ?)"
+    ).run(now);
   }
 
   // One-time cleanup: clear placeholder 1800s/1200s Drive video durations so wrong minutes are not shown
@@ -711,6 +748,10 @@ export function initDatabase(): void {
   if (!multiCourseMigrated) {
     db.exec('BEGIN TRANSACTION;');
     try {
+      const existingCourseTotal = (
+        db.prepare('SELECT COUNT(*) AS count FROM courses').get() as { count: number }
+      ).count;
+
       const insertCourse = db.prepare(
         `INSERT INTO courses (title, description, thumbnail_url, badge, sort_order, is_published, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
@@ -720,7 +761,7 @@ export function initDatabase(): void {
       let flagshipCourse = db
         .prepare('SELECT id FROM courses WHERE sort_order = 1 ORDER BY id ASC LIMIT 1')
         .get() as { id: number } | undefined;
-      if (!flagshipCourse) {
+      if (!flagshipCourse && existingCourseTotal === 0) {
         const res1 = insertCourse.run(
           'Ready Made Algo Full Guidance & Basics of Indian Stock Market',
           'Step-by-step recorded video training covering Indian stock market basics, intraday trading, candlesticks, chart reading, option chain fundamentals, and ready-made algo deployment guidance.',
@@ -733,106 +774,111 @@ export function initDatabase(): void {
         flagshipCourse = { id: Number(res1.lastInsertRowid) };
       }
 
-      // Attach all existing modules without a course_id to the flagship course (preserves every ID, lesson & progress)
-      db.prepare('UPDATE modules SET course_id = ? WHERE course_id IS NULL OR course_id = 0').run(
-        flagshipCourse.id
-      );
+      if (flagshipCourse) {
+        // Attach all existing modules without a course_id to the flagship course (preserves every ID, lesson & progress)
+        db.prepare('UPDATE modules SET course_id = ? WHERE course_id IS NULL OR course_id = 0').run(
+          flagshipCourse.id
+        );
 
-      // Update default academy courseName display to match the flagship course title
-      db.prepare(
-        "UPDATE academy_settings SET value = 'Ready Made Algo Full Guidance & Basics of Indian Stock Market', updated_at = ? WHERE key = 'courseName' AND value IN ('Algo Trading Setup', 'Basic Of Stock Market And Option Trading')"
-      ).run(now);
+        // Update default academy courseName display to match the flagship course title
+        db.prepare(
+          "UPDATE academy_settings SET value = 'Ready Made Algo Full Guidance & Basics of Indian Stock Market', updated_at = ? WHERE key = 'courseName' AND value IN ('Algo Trading Setup', 'Basic Of Stock Market And Option Trading')"
+        ).run(now);
 
-      // Grant every existing approved student access to Course 1 so no active student loses access
-      const existingApprovedStudents = db
-        .prepare("SELECT id FROM students WHERE approval_status = 'approved'")
-        .all() as Array<{ id: number }>;
-      const grantStmt = db.prepare(
-        'INSERT OR IGNORE INTO student_courses (student_id, course_id, granted_at) VALUES (?, ?, ?)'
-      );
-      for (const s of existingApprovedStudents) {
-        grantStmt.run(s.id, flagshipCourse.id, now);
+        // Grant every existing approved student access to Course 1 so no active student loses access
+        const existingApprovedStudents = db
+          .prepare("SELECT id FROM students WHERE approval_status = 'approved'")
+          .all() as Array<{ id: number }>;
+        const grantStmt = db.prepare(
+          'INSERT OR IGNORE INTO student_courses (student_id, course_id, granted_at) VALUES (?, ?, ?)'
+        );
+        for (const s of existingApprovedStudents) {
+          grantStmt.run(s.id, flagshipCourse.id, now);
+        }
       }
 
-      const insertMod = db.prepare(
-        'INSERT INTO modules (course_id, title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)'
-      );
-      const insertLesson = db.prepare(
-        `INSERT INTO lessons
-          (module_id, title, description, youtube_url, youtube_video_id, thumbnail_url, duration_seconds, sort_order, is_published, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)`
-      );
+      // Only seed the extra starter courses on a brand-new database with zero pre-existing courses
+      if (existingCourseTotal === 0) {
+        const insertMod = db.prepare(
+          'INSERT INTO modules (course_id, title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)'
+        );
+        const insertLesson = db.prepare(
+          `INSERT INTO lessons
+            (module_id, title, description, youtube_url, youtube_video_id, thumbnail_url, duration_seconds, sort_order, is_published, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?, 1, ?, ?)`
+        );
 
-      // 2. Dhan Cloud for Algo Traders
-      const existingDhanCloud = db
-        .prepare("SELECT id FROM courses WHERE title = 'Dhan Cloud for Algo Traders' LIMIT 1")
-        .get() as { id: number } | undefined;
-      if (!existingDhanCloud) {
-        const res2 = insertCourse.run(
-          'Dhan Cloud for Algo Traders',
-          'Introducing Dhan Cloud for Algo Traders: Deploy & Run Strategies Directly on DhanHQ.',
-          '/src/assets/images/course_dhan_cloud_algo_1797956770730.jpg',
-          'Algo Cloud',
-          2,
-          now,
-          now
-        );
-        const c2Id = Number(res2.lastInsertRowid);
-        const mod2 = insertMod.run(
-          c2Id,
-          'Module 01 - Dhan Cloud Deployment',
-          'Learn how to deploy and run your algorithmic trading strategies directly on DhanHQ Cloud.',
-          1,
-          now,
-          now
-        );
-        insertLesson.run(
-          Number(mod2.lastInsertRowid),
-          'Introducing Dhan Cloud for Algo Traders',
-          'Introducing Dhan Cloud for Algo Traders: Deploy & Run Strategies Directly on DhanHQ.',
-          'https://www.youtube.com/watch?v=tGx51-PzMEY',
-          'tGx51-PzMEY',
-          '/src/assets/images/course_dhan_cloud_algo_1797956770730.jpg',
-          1,
-          now,
-          now
-        );
-      }
+        // 2. Dhan Cloud for Algo Traders
+        const existingDhanCloud = db
+          .prepare("SELECT id FROM courses WHERE title = 'Dhan Cloud for Algo Traders' LIMIT 1")
+          .get() as { id: number } | undefined;
+        if (!existingDhanCloud) {
+          const res2 = insertCourse.run(
+            'Dhan Cloud for Algo Traders',
+            'Introducing Dhan Cloud for Algo Traders: Deploy & Run Strategies Directly on DhanHQ.',
+            '/src/assets/images/course_dhan_cloud_algo_1797956770730.jpg',
+            'Algo Cloud',
+            2,
+            now,
+            now
+          );
+          const c2Id = Number(res2.lastInsertRowid);
+          const mod2 = insertMod.run(
+            c2Id,
+            'Module 01 - Dhan Cloud Deployment',
+            'Learn how to deploy and run your algorithmic trading strategies directly on DhanHQ Cloud.',
+            1,
+            now,
+            now
+          );
+          insertLesson.run(
+            Number(mod2.lastInsertRowid),
+            'Introducing Dhan Cloud for Algo Traders',
+            'Introducing Dhan Cloud for Algo Traders: Deploy & Run Strategies Directly on DhanHQ.',
+            'https://www.youtube.com/watch?v=tGx51-PzMEY',
+            'tGx51-PzMEY',
+            '/src/assets/images/course_dhan_cloud_algo_1797956770730.jpg',
+            1,
+            now,
+            now
+          );
+        }
 
-      // 3. Smart Money Concepts Guide (Full SMC Course)
-      const existingSmc = db
-        .prepare("SELECT id FROM courses WHERE title LIKE 'Smart Money Concepts Guide%' LIMIT 1")
-        .get() as { id: number } | undefined;
-      if (!existingSmc) {
-        const res3 = insertCourse.run(
-          'Smart Money Concepts Guide (Full SMC Course)',
-          'Complete Smart Money Concepts trading guide covering market structure, order blocks, liquidity sweeps, and institutional setups.',
-          '/src/assets/images/course_smc_full_guide_1797956771589.jpg',
-          'Full Course',
-          3,
-          now,
-          now
-        );
-        const c3Id = Number(res3.lastInsertRowid);
-        const mod3 = insertMod.run(
-          c3Id,
-          'Module 01 - Full SMC Course',
-          'Complete Smart Money Concepts video training module.',
-          1,
-          now,
-          now
-        );
-        insertLesson.run(
-          Number(mod3.lastInsertRowid),
-          'Smart Money Concepts Guide (Full SMC Course)',
-          'Complete Smart Money Concepts training guide from foundation to execution.',
-          'https://www.youtube.com/watch?v=zrkfntcsorg',
-          'zrkfntcsorg',
-          '/src/assets/images/course_smc_full_guide_1797956771589.jpg',
-          1,
-          now,
-          now
-        );
+        // 3. Smart Money Concepts Guide (Full SMC Course)
+        const existingSmc = db
+          .prepare("SELECT id FROM courses WHERE title LIKE 'Smart Money Concepts Guide%' LIMIT 1")
+          .get() as { id: number } | undefined;
+        if (!existingSmc) {
+          const res3 = insertCourse.run(
+            'Smart Money Concepts Guide (Full SMC Course)',
+            'Complete Smart Money Concepts trading guide covering market structure, order blocks, liquidity sweeps, and institutional setups.',
+            '/src/assets/images/course_smc_full_guide_1797956771589.jpg',
+            'Full Course',
+            3,
+            now,
+            now
+          );
+          const c3Id = Number(res3.lastInsertRowid);
+          const mod3 = insertMod.run(
+            c3Id,
+            'Module 01 - Full SMC Course',
+            'Complete Smart Money Concepts video training module.',
+            1,
+            now,
+            now
+          );
+          insertLesson.run(
+            Number(mod3.lastInsertRowid),
+            'Smart Money Concepts Guide (Full SMC Course)',
+            'Complete Smart Money Concepts training guide from foundation to execution.',
+            'https://www.youtube.com/watch?v=zrkfntcsorg',
+            'zrkfntcsorg',
+            '/src/assets/images/course_smc_full_guide_1797956771589.jpg',
+            1,
+            now,
+            now
+          );
+        }
       }
 
       db.prepare(
@@ -848,143 +894,6 @@ export function initDatabase(): void {
   checkpointDatabase();
 }
 
-function seedInitialCurriculum(now: string): void {
-  const insertModule = db.prepare(
-    'INSERT INTO modules (title, description, sort_order, is_published, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)'
-  );
-  const insertLesson = db.prepare(
-    `INSERT INTO lessons
-      (module_id, title, description, youtube_url, youtube_video_id, thumbnail_url, duration_seconds, sort_order, is_published, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-  );
-
-  // Use clean educational YouTube videos as replaceable defaults; admin can paste unlisted YouTube URLs anytime.
-  const seedData = [
-    {
-      title: 'Module 1: Stock Market Foundations',
-      description: 'Understand how exchanges work, market participants, order types, and equity fundamentals.',
-      lessons: [
-        {
-          title: 'How the Stock Market & Exchanges Operate',
-          description:
-            'Learn the architecture of primary and secondary markets, clearing corporations, indices, and how equity prices form in real time.',
-          videoId: 'p7HKvqRI_Bo',
-          thumbnailUrl: '/src/assets/images/thumb_stock_basics_1797873707364.jpg',
-          durationSeconds: 268,
-        },
-        {
-          title: 'Order Types, Bid-Ask Spread & Liquidity',
-          description:
-            'Compare market, limit, stop-loss, and bracket orders while learning how liquidity and bid-ask spreads affect trade execution quality.',
-          videoId: 'ZCFkWDUGXG8',
-          thumbnailUrl: '/src/assets/images/thumb_stock_basics_1797873707364.jpg',
-          durationSeconds: 720,
-        },
-      ],
-    },
-    {
-      title: 'Module 2: Price Action & Technical Structure',
-      description: 'Read candlestick psychology, map key support and resistance zones, and identify trend structure.',
-      lessons: [
-        {
-          title: 'Candlestick Anatomy & Market Sentiment',
-          description:
-            'Decode open, high, low, and close signals to understand buyer and seller control across intraday and swing timeframes.',
-          videoId: 'eynxyoKgpng',
-          thumbnailUrl: '/src/assets/images/thumb_technical_analysis_1797873708486.jpg',
-          durationSeconds: 900,
-        },
-        {
-          title: 'Support, Resistance & Trendline Mapping',
-          description:
-            'Build high-probability horizontal zones, evaluate breakouts versus fakeouts, and align trades with higher-timeframe structure.',
-          videoId: '7PWkN9S4h2o',
-          thumbnailUrl: '/src/assets/images/thumb_technical_analysis_1797873708486.jpg',
-          durationSeconds: 840,
-        },
-        {
-          title: 'Moving Averages & Volume Confirmation',
-          description:
-            'Combine exponential moving averages with volume profiles to filter noisy chop and confirm institutional participation.',
-          videoId: 'J1M0H1zP8rY',
-          thumbnailUrl: '/src/assets/images/thumb_technical_analysis_1797873708486.jpg',
-          durationSeconds: 780,
-        },
-      ],
-    },
-    {
-      title: 'Module 3: Option Trading Essentials',
-      description: 'Master Calls, Puts, strike selection, moneyness, intrinsic value, and option chain reading.',
-      lessons: [
-        {
-          title: 'Calls vs. Puts & Contract Payoff Diagrams',
-          description:
-            'Break down the mechanics of buying and selling option contracts, breakeven levels, and asymmetric risk-reward payoffs.',
-          videoId: '7PM4rNDr4oI',
-          thumbnailUrl: '/src/assets/images/thumb_options_chain_1797873709283.jpg',
-          durationSeconds: 660,
-        },
-        {
-          title: 'Reading the Option Chain & Open Interest',
-          description:
-            'Interpret ATM, ITM, and OTM strikes, open interest buildup, put-call ratio shifts, and expiry dynamics.',
-          videoId: 'SD7L8k9B9kQ',
-          thumbnailUrl: '/src/assets/images/thumb_options_chain_1797873709283.jpg',
-          durationSeconds: 810,
-        },
-      ],
-    },
-    {
-      title: 'Module 4: Option Greeks & Risk Management',
-      description: 'Manage Delta, Theta, Vega, Gamma, position sizing, and structured trading discipline.',
-      lessons: [
-        {
-          title: 'Understanding Option Greeks in Plain Language',
-          description:
-            'Learn how directional sensitivity, time decay, and implied volatility directly shape your option premium.',
-          videoId: 'GxmIhlIJide',
-          thumbnailUrl: '/src/assets/images/thumb_greeks_risk_1797873708256.jpg',
-          durationSeconds: 750,
-        },
-        {
-          title: 'Position Sizing & Capital Preservation Rules',
-          description:
-            'Apply the fixed fractional risk model, daily drawdown limits, and structured stop placement to protect trading capital.',
-          videoId: 'c3S0n9f2h6M',
-          thumbnailUrl: '/src/assets/images/thumb_greeks_risk_1797873708256.jpg',
-          durationSeconds: 690,
-        },
-        {
-          title: 'Building Your Trading Journal & Routine',
-          description:
-            'Establish a pre-market checklist, post-trade review habit, and execution scorecard for steady long-term improvement.',
-          videoId: 'b8_K0f9X5aQ',
-          thumbnailUrl: '/src/assets/images/thumb_live_strategies_1797873711252.jpg',
-          durationSeconds: 600,
-        },
-      ],
-    },
-  ];
-
-  seedData.forEach((mod, mIdx) => {
-    const modResult = insertModule.run(mod.title, mod.description, mIdx + 1, now, now);
-    const moduleId = Number(modResult.lastInsertRowid);
-    mod.lessons.forEach((lesson, lIdx) => {
-      insertLesson.run(
-        moduleId,
-        lesson.title,
-        lesson.description,
-        `https://www.youtube.com/watch?v=${lesson.videoId}`,
-        lesson.videoId,
-        lesson.thumbnailUrl,
-        lesson.durationSeconds,
-        lIdx + 1,
-        now,
-        now
-      );
-    });
-  });
-}
 
 export function getAcademySettings(): AcademyInfo {
   const rows = db.prepare('SELECT key, value FROM academy_settings').all() as Array<{

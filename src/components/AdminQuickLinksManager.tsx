@@ -14,8 +14,8 @@ import {
   X,
 } from 'lucide-react';
 import type { QuickLinkItem } from '../shared/types';
-import { ApiError, apiRequest } from '../lib/api';
-import { deleteAdminQuickLink, saveAdminQuickLink } from '../lib/firestoreStore';
+import { apiRequest } from '../lib/api';
+import { deleteAdminQuickLink, loadQuickLinks, saveAdminQuickLink } from '../lib/serverStore';
 import { ConfirmModal } from './BrandUI';
 
 interface AdminQuickLinksManagerProps {
@@ -92,12 +92,10 @@ export function AdminQuickLinksManager({
       });
       setImageUrl(res.url);
       onNotify('success', 'Image uploaded successfully.');
-    } catch (err) {
+    } catch {
       onNotify(
-        'error',
-        err instanceof ApiError
-          ? err.message
-          : 'Unable to upload image. You can also paste an image URL below.'
+        'info',
+        'Direct upload is unavailable right now. Please paste an image URL instead.'
       );
     } finally {
       setUploadingImage(false);
@@ -108,8 +106,7 @@ export function AdminQuickLinksManager({
     e.preventDefault();
     setSaving(true);
     try {
-      const updated = await saveAdminQuickLink({
-        id: editing?.id,
+      const payload = {
         title: title.trim(),
         description: description.trim(),
         url: url.trim(),
@@ -117,7 +114,9 @@ export function AdminQuickLinksManager({
         badge: badge.trim(),
         sortOrder,
         isPublished,
-      });
+      };
+      await saveAdminQuickLink(editing ? editing.id : null, payload);
+      const updated = await loadQuickLinks(true);
       onLinksChange(updated);
       setModalOpen(false);
       onNotify('success', editing ? 'Quick link updated.' : 'Quick link added.');
@@ -130,10 +129,8 @@ export function AdminQuickLinksManager({
 
   async function handleTogglePublish(link: QuickLinkItem) {
     try {
-      const updated = await saveAdminQuickLink({
-        id: link.id,
-        isPublished: !link.isPublished,
-      });
+      await saveAdminQuickLink(link.id, { isPublished: !link.isPublished });
+      const updated = await loadQuickLinks(true);
       onLinksChange(updated);
       onNotify('info', link.isPublished ? 'Link hidden from students.' : 'Link visible to students.');
     } catch (err) {
@@ -149,8 +146,11 @@ export function AdminQuickLinksManager({
     try {
       const orderA = current.sortOrder === target.sortOrder ? index + 1 : current.sortOrder;
       const orderB = current.sortOrder === target.sortOrder ? swapIndex + 1 : target.sortOrder;
-      await saveAdminQuickLink({ id: current.id, sortOrder: orderB });
-      const updated = await saveAdminQuickLink({ id: target.id, sortOrder: orderA });
+      await Promise.all([
+        saveAdminQuickLink(current.id, { sortOrder: orderB }),
+        saveAdminQuickLink(target.id, { sortOrder: orderA }),
+      ]);
+      const updated = await loadQuickLinks(true);
       onLinksChange(updated);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Could not reorder links.');
@@ -160,7 +160,8 @@ export function AdminQuickLinksManager({
   async function handleConfirmDelete() {
     if (!deleteTarget) return;
     try {
-      const updated = await deleteAdminQuickLink(deleteTarget.id);
+      await deleteAdminQuickLink(deleteTarget.id);
+      const updated = await loadQuickLinks(true);
       onLinksChange(updated);
       onNotify('success', 'Quick link deleted.');
     } catch (err) {

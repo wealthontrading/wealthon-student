@@ -1,4 +1,4 @@
-// Legacy SQLite helper kept decoupled from client Firestore string-ID types.
+// Local aliases keep legacy server SQLite types independent of client Firestore string IDs
 type AdminCourse = any;
 type AdminLesson = any;
 type AdminModule = any;
@@ -940,6 +940,269 @@ export function getAllQuickLinksAdmin(): QuickLinkItem[] {
   return rows.map(mapQuickLinkRow);
 }
 
+interface DbSupportTicketRow {
+  id: number;
+  student_id: number;
+  student_name: string;
+  student_email: string;
+  student_mobile: string;
+  subject: string;
+  reason: string;
+  status: 'open' | 'replied' | 'resolved';
+  admin_reply: string;
+  replied_at: string | null;
+  student_has_unread_reply: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapSupportTicketRow(r: DbSupportTicketRow) {
+  return {
+    id: r.id,
+    ownerId: r.student_id,
+    studentName: r.student_name,
+    studentEmail: r.student_email,
+    studentMobile: r.student_mobile || '',
+    subject: r.subject || 'Course Support Request',
+    reason: r.reason,
+    status: r.status,
+    adminReply: r.admin_reply || '',
+    repliedAt: r.replied_at ?? null,
+    studentHasUnreadReply: r.student_has_unread_reply === 1,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function getTicketsForStudent(studentId: number) {
+  const rows = db
+    .prepare(
+      `SELECT id, student_id, student_name, student_email, student_mobile, subject, reason,
+              status, admin_reply, replied_at, student_has_unread_reply, created_at, updated_at
+       FROM support_tickets
+       WHERE student_id = ?
+       ORDER BY created_at DESC, id DESC`
+    )
+    .all(studentId) as unknown as DbSupportTicketRow[];
+  return rows.map(mapSupportTicketRow);
+}
+
+export function getAllTicketsAdmin() {
+  const rows = db
+    .prepare(
+      `SELECT id, student_id, student_name, student_email, student_mobile, subject, reason,
+              status, admin_reply, replied_at, student_has_unread_reply, created_at, updated_at
+       FROM support_tickets
+       ORDER BY
+         CASE WHEN status = 'open' THEN 0 WHEN status = 'replied' THEN 1 ELSE 2 END ASC,
+         created_at DESC, id DESC`
+    )
+    .all() as unknown as DbSupportTicketRow[];
+  return rows.map(mapSupportTicketRow);
+}
+
+interface DbUpgradeRequestRow {
+  id: number;
+  student_id: number;
+  student_name: string;
+  student_email: string;
+  student_mobile: string;
+  current_plan: string;
+  amount_inr: number;
+  wants_upgrade: number;
+  note: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export function mapUpgradeRequestRow(r: DbUpgradeRequestRow) {
+  return {
+    id: r.id,
+    studentId: r.student_id,
+    studentName: r.student_name,
+    studentEmail: r.student_email,
+    studentMobile: r.student_mobile || '',
+    currentPlan: r.current_plan === 'premium' ? 'premium' : 'basic',
+    amountInr: Number(r.amount_inr) || 1000,
+    wantsUpgrade: r.wants_upgrade === 1,
+    note: r.note || '',
+    status: r.status === 'approved' || r.status === 'declined' ? r.status : 'pending',
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function getUpgradeRequestsForStudent(studentId: number) {
+  const rows = db
+    .prepare(
+      `SELECT id, student_id, student_name, student_email, student_mobile, current_plan,
+              amount_inr, wants_upgrade, note, status, created_at, updated_at
+       FROM upgrade_requests
+       WHERE student_id = ?
+       ORDER BY created_at DESC, id DESC`
+    )
+    .all(studentId) as unknown as DbUpgradeRequestRow[];
+  return rows.map(mapUpgradeRequestRow);
+}
+
+export function getAllUpgradeRequestsAdmin() {
+  const rows = db
+    .prepare(
+      `SELECT id, student_id, student_name, student_email, student_mobile, current_plan,
+              amount_inr, wants_upgrade, note, status, created_at, updated_at
+       FROM upgrade_requests
+       ORDER BY
+         CASE WHEN status = 'pending' AND wants_upgrade = 1 THEN 0
+              WHEN status = 'pending' THEN 1
+              WHEN status = 'approved' THEN 2
+              ELSE 3 END ASC,
+         created_at DESC, id DESC`
+    )
+    .all() as unknown as DbUpgradeRequestRow[];
+  return rows.map(mapUpgradeRequestRow);
+}
+
+export function buildAdminStudentPreviewDashboard(adminId: string): StudentDashboardSummary {
+  const courseRows = db
+    .prepare(
+      `SELECT id, title, description, thumbnail_url, badge, sort_order, is_published, created_at, updated_at
+       FROM courses WHERE is_published = 1 ORDER BY sort_order ASC, id ASC`
+    )
+    .all() as unknown as DbCourseRow[];
+  const moduleRows = db
+    .prepare(
+      'SELECT id, course_id, title, description, sort_order, is_published, created_at, updated_at FROM modules WHERE is_published = 1 ORDER BY sort_order ASC, id ASC'
+    )
+    .all() as unknown as DbModuleRow[];
+  const lessonRows = db
+    .prepare(
+      `SELECT l.id, l.module_id, l.title, l.description, l.youtube_url, l.youtube_video_id,
+              l.thumbnail_url, l.duration_seconds, l.sort_order, l.is_published, l.created_at, l.updated_at
+       FROM lessons l
+       INNER JOIN modules m ON m.id = l.module_id
+       WHERE m.is_published = 1 AND l.is_published = 1
+       ORDER BY l.sort_order ASC, l.id ASC`
+    )
+    .all() as unknown as DbLessonRow[];
+
+  const lessonsByModule = new Map<number, DbLessonRow[]>();
+  for (const lesson of lessonRows) {
+    const arr = lessonsByModule.get(lesson.module_id) ?? [];
+    arr.push(lesson);
+    lessonsByModule.set(lesson.module_id, arr);
+  }
+  const modulesByCourse = new Map<number, DbModuleRow[]>();
+  for (const mod of moduleRows) {
+    const cid = mod.course_id ?? 0;
+    const arr = modulesByCourse.get(cid) ?? [];
+    arr.push(mod);
+    modulesByCourse.set(cid, arr);
+  }
+
+  let totalLessons = 0;
+  let firstLessonId: number | null = null;
+  const allModules: StudentModule[] = [];
+
+  const courses: StudentCourseSummary[] = courseRows.map((c) => {
+    const cMods = modulesByCourse.get(c.id) ?? [];
+    let courseTotalLessons = 0;
+    let courseFirstLesson: number | null = null;
+    const builtModules: StudentModule[] = cMods.map((mod) => {
+      const mLessons = lessonsByModule.get(mod.id) ?? [];
+      const lessons: StudentLesson[] = mLessons.map((lesson) => {
+        if (courseFirstLesson === null) courseFirstLesson = lesson.id;
+        if (firstLessonId === null) firstLessonId = lesson.id;
+        courseTotalLessons += 1;
+        totalLessons += 1;
+        return {
+          id: lesson.id,
+          moduleId: lesson.module_id,
+          courseId: c.id,
+          title: lesson.title,
+          description: lesson.description,
+          youtubeUrl: '',
+          youtubeVideoId: lesson.youtube_video_id,
+          thumbnailUrl: lesson.thumbnail_url || defaultYouTubeThumbnail(lesson.youtube_video_id),
+          durationSeconds: lesson.duration_seconds,
+          sortOrder: lesson.sort_order,
+          isPublished: true,
+          progress: {
+            lessonId: lesson.id,
+            lastPositionSeconds: 0,
+            watchedSecondsTotal: 0,
+            videoDurationSeconds: lesson.duration_seconds,
+            watchedPercentage: 0,
+            isCompleted: false,
+            lastWatchedAt: null,
+          },
+        };
+      });
+      const built: StudentModule = {
+        id: mod.id,
+        courseId: c.id,
+        title: mod.title,
+        description: mod.description,
+        sortOrder: mod.sort_order,
+        isPublished: true,
+        totalLessons: mLessons.length,
+        completedLessons: 0,
+        progressPercentage: 0,
+        lessons,
+      };
+      allModules.push(built);
+      return built;
+    });
+    return {
+      id: c.id,
+      title: c.title,
+      description: c.description,
+      thumbnailUrl: c.thumbnail_url,
+      badge: c.badge,
+      sortOrder: c.sort_order,
+      isPublished: true,
+      isUnlocked: true,
+      totalModules: builtModules.length,
+      totalLessons: courseTotalLessons,
+      completedLessons: 0,
+      progressPercentage: 0,
+      continueLessonId: courseFirstLesson,
+      modules: builtModules,
+    };
+  });
+
+  const academy = getAcademySettings();
+  return {
+    courseName: academy.courseName,
+    totalModules: allModules.length,
+    totalLessons,
+    completedLessons: 0,
+    pendingLessons: totalLessons,
+    overallProgressPercentage: 0,
+    courseCompleted: false,
+    unreadNoticeCount: 0,
+    lastWatchedLesson: null,
+    continueLessonId: firstLessonId,
+    courses,
+    modules: allModules,
+    student: {
+      id: 0,
+      name: adminId,
+      email: academy.supportEmail || 'admin@wealthon',
+      mobile: academy.supportPhone || '',
+      approvalStatus: 'approved',
+      planTier: 'premium',
+      isActive: true,
+      assignedCourseIds: courseRows.map((c) => c.id),
+      createdAt: new Date().toISOString(),
+      lastLoginAt: new Date().toISOString(),
+      termsAccepted: true,
+      termsAcceptedAt: new Date().toISOString(),
+    },
+    academy,
+  };
+}
+
 export interface DatabaseBackupPayload {
   version: number;
   exportedAt: string;
@@ -1041,6 +1304,35 @@ export interface DatabaseBackupPayload {
       created_at: string;
       updated_at: string;
     }>;
+    support_tickets?: Array<{
+      id: number;
+      student_id: number;
+      student_name: string;
+      student_email: string;
+      student_mobile: string;
+      subject: string;
+      reason: string;
+      status: string;
+      admin_reply: string;
+      replied_at: string | null;
+      student_has_unread_reply: number;
+      created_at: string;
+      updated_at: string;
+    }>;
+    upgrade_requests?: Array<{
+      id: number;
+      student_id: number;
+      student_name: string;
+      student_email: string;
+      student_mobile: string;
+      current_plan: string;
+      amount_inr: number;
+      wants_upgrade: number;
+      note: string;
+      status: string;
+      created_at: string;
+      updated_at: string;
+    }>;
   };
 }
 
@@ -1110,6 +1402,20 @@ export function exportDatabaseBackup(): DatabaseBackupPayload {
            FROM quick_links ORDER BY sort_order ASC, id ASC`
         )
         .all() as unknown as NonNullable<DatabaseBackupPayload['data']['quick_links']>,
+      support_tickets: db
+        .prepare(
+          `SELECT id, student_id, student_name, student_email, student_mobile, subject, reason,
+                  status, admin_reply, replied_at, student_has_unread_reply, created_at, updated_at
+           FROM support_tickets ORDER BY id ASC`
+        )
+        .all() as unknown as NonNullable<DatabaseBackupPayload['data']['support_tickets']>,
+      upgrade_requests: db
+        .prepare(
+          `SELECT id, student_id, student_name, student_email, student_mobile, current_plan,
+                  amount_inr, wants_upgrade, note, status, created_at, updated_at
+           FROM upgrade_requests ORDER BY id ASC`
+        )
+        .all() as unknown as NonNullable<DatabaseBackupPayload['data']['upgrade_requests']>,
     },
   };
 }
@@ -1175,6 +1481,18 @@ export function restoreDatabaseBackup(payload: unknown): {
     for (const r of settings) {
       if (typeof r.key !== 'string' || typeof r.value !== 'string') continue;
       insSetting.run(r.key, r.value, typeof r.updated_at === 'string' ? r.updated_at : now);
+    }
+    // Always preserve one-time seed completion flags so deleted modules/courses never reappear
+    const upsertFlag = db.prepare(
+      'INSERT OR REPLACE INTO academy_settings (key, value, updated_at) VALUES (?, ?, ?)'
+    );
+    for (const flagKey of [
+      'seeded_wealthon_drive_v1',
+      'cleared_initial_demo_v1',
+      'seeded_quick_links_v1',
+      'migrated_multi_courses_v1',
+    ]) {
+      upsertFlag.run(flagKey, '1', now);
     }
 
     if (Array.isArray(data.courses)) {
@@ -1393,6 +1711,71 @@ export function restoreDatabaseBackup(payload: unknown): {
         const cid = Number(r.course_id);
         if (!Number.isInteger(sid) || !Number.isInteger(cid)) continue;
         insSc.run(sid, cid, typeof r.granted_at === 'string' ? r.granted_at : now);
+      }
+    }
+
+    if (Array.isArray(data.support_tickets)) {
+      db.exec('DELETE FROM support_tickets;');
+      const insTicket = db.prepare(
+        `INSERT INTO support_tickets
+          (id, student_id, student_name, student_email, student_mobile, subject, reason,
+           status, admin_reply, replied_at, student_has_unread_reply, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of data.support_tickets as Array<Record<string, unknown>>) {
+        const id = Number(r.id);
+        const sid = Number(r.student_id);
+        if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(sid) || typeof r.reason !== 'string') {
+          continue;
+        }
+        const st =
+          r.status === 'replied' || r.status === 'resolved' ? r.status : 'open';
+        insTicket.run(
+          id,
+          sid,
+          typeof r.student_name === 'string' ? r.student_name : '',
+          typeof r.student_email === 'string' ? r.student_email : '',
+          typeof r.student_mobile === 'string' ? r.student_mobile : '',
+          typeof r.subject === 'string' ? r.subject : 'Course Support Request',
+          r.reason,
+          st,
+          typeof r.admin_reply === 'string' ? r.admin_reply : '',
+          typeof r.replied_at === 'string' ? r.replied_at : null,
+          r.student_has_unread_reply ? 1 : 0,
+          typeof r.created_at === 'string' ? r.created_at : now,
+          typeof r.updated_at === 'string' ? r.updated_at : now
+        );
+      }
+    }
+
+    if (Array.isArray(data.upgrade_requests)) {
+      db.exec('DELETE FROM upgrade_requests;');
+      const insReq = db.prepare(
+        `INSERT INTO upgrade_requests
+          (id, student_id, student_name, student_email, student_mobile, current_plan,
+           amount_inr, wants_upgrade, note, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of data.upgrade_requests as Array<Record<string, unknown>>) {
+        const id = Number(r.id);
+        const sid = Number(r.student_id);
+        if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(sid)) continue;
+        const st =
+          r.status === 'approved' || r.status === 'declined' ? r.status : 'pending';
+        insReq.run(
+          id,
+          sid,
+          typeof r.student_name === 'string' ? r.student_name : '',
+          typeof r.student_email === 'string' ? r.student_email : '',
+          typeof r.student_mobile === 'string' ? r.student_mobile : '',
+          r.current_plan === 'premium' ? 'premium' : 'basic',
+          Number.isFinite(Number(r.amount_inr)) ? Math.max(0, Math.round(Number(r.amount_inr))) : 1000,
+          r.wants_upgrade ? 1 : 0,
+          typeof r.note === 'string' ? r.note : '',
+          st,
+          typeof r.created_at === 'string' ? r.created_at : now,
+          typeof r.updated_at === 'string' ? r.updated_at : now
+        );
       }
     }
 
