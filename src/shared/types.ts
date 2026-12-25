@@ -2,6 +2,25 @@ export type ApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type PlanTier = 'basic' | 'premium';
 export type TicketStatus = 'open' | 'replied' | 'resolved';
 export type UpgradeRequestStatus = 'pending' | 'approved' | 'declined';
+export type EbookVisibilityMode = 'all' | 'selected';
+
+export interface EbookItem {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+  originalName: string;
+  fileSizeBytes: number;
+  pageCount: number;
+  visibilityMode: EbookVisibilityMode;
+  isPublished: boolean;
+  sortOrder: number;
+  createdAt: string;
+  updatedAt: string;
+  // Admin-only audience details
+  allowedStudentIds?: string[];
+  allowedStudentNames?: string[];
+}
 
 export interface UpgradeRequestItem {
   id: string;
@@ -16,6 +35,28 @@ export interface UpgradeRequestItem {
   status: UpgradeRequestStatus;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface JournalClaimItem {
+  id: string;
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  studentMobile: string;
+  planTier: PlanTier;
+  months: number;
+  note: string;
+  isConfirmed: boolean;
+  confirmedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NoticeSeenEntry {
+  studentId: string;
+  name: string;
+  email: string;
+  readAt: string;
 }
 
 export interface AdminAccountRecord {
@@ -122,6 +163,10 @@ export interface NoticeItem {
   createdAt: string;
   updatedAt: string;
   isRead?: boolean;
+  // Admin-only read receipts
+  seenCount?: number;
+  totalApprovedStudents?: number;
+  seenBy?: NoticeSeenEntry[];
 }
 
 export interface QuickLinkItem {
@@ -211,6 +256,8 @@ export interface AdminStudentRow extends StudentProfile {
   lastWatchedAt: string | null;
   hasOpenResetRequest: boolean;
   activeDevicesCount?: number;
+  isOnlineNow?: boolean;
+  lastSeenAt?: string | null;
   assignedCourseIds: string[];
   assignedCourseTitles: string[];
 }
@@ -224,6 +271,8 @@ export interface AdminStudentDetail {
   lastWatchedLessonTitle: string | null;
   lastWatchedAt: string | null;
   hasOpenResetRequest: boolean;
+  isOnlineNow?: boolean;
+  lastSeenAt?: string | null;
   assignedCourseIds: string[];
   assignedCourseTitles: string[];
   modules: Array<{

@@ -19,26 +19,33 @@ import {
   STUDENT_SESSION_TTL_MS,
   verifyPassword,
 } from './src/server/auth.js';
-import { checkpointDatabase, db, getAcademySettings, initDatabase, UPLOADS_DIR } from './src/server/db.js';
+import { checkpointDatabase, db, EBOOKS_DIR, getAcademySettings, initDatabase, UPLOADS_DIR } from './src/server/db.js';
 import {
   buildAdminStudentPreviewDashboard,
   buildStudentDashboard,
+  canStudentAccessEbook,
   exportDatabaseBackup,
   getAdminCourses,
   getAdminModules,
   getAdminStats,
   getAdminStudentDetail,
   getAdminStudentsList,
+  getAllEbooksAdmin,
   getAllNoticesAdmin,
   getAllQuickLinksAdmin,
   getAllTicketsAdmin,
   getAllUpgradeRequestsAdmin,
+  getAllJournalClaimsAdmin,
+  getEbookFileRow,
+  getEbooksForStudent,
+  getJournalClaimsForStudent,
   getNoticesForStudent,
   getQuickLinksForStudent,
   getTicketsForStudent,
   getUpgradeRequestsForStudent,
   mapStudentProfile,
   restoreDatabaseBackup,
+  setEbookAllowedStudents,
   setStudentCourses,
 } from './src/server/progress.js';
 import { defaultYouTubeThumbnail, isSafeMediaUrl, parseVideoSource } from './src/server/youtube.js';
@@ -55,7 +62,7 @@ app.disable('etag');
 app.set('trust proxy', 1);
 const defaultJsonParser = express.json({ limit: '4mb' });
 app.use((req: Request, res: Response, next: NextFunction) => {
-  if (req.path === '/api/admin/restore') {
+  if (req.path === '/api/admin/restore' || req.path === '/api/admin/ebooks/upload') {
     next();
     return;
   }
@@ -187,7 +194,7 @@ function lookupSession(req: Request): {
     return null;
   }
   const lastSeenMs = row.last_seen_at ? new Date(row.last_seen_at).getTime() : 0;
-  if (!lastSeenMs || nowMs - lastSeenMs > 60_000) {
+  if (!lastSeenMs || nowMs - lastSeenMs > 15_000) {
     db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?').run(
       new Date(nowMs).toISOString(),
       tokenHash
@@ -447,6 +454,7 @@ app.post('/api/auth/student/login', (req: Request, res: Response) => {
   db.prepare(
     "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at, session_id, device_label, last_seen_at) VALUES (?, 'student', ?, ?, ?, ?, ?, ?)"
   ).run(tokenHash, student.id, now, expiresAt, sessionId, deviceLabel, now);
+  checkpointDatabase();
 
   res.setHeader(
     'Set-Cookie',
@@ -525,6 +533,7 @@ app.post('/api/auth/student/signout-device', (req: Request, res: Response) => {
   db.prepare(
     "INSERT INTO sessions (token_hash, user_type, user_id, created_at, expires_at, session_id, device_label, last_seen_at) VALUES (?, 'student', ?, ?, ?, ?, ?, ?)"
   ).run(tokenHash, student.id, now, expiresAt, sessionId, deviceLabel, now);
+  checkpointDatabase();
 
   res.setHeader(
     'Set-Cookie',
@@ -534,6 +543,7 @@ app.post('/api/auth/student/signout-device', (req: Request, res: Response) => {
     token: rawToken,
     role: 'student',
     expiresAt,
+    devices: remaining,
     student: mapStudentProfile({ ...student, last_login_at: now }),
   });
 });
@@ -851,6 +861,65 @@ app.post('/api/student/upgrade-requests', requireStudent, (req: AuthenticatedReq
   });
 });
 
+// Premium-only: Claim 2 Months Free Trading Journal
+app.get('/api/student/journal-claims', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  const student = db
+    .prepare('SELECT plan_tier FROM students WHERE id = ?')
+    .get(studentId) as { plan_tier: string } | undefined;
+  if (!student || student.plan_tier !== 'premium') {
+    res.status(403).json({ error: 'This benefit is available for Premium Plan students only.' });
+    return;
+  }
+  res.json({ claims: getJournalClaimsForStudent(studentId) });
+});
+
+app.post('/api/student/journal-claims', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  const student = db
+    .prepare('SELECT id, name, email, mobile, plan_tier FROM students WHERE id = ?')
+    .get(studentId) as
+    | { id: number; name: string; email: string; mobile: string; plan_tier: string }
+    | undefined;
+  if (!student) {
+    res.status(404).json({ error: 'Student profile not found.' });
+    return;
+  }
+  if (student.plan_tier !== 'premium') {
+    res.status(403).json({ error: 'This benefit is available for Premium Plan students only.' });
+    return;
+  }
+
+  const existingPending = db
+    .prepare('SELECT id FROM journal_claims WHERE student_id = ? AND is_confirmed = 0 LIMIT 1')
+    .get(studentId) as { id: number } | undefined;
+  if (existingPending) {
+    res.status(409).json({
+      error: 'You already have a claim waiting for admin confirmation.',
+      claims: getJournalClaimsForStudent(studentId),
+    });
+    return;
+  }
+
+  const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 1000) : '';
+  const now = new Date().toISOString();
+
+  const result = db
+    .prepare(
+      `INSERT INTO journal_claims
+        (student_id, student_name, student_email, student_mobile, plan_tier, months, note, is_confirmed, confirmed_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'premium', 2, ?, 0, NULL, ?, ?)`
+    )
+    .run(student.id, student.name, student.email, student.mobile || '', note, now, now);
+  checkpointDatabase();
+
+  res.status(201).json({
+    id: Number(result.lastInsertRowid),
+    claims: getJournalClaimsForStudent(studentId),
+    message: 'Your 2 months free Trading Journal claim has been submitted to the admin.',
+  });
+});
+
 app.get('/api/student/notices', requireStudent, (req: AuthenticatedRequest, res: Response) => {
   res.json(getNoticesForStudent(req.sessionUser!.userId));
 });
@@ -879,6 +948,7 @@ app.post('/api/student/notices/mark-read', requireStudent, (req: AuthenticatedRe
     }
   }
 
+  checkpointDatabase();
   res.json(getNoticesForStudent(studentId));
 });
 
@@ -1101,6 +1171,10 @@ app.post(
           (student_id, lesson_id, last_position_seconds, max_watched_seconds, watched_seconds_total, video_duration_seconds, watched_percentage, is_completed, last_watched_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(studentId, lessonId, clampedPos, maxWatched, coveredSeconds, effectiveDuration, persistedPct, isCompleted, now);
+    }
+
+    if (event === 'pause' || event === 'ended' || isCompleted === 1) {
+      checkpointDatabase();
     }
 
     const dashboard = buildStudentDashboard(studentId);
@@ -1521,6 +1595,62 @@ app.delete('/api/admin/upgrade-requests/:id', requireAdmin, (req: AuthenticatedR
   res.json({ ok: true, requests: getAllUpgradeRequestsAdmin() });
 });
 
+// Journal Claims Management (Premium 2 Months Free Trading Journal)
+app.get('/api/admin/journal-claims', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ claims: getAllJournalClaimsAdmin() });
+});
+
+app.patch('/api/admin/journal-claims/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid claim ID.' });
+    return;
+  }
+  const existing = db
+    .prepare('SELECT id, is_confirmed FROM journal_claims WHERE id = ?')
+    .get(id) as { id: number; is_confirmed: number } | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Journal claim not found.' });
+    return;
+  }
+
+  const nextConfirmed =
+    typeof req.body?.isConfirmed === 'boolean'
+      ? req.body.isConfirmed
+      : existing.is_confirmed === 0;
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `UPDATE journal_claims
+     SET is_confirmed = ?, confirmed_at = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(nextConfirmed ? 1 : 0, nextConfirmed ? now : null, now, id);
+  checkpointDatabase();
+
+  res.json({
+    claims: getAllJournalClaimsAdmin(),
+    isConfirmed: nextConfirmed,
+    message: nextConfirmed
+      ? 'Trading Journal claim marked as confirmed.'
+      : 'Trading Journal claim unmarked (pending confirmation).',
+  });
+});
+
+app.delete('/api/admin/journal-claims/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid claim ID.' });
+    return;
+  }
+  const result = db.prepare('DELETE FROM journal_claims WHERE id = ?').run(id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Journal claim not found.' });
+    return;
+  }
+  checkpointDatabase();
+  res.json({ ok: true, claims: getAllJournalClaimsAdmin() });
+});
+
 // Notices Management
 app.get('/api/admin/notices', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
   res.json({ notices: getAllNoticesAdmin() });
@@ -1616,6 +1746,379 @@ function isValidExternalHttpUrl(raw: string): boolean {
 // Quick Links (Student view)
 app.get('/api/student/quick-links', requireStudent, (_req: AuthenticatedRequest, res: Response) => {
   res.json({ links: getQuickLinksForStudent() });
+});
+
+// ==========================================
+// E-BOOK STUDY (Private PDF Storage & View-Only Streaming)
+// ==========================================
+const UUID_PDF_REGEX = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.pdf$/i;
+const MAX_EBOOK_BYTES = 25 * 1024 * 1024; // 25 MB
+
+function resolveSafeEbookPath(fileName: string): string | null {
+  const safeBase = path.basename(String(fileName || ''));
+  if (!UUID_PDF_REGEX.test(safeBase)) return null;
+  const resolved = path.resolve(EBOOKS_DIR, safeBase);
+  if (!resolved.startsWith(EBOOKS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function safeDeleteEbookFileIfUnused(fileName: string): void {
+  const stillUsed = db
+    .prepare('SELECT COUNT(*) AS count FROM ebooks WHERE file_name = ?')
+    .get(fileName) as { count: number };
+  if (stillUsed.count > 0) return;
+  const resolved = resolveSafeEbookPath(fileName);
+  if (!resolved) return;
+  try {
+    if (fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+  } catch {
+    // Non-fatal cleanup error
+  }
+}
+
+function streamEbookPdfResponse(res: Response, filePath: string): void {
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.status(404).json({ error: 'PDF file not found on server.' });
+    } else {
+      res.end();
+    }
+  });
+  stream.pipe(res);
+}
+
+// Student E-Books list (strictly published + allowed)
+app.get('/api/student/ebooks', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  res.json({ ebooks: getEbooksForStudent(req.sessionUser!.userId) });
+});
+
+// Student E-Book PDF stream (enforces per-student visibility on every request)
+app.get('/api/student/ebooks/:id/file', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  const ebookId = parsePositiveInt(req.params.id);
+  if (!ebookId) {
+    res.status(400).json({ error: 'Invalid e-book ID.' });
+    return;
+  }
+  if (!canStudentAccessEbook(studentId, ebookId)) {
+    res.status(403).json({ error: 'You do not have access to this e-book.' });
+    return;
+  }
+  const row = getEbookFileRow(ebookId);
+  if (!row) {
+    res.status(404).json({ error: 'E-book not found.' });
+    return;
+  }
+  const resolved = resolveSafeEbookPath(row.file_name);
+  if (!resolved || !fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'E-book PDF file is currently unavailable.' });
+    return;
+  }
+  streamEbookPdfResponse(res, resolved);
+});
+
+// Admin E-Books list
+app.get('/api/admin/ebooks', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ ebooks: getAllEbooksAdmin() });
+});
+
+// Admin E-Book raw binary PDF upload
+app.post(
+  '/api/admin/ebooks/upload',
+  requireAdmin,
+  express.raw({ type: 'application/pdf', limit: '25mb' }),
+  (req: AuthenticatedRequest, res: Response) => {
+    const buffer = req.body;
+    if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+      res.status(400).json({ error: 'Please upload a valid PDF file.' });
+      return;
+    }
+    if (buffer.length > MAX_EBOOK_BYTES) {
+      res.status(400).json({ error: 'PDF file must be 25 MB or smaller.' });
+      return;
+    }
+    // Verify %PDF- magic signature
+    if (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+      res.status(400).json({ error: 'Uploaded file is not a valid PDF document.' });
+      return;
+    }
+
+    const fileName = `${crypto.randomUUID()}.pdf`;
+    const target = resolveSafeEbookPath(fileName);
+    if (!target) {
+      res.status(500).json({ error: 'Unable to determine secure upload path.' });
+      return;
+    }
+
+    fs.writeFileSync(target, buffer);
+    res.status(201).json({
+      fileName,
+      fileSizeBytes: buffer.length,
+    });
+  }
+);
+
+// Admin E-Book PDF preview stream
+app.get('/api/admin/ebooks/:id/file', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const ebookId = parsePositiveInt(req.params.id);
+  if (!ebookId) {
+    res.status(400).json({ error: 'Invalid e-book ID.' });
+    return;
+  }
+  const row = getEbookFileRow(ebookId);
+  if (!row) {
+    res.status(404).json({ error: 'E-book not found.' });
+    return;
+  }
+  const resolved = resolveSafeEbookPath(row.file_name);
+  if (!resolved || !fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'E-book PDF file not found on server.' });
+    return;
+  }
+  streamEbookPdfResponse(res, resolved);
+});
+
+// Admin create E-Book
+app.post('/api/admin/ebooks', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+  const categoryRaw = typeof req.body?.category === 'string' ? req.body.category.trim() : '';
+  const category = categoryRaw.slice(0, 60) || 'General';
+  const description = typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 800) : '';
+  const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : '';
+  const originalName = typeof req.body?.originalName === 'string'
+    ? path.basename(req.body.originalName.trim()).slice(0, 180)
+    : 'ebook.pdf';
+  const pageCountRaw = Number(req.body?.pageCount);
+  const pageCount = Number.isFinite(pageCountRaw) && pageCountRaw >= 0 && pageCountRaw <= 5000
+    ? Math.round(pageCountRaw)
+    : 0;
+  const visibilityMode = req.body?.visibilityMode === 'selected' ? 'selected' : 'all';
+  const isPublished = req.body?.isPublished === true;
+  const allowedStudentIds = Array.isArray(req.body?.allowedStudentIds) ? req.body.allowedStudentIds : [];
+
+  if (title.length < 2 || title.length > 160) {
+    res.status(400).json({ error: 'E-book title must be between 2 and 160 characters.' });
+    return;
+  }
+  const resolved = resolveSafeEbookPath(fileName);
+  if (!resolved || !fs.existsSync(resolved)) {
+    res.status(400).json({ error: 'Please upload a PDF file first.' });
+    return;
+  }
+  if (isPublished && visibilityMode === 'selected' && allowedStudentIds.length === 0) {
+    res.status(400).json({ error: 'Please select at least one student or choose All Students.' });
+    return;
+  }
+
+  const stat = fs.statSync(resolved);
+  const maxOrderRow = db.prepare('SELECT MAX(sort_order) AS max_order FROM ebooks').get() as {
+    max_order: number | null;
+  };
+  const sortOrder = (maxOrderRow.max_order ?? 0) + 1;
+  const now = new Date().toISOString();
+
+  const result = db
+    .prepare(
+      `INSERT INTO ebooks
+        (title, category, description, file_name, original_name, file_size_bytes, page_count, visibility_mode, is_published, sort_order, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      title,
+      category,
+      description,
+      path.basename(resolved),
+      originalName || 'ebook.pdf',
+      stat.size,
+      pageCount,
+      visibilityMode,
+      isPublished ? 1 : 0,
+      sortOrder,
+      now,
+      now
+    );
+
+  const ebookId = Number(result.lastInsertRowid);
+  if (visibilityMode === 'selected') {
+    setEbookAllowedStudents(ebookId, allowedStudentIds);
+  }
+  checkpointDatabase();
+
+  res.status(201).json({
+    id: ebookId,
+    ebooks: getAllEbooksAdmin(),
+    message: isPublished ? 'E-book published successfully.' : 'E-book saved as draft.',
+  });
+});
+
+// Admin update E-Book metadata / optional replacement PDF
+app.put('/api/admin/ebooks/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid e-book ID.' });
+    return;
+  }
+  const existing = getEbookFileRow(id);
+  if (!existing) {
+    res.status(404).json({ error: 'E-book not found.' });
+    return;
+  }
+
+  const title = typeof req.body?.title === 'string' ? req.body.title.trim() : existing.title;
+  const categoryRaw = typeof req.body?.category === 'string' ? req.body.category.trim() : existing.category;
+  const category = categoryRaw.slice(0, 60) || 'General';
+  const description = typeof req.body?.description === 'string'
+    ? req.body.description.trim().slice(0, 800)
+    : existing.description;
+  const pageCountRaw = Number(req.body?.pageCount);
+  const pageCount =
+    req.body?.pageCount !== undefined && Number.isFinite(pageCountRaw) && pageCountRaw >= 0 && pageCountRaw <= 5000
+      ? Math.round(pageCountRaw)
+      : existing.page_count;
+
+  if (title.length < 2 || title.length > 160) {
+    res.status(400).json({ error: 'E-book title must be between 2 and 160 characters.' });
+    return;
+  }
+
+  let nextFileName = existing.file_name;
+  let nextOriginalName = existing.original_name;
+  let nextFileSize = existing.file_size_bytes;
+  let oldFileToDelete: string | null = null;
+
+  if (typeof req.body?.fileName === 'string' && req.body.fileName.trim() && req.body.fileName.trim() !== existing.file_name) {
+    const resolved = resolveSafeEbookPath(req.body.fileName.trim());
+    if (!resolved || !fs.existsSync(resolved)) {
+      res.status(400).json({ error: 'Uploaded replacement PDF file was not found.' });
+      return;
+    }
+    const stat = fs.statSync(resolved);
+    oldFileToDelete = existing.file_name;
+    nextFileName = path.basename(resolved);
+    nextOriginalName = typeof req.body?.originalName === 'string'
+      ? path.basename(req.body.originalName.trim()).slice(0, 180) || 'ebook.pdf'
+      : 'ebook.pdf';
+    nextFileSize = stat.size;
+  }
+
+  const nextVisibility =
+    req.body?.visibilityMode === 'selected'
+      ? 'selected'
+      : req.body?.visibilityMode === 'all'
+        ? 'all'
+        : existing.visibility_mode;
+  const nextPublished =
+    typeof req.body?.isPublished === 'boolean' ? (req.body.isPublished ? 1 : 0) : existing.is_published;
+
+  const hasAllowedUpdate = Array.isArray(req.body?.allowedStudentIds);
+  if (nextPublished === 1 && nextVisibility === 'selected' && hasAllowedUpdate && req.body.allowedStudentIds.length === 0) {
+    res.status(400).json({ error: 'Please select at least one student or choose All Students.' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE ebooks
+     SET title = ?, category = ?, description = ?, file_name = ?, original_name = ?,
+         file_size_bytes = ?, page_count = ?, visibility_mode = ?, is_published = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(
+    title,
+    category,
+    description,
+    nextFileName,
+    nextOriginalName,
+    nextFileSize,
+    pageCount,
+    nextVisibility,
+    nextPublished,
+    new Date().toISOString(),
+    id
+  );
+
+  if (nextVisibility === 'all') {
+    db.prepare('DELETE FROM ebook_students WHERE ebook_id = ?').run(id);
+  } else if (hasAllowedUpdate) {
+    setEbookAllowedStudents(id, req.body.allowedStudentIds);
+  }
+
+  if (oldFileToDelete) {
+    safeDeleteEbookFileIfUnused(oldFileToDelete);
+  }
+
+  checkpointDatabase();
+  res.json({ ebooks: getAllEbooksAdmin(), message: 'E-book updated successfully.' });
+});
+
+// Admin confirm/update E-Book audience & publish state
+app.patch('/api/admin/ebooks/:id/visibility', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid e-book ID.' });
+    return;
+  }
+  const existing = getEbookFileRow(id);
+  if (!existing) {
+    res.status(404).json({ error: 'E-book not found.' });
+    return;
+  }
+
+  const visibilityMode = req.body?.visibilityMode === 'selected' ? 'selected' : 'all';
+  const isPublished = req.body?.isPublished === true;
+  const allowedStudentIds = Array.isArray(req.body?.allowedStudentIds) ? req.body.allowedStudentIds : [];
+
+  if (isPublished && visibilityMode === 'selected' && allowedStudentIds.length === 0) {
+    res.status(400).json({ error: 'Please select at least one student or choose All Students.' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE ebooks SET visibility_mode = ?, is_published = ?, updated_at = ? WHERE id = ?`
+  ).run(visibilityMode, isPublished ? 1 : 0, new Date().toISOString(), id);
+
+  if (visibilityMode === 'selected') {
+    setEbookAllowedStudents(id, allowedStudentIds);
+  } else {
+    db.prepare('DELETE FROM ebook_students WHERE ebook_id = ?').run(id);
+  }
+
+  checkpointDatabase();
+  res.json({
+    ebooks: getAllEbooksAdmin(),
+    message: isPublished
+      ? visibilityMode === 'all'
+        ? 'E-book published to all students.'
+        : 'E-book published to selected student(s).'
+      : 'E-book saved as draft (hidden from students).',
+  });
+});
+
+// Admin delete E-Book
+app.delete('/api/admin/ebooks/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const id = parsePositiveInt(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'Invalid e-book ID.' });
+    return;
+  }
+  const existing = getEbookFileRow(id);
+  if (!existing) {
+    res.status(404).json({ error: 'E-book not found.' });
+    return;
+  }
+  db.prepare('DELETE FROM ebook_students WHERE ebook_id = ?').run(id);
+  db.prepare('DELETE FROM ebooks WHERE id = ?').run(id);
+  safeDeleteEbookFileIfUnused(existing.file_name);
+  checkpointDatabase();
+  res.json({ ebooks: getAllEbooksAdmin(), message: 'E-book deleted permanently.' });
 });
 
 // Quick Links Management (Admin CRUD)

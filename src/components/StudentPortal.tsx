@@ -9,6 +9,8 @@ import {
   ChevronDown,
   ChevronRight,
   Crown,
+  FileText,
+  Gift,
   Headphones,
   LayoutDashboard,
   LifeBuoy,
@@ -25,6 +27,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import type {
+  EbookItem,
   LessonProgressView,
   NoticeItem,
   QuickLinkItem,
@@ -36,8 +39,10 @@ import type {
 import { formatDate, formatDateTime, formatDuration } from '../lib/api';
 import {
   changeStudentPassword,
+  getCurrentSession,
   loadFullStudentDashboard,
   loadQuickLinks,
+  loadStudentEbooks,
   loadStudentNotices,
   loadStudentTickets,
   markNoticesRead,
@@ -47,16 +52,21 @@ import { AcademyLogo, BullLoader, ProgressBar, SafeThumbnail } from './BrandUI';
 import { YouTubeLessonPlayer } from './YouTubeLessonPlayer';
 import { PWAInstallButton } from './PWAInstallButton';
 import { TradingJournalPage, UpgradeToPremiumPage } from './BasicPlanPages';
+import { ClaimJournalPage } from './ClaimJournalPage';
 import { StudentTicketsPage } from './StudentTicketsPage';
+import { StudentEbookStudyPage } from './StudentEbookStudyPage';
+import { EbookPortraitReader } from './EbookPortraitReader';
 
 type StudentTab =
   | 'dashboard'
   | 'course'
+  | 'ebooks'
   | 'quick-links'
   | 'notices'
   | 'tickets'
   | 'upgrade'
   | 'journal'
+  | 'claim-journal'
   | 'profile';
 
 const PREMIUM_SUPPORT_PHONE = '8547742160';
@@ -103,6 +113,11 @@ export function StudentPortal({
   const [tickets, setTickets] = useState<SupportTicketItem[]>([]);
   const [loadingTickets, setLoadingTickets] = useState(true);
 
+  // E-Book Study state (available to both Basic and Premium students)
+  const [ebooks, setEbooks] = useState<EbookItem[]>([]);
+  const [loadingEbooks, setLoadingEbooks] = useState(true);
+  const [readingEbook, setReadingEbook] = useState<EbookItem | null>(null);
+
   // Profile state
   const [profileName, setProfileName] = useState(initialStudent.name);
   const [profileMobile, setProfileMobile] = useState(initialStudent.mobile);
@@ -134,6 +149,121 @@ export function StudentPortal({
   tabRef.current = tab;
   const selectedCourseIdRef = useRef<string | null>(selectedCourseId);
   selectedCourseIdRef.current = selectedCourseId;
+  const activeLessonIdRef = useRef<string | null>(activeLessonId);
+  activeLessonIdRef.current = activeLessonId;
+  const mobileMenuOpenRef = useRef<boolean>(mobileMenuOpen);
+  mobileMenuOpenRef.current = mobileMenuOpen;
+  const supportModalOpenRef = useRef<boolean>(supportModalOpen);
+  supportModalOpenRef.current = supportModalOpen;
+  const readingEbookRef = useRef<EbookItem | null>(readingEbook);
+  readingEbookRef.current = readingEbook;
+
+  const isPopNavRef = useRef(false);
+  const historyInitializedRef = useRef(false);
+  const lastHistoryKeyRef = useRef<string>('');
+
+  // Keep mobile back button / edge swipe inside the portal (closes overlays first, then steps back through views)
+  useEffect(() => {
+    const buildState = (t: StudentTab, courseId: string | null, lessonId: string | null, sentinel = false) => ({
+      wealthonPortal: 'student',
+      sentinel,
+      tab: t,
+      courseId,
+      lessonId,
+    });
+    const makeKey = (t: StudentTab, courseId: string | null, lessonId: string | null) =>
+      `${t}::${courseId ?? ''}::${lessonId ?? ''}`;
+
+    if (!historyInitializedRef.current) {
+      historyInitializedRef.current = true;
+      window.history.replaceState(buildState('dashboard', null, null, true), '');
+      window.history.pushState(buildState('dashboard', null, null, false), '');
+      lastHistoryKeyRef.current = makeKey('dashboard', null, null);
+    }
+
+    const onPopState = (event: PopStateEvent) => {
+      // EbookPortraitReader manages its own history entry when open
+      if (readingEbookRef.current) {
+        return;
+      }
+      // Close overlays first without leaving the current view
+      if (supportModalOpenRef.current) {
+        setSupportModalOpen(false);
+        setSupportFormError(null);
+        window.history.pushState(
+          buildState(tabRef.current, selectedCourseIdRef.current, activeLessonIdRef.current, false),
+          ''
+        );
+        return;
+      }
+      if (mobileMenuOpenRef.current) {
+        setMobileMenuOpen(false);
+        window.history.pushState(
+          buildState(tabRef.current, selectedCourseIdRef.current, activeLessonIdRef.current, false),
+          ''
+        );
+        return;
+      }
+
+      const st = event.state as {
+        wealthonPortal?: string;
+        sentinel?: boolean;
+        tab?: StudentTab;
+        courseId?: string | null;
+        lessonId?: string | null;
+      } | null;
+
+      if (st && st.wealthonPortal === 'student' && !st.sentinel && st.tab) {
+        isPopNavRef.current = true;
+        const nextTab = st.tab;
+        const nextCourseId = st.courseId ?? null;
+        const nextLessonId = st.lessonId ?? null;
+        lastHistoryKeyRef.current = makeKey(nextTab, nextCourseId, nextLessonId);
+        setTab(nextTab);
+        setSelectedCourseId(nextCourseId);
+        setActiveLessonId(nextLessonId);
+        window.scrollTo({ top: 0, behavior: 'auto' });
+        return;
+      }
+
+      // Reached root sentinel or external boundary: stay safely on Dashboard instead of exiting the site
+      if (tabRef.current !== 'dashboard' || selectedCourseIdRef.current !== null) {
+        isPopNavRef.current = true;
+        lastHistoryKeyRef.current = makeKey('dashboard', null, null);
+        setTab('dashboard');
+        setSelectedCourseId(null);
+        setLessonSearch('');
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
+      window.history.pushState(buildState('dashboard', null, null, false), '');
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (!historyInitializedRef.current) return;
+    if (isPopNavRef.current) {
+      isPopNavRef.current = false;
+      return;
+    }
+    const effectiveCourseId = tab === 'course' ? selectedCourseId : null;
+    const effectiveLessonId = tab === 'course' && selectedCourseId ? activeLessonId : null;
+    const nextKey = `${tab}::${effectiveCourseId ?? ''}::${effectiveLessonId ?? ''}`;
+    if (nextKey === lastHistoryKeyRef.current) return;
+    lastHistoryKeyRef.current = nextKey;
+    window.history.pushState(
+      {
+        wealthonPortal: 'student',
+        sentinel: false,
+        tab,
+        courseId: effectiveCourseId,
+        lessonId: effectiveLessonId,
+      },
+      ''
+    );
+  }, [tab, selectedCourseId, activeLessonId]);
 
   const fetchDashboard = useCallback(async (opts?: { silent?: boolean }) => {
     const isSilent = Boolean(opts?.silent && dashboardRef.current);
@@ -330,18 +460,62 @@ export function StudentPortal({
     void refreshTickets();
   }, [refreshTickets, tab]);
 
-  // Refresh dashboard, notices, and ticket replies when returning to the tab — skip while actively watching a class video
+  const refreshEbooks = useCallback(async (opts?: { silent?: boolean }) => {
+    if (isAdminPreview) {
+      setEbooks([]);
+      setLoadingEbooks(false);
+      return;
+    }
+    if (!opts?.silent) setLoadingEbooks(true);
+    try {
+      const list = await loadStudentEbooks();
+      setEbooks(list);
+    } catch {
+      // Ignore transient errors during background polling
+    } finally {
+      setLoadingEbooks(false);
+    }
+  }, [isAdminPreview]);
+
   useEffect(() => {
-    const onFocus = () => {
-      if (tabRef.current === 'course' && selectedCourseIdRef.current !== null) {
+    void refreshEbooks({ silent: tab !== 'ebooks' });
+  }, [refreshEbooks, tab]);
+
+  // Refresh dashboard, notices, e-books, and ticket replies live across devices — keep video & PDF reading uninterrupted
+  useEffect(() => {
+    const syncNow = () => {
+      if (document.visibilityState !== 'visible') return;
+      if ((tabRef.current === 'course' && selectedCourseIdRef.current !== null) || readingEbookRef.current !== null) {
+        // Lightweight heartbeat keeps admin portal "Live" indicator active without disturbing the video player or PDF reader
+        if (!isAdminPreview) {
+          void getCurrentSession();
+        }
         return;
       }
       void fetchDashboard({ silent: true });
       void refreshTickets();
+      void refreshEbooks({ silent: true });
     };
+
+    const onFocus = () => {
+      syncNow();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncNow();
+      }
+    };
+
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [fetchDashboard, refreshTickets]);
+    document.addEventListener('visibilitychange', onVisibility);
+    const intervalId = window.setInterval(syncNow, 12_000);
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(intervalId);
+    };
+  }, [fetchDashboard, refreshTickets, refreshEbooks, isAdminPreview]);
 
   const unreadTicketRepliesCount = useMemo(
     () => tickets.filter((t) => t.studentHasUnreadReply).length,
@@ -554,6 +728,13 @@ export function StudentPortal({
   }> = [
     { id: 'dashboard', label: 'Dashboard', shortLabel: 'Home', icon: LayoutDashboard },
     { id: 'course', label: 'Course', shortLabel: 'Course', icon: BookOpen },
+    {
+      id: 'ebooks',
+      label: 'E-Book Study',
+      shortLabel: 'E-Books',
+      icon: FileText,
+      badgeCount: ebooks.length > 0 ? ebooks.length : undefined,
+    },
     { id: 'quick-links', label: 'Quick Links', shortLabel: 'Links', icon: Link2 },
     {
       id: 'notices',
@@ -569,11 +750,23 @@ export function StudentPortal({
       icon: LifeBuoy,
       badgeCount: unreadTicketRepliesCount > 0 ? unreadTicketRepliesCount : undefined,
     },
-    ...(!isPremium
+    ...(isPremium
       ? [
-          { id: 'journal' as StudentTab, label: 'Trading Journal', shortLabel: 'Journal', icon: BookMarked },
+          {
+            id: 'claim-journal' as StudentTab,
+            label: 'Claim Journal (2 Mo)',
+            shortLabel: 'Claim',
+            icon: Gift,
+          },
         ]
-      : []),
+      : [
+          {
+            id: 'journal' as StudentTab,
+            label: 'Trading Journal',
+            shortLabel: 'Journal',
+            icon: BookMarked,
+          },
+        ]),
     { id: 'profile', label: 'My Profile', shortLabel: 'Profile', icon: User },
   ];
 
@@ -836,17 +1029,21 @@ export function StudentPortal({
                     ? activeCourse
                       ? activeCourse.title
                       : 'Courses'
-                    : tab === 'quick-links'
-                      ? 'Quick Links'
-                      : tab === 'notices'
-                        ? 'Notices'
-                        : tab === 'tickets'
-                          ? 'Raise Ticket'
-                          : tab === 'upgrade'
-                            ? 'Mentor & Technical Support'
-                            : tab === 'journal'
-                              ? 'Trading Journal'
-                              : 'Profile'}
+                    : tab === 'ebooks'
+                      ? 'E-Book Study'
+                      : tab === 'quick-links'
+                        ? 'Quick Links'
+                        : tab === 'notices'
+                          ? 'Notices'
+                          : tab === 'tickets'
+                            ? 'Raise Ticket'
+                            : tab === 'upgrade'
+                              ? 'Mentor & Technical Support'
+                              : tab === 'journal'
+                                ? 'Trading Journal'
+                                : tab === 'claim-journal'
+                                  ? 'Claim Trading Journal'
+                                  : 'Profile'}
               </p>
               <p className="text-xs text-[#7C7394] truncate hidden sm:block">
                 {dashboard?.courseName || 'Algo Trading Setup'}
@@ -1203,6 +1400,32 @@ export function StudentPortal({
                             </button>
                           </div>
                         )}
+                      </section>
+
+                      {/* Quick access card to E-Book Study (Basic & Premium) */}
+                      <section className="rounded-2xl bg-gradient-to-br from-[#F5F1FF] to-[#EDE9FE] border border-[#DDD6FE] p-5 flex items-center justify-between gap-4">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-[#4C1D95] font-semibold text-sm">
+                            <FileText className="w-4 h-4 shrink-0" />
+                            <span>E-Book Study</span>
+                          </div>
+                          <p className="text-xs text-[#5B5273] mt-1 leading-relaxed">
+                            {ebooks.length > 0
+                              ? `${ebooks.length} study ${ebooks.length === 1 ? 'e-book' : 'e-books'} ready to read in full portrait mode.`
+                              : 'Browse topic-wise study PDFs inside the portal.'}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTab('ebooks');
+                            window.scrollTo({ top: 0, behavior: 'smooth' });
+                          }}
+                          className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] text-white px-3.5 py-2 text-xs font-semibold transition cursor-pointer shadow-sm"
+                        >
+                          <span>Open</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
                       </section>
                     </div>
                   </div>
@@ -1925,20 +2148,48 @@ export function StudentPortal({
                   }}
                 />
               )}
+
+              {/* ========= E-BOOK STUDY TAB (Basic & Premium Students) ========= */}
+              {tab === 'ebooks' && (
+                <StudentEbookStudyPage
+                  ebooks={ebooks}
+                  loading={loadingEbooks}
+                  onOpenEbook={(book) => setReadingEbook(book)}
+                />
+              )}
+
+              {/* ========= CLAIM TRADING JOURNAL TAB (Premium Plan Students Only) ========= */}
+              {tab === 'claim-journal' && isPremium && (
+                <ClaimJournalPage
+                  student={dashboard.student}
+                  onNotify={onNotify}
+                />
+              )}
             </>
           ) : null}
         </main>
 
-        {/* Simple Mobile Bottom Navigation Bar — Course, Notices, Profile (+ Support for Premium, + Upgrade & Journal for Basic) */}
+        {/* Full-screen View-Only Portrait PDF Reader — hides all portal options while reading */}
+        {readingEbook && (
+          <EbookPortraitReader
+            title={readingEbook.title}
+            category={readingEbook.category}
+            fileUrl={`/api/student/ebooks/${encodeURIComponent(readingEbook.id)}/file`}
+            viewerLabel={dashboard?.student ? `${dashboard.student.name} · ${dashboard.student.email}` : initialStudent.name}
+            onClose={() => setReadingEbook(null)}
+          />
+        )}
+
+        {/* Simple Mobile Bottom Navigation Bar — Course, Notices, Claim/Journal, Profile, Support */}
         <nav
           aria-label="Mobile navigation"
           className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/98 sm:bg-white/95 sm:backdrop-blur border-t border-[#E5E0F2] pb-[env(safe-area-inset-bottom)]"
         >
-          <div className={`grid ${isPremium ? 'grid-cols-4' : 'grid-cols-5'} h-16`}>
+          <div className="grid grid-cols-5 h-16">
             <button
               type="button"
               onClick={openCoursesCatalog}
-              className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
+              className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
                 tab === 'course' ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
               }`}
             >
@@ -1949,7 +2200,7 @@ export function StudentPortal({
             <button
               type="button"
               onClick={() => setTab('notices')}
-              className={`relative flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
+              className={`relative flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
                 tab === 'notices'
                   ? 'text-[#4C1D95] font-semibold'
                   : unreadNoticeCount > 0
@@ -1969,53 +2220,24 @@ export function StudentPortal({
               <span>Notices</span>
             </button>
 
-            {!isPremium && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setTab('upgrade')}
-                  className={`relative flex flex-col items-center justify-center gap-1 text-[10px] font-semibold transition-colors ${
-                    tab === 'upgrade' ? 'text-[#4C1D95]' : 'text-[#059669] notice-blink'
-                  }`}
-                >
-                  <span className="relative">
-                    <Headphones className="w-5 h-5" />
-                    <span className="absolute -top-1 -right-1.5 flex h-2.5 w-2.5">
-                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
-                      <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#059669] border border-white" />
-                    </span>
-                  </span>
-                  <span>Support</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTab('journal')}
-                  className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
-                    tab === 'journal' ? 'text-[#15803D] font-semibold' : 'text-[#7C7394]'
-                  }`}
-                >
-                  <BookMarked className="w-5 h-5" />
-                  <span>Journal</span>
-                </button>
-              </>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setTab('profile')}
-              className={`flex flex-col items-center justify-center gap-1 ${isPremium ? 'text-[11px]' : 'text-[10px]'} font-medium transition-colors ${
-                tab === 'profile' ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
-              }`}
-            >
-              <User className="w-5 h-5" />
-              <span>Profile</span>
-            </button>
-
-            {isPremium && (
+            {isPremium ? (
               <button
                 type="button"
-                onClick={openSupportModal}
-                className="relative flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-[#059669] notice-blink transition-colors"
+                onClick={() => setTab('claim-journal')}
+                className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
+                  tab === 'claim-journal' ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
+                }`}
+              >
+                <Gift className="w-5 h-5" />
+                <span>Claim</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setTab('upgrade')}
+                className={`relative flex flex-col items-center justify-center gap-1 text-[10px] font-semibold transition-colors ${
+                  tab === 'upgrade' ? 'text-[#4C1D95]' : 'text-[#059669] notice-blink'
+                }`}
               >
                 <span className="relative">
                   <Headphones className="w-5 h-5" />
@@ -2027,6 +2249,45 @@ export function StudentPortal({
                 <span>Support</span>
               </button>
             )}
+
+            {isPremium ? (
+              <button
+                type="button"
+                onClick={openSupportModal}
+                className="relative flex flex-col items-center justify-center gap-1 text-[10px] font-semibold text-[#059669] notice-blink transition-colors"
+              >
+                <span className="relative">
+                  <Headphones className="w-5 h-5" />
+                  <span className="absolute -top-1 -right-1.5 flex h-2.5 w-2.5">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
+                    <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#059669] border border-white" />
+                  </span>
+                </span>
+                <span>Support</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setTab('journal')}
+                className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
+                  tab === 'journal' ? 'text-[#15803D] font-semibold' : 'text-[#7C7394]'
+                }`}
+              >
+                <BookMarked className="w-5 h-5" />
+                <span>Journal</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setTab('profile')}
+              className={`flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors ${
+                tab === 'profile' ? 'text-[#4C1D95] font-semibold' : 'text-[#7C7394]'
+              }`}
+            >
+              <User className="w-5 h-5" />
+              <span>Profile</span>
+            </button>
           </div>
         </nav>
       </div>

@@ -8,8 +8,11 @@ import type {
   AdminStats,
   AdminStudentDetail,
   AdminStudentRow,
+  EbookItem,
+  JournalClaimItem,
   LessonProgressView,
   NoticeItem,
+  NoticeSeenEntry,
   PlanTier,
   QuickLinkItem,
   StudentCourseSummary,
@@ -22,7 +25,7 @@ import type {
   UpgradeRequestItem,
   UpgradeRequestStatus,
 } from '../shared/types';
-import { ApiError, apiRequest, setAuthToken } from './api';
+import { ApiError, apiRequest, getAuthToken, setAuthToken } from './api';
 
 export const DEFAULT_ADMIN_ID = 'Wealthonadmin';
 
@@ -200,6 +203,19 @@ function normalizeDashboard(raw: Record<string, unknown>): StudentDashboardSumma
 }
 
 function normalizeNotice(raw: Record<string, unknown>): NoticeItem {
+  const seenByRaw = Array.isArray(raw.seenBy) ? raw.seenBy : undefined;
+  const seenBy: NoticeSeenEntry[] | undefined = seenByRaw
+    ? seenByRaw.map((entry) => {
+        const e = entry as Record<string, unknown>;
+        return {
+          studentId: str(e.studentId),
+          name: str(e.name),
+          email: str(e.email),
+          readAt: str(e.readAt),
+        };
+      })
+    : undefined;
+
   return {
     id: str(raw.id),
     title: str(raw.title),
@@ -208,6 +224,12 @@ function normalizeNotice(raw: Record<string, unknown>): NoticeItem {
     createdAt: str(raw.createdAt),
     updatedAt: str(raw.updatedAt),
     isRead: raw.isRead !== undefined ? Boolean(raw.isRead) : undefined,
+    seenCount: raw.seenCount !== undefined ? Number(raw.seenCount) || 0 : undefined,
+    totalApprovedStudents:
+      raw.totalApprovedStudents !== undefined
+        ? Number(raw.totalApprovedStudents) || 0
+        : undefined,
+    seenBy,
   };
 }
 
@@ -260,6 +282,46 @@ function normalizeUpgradeRequest(raw: Record<string, unknown>): UpgradeRequestIt
       raw.status === 'approved' || raw.status === 'declined' ? raw.status : 'pending',
     createdAt: str(raw.createdAt),
     updatedAt: str(raw.updatedAt),
+  };
+}
+
+function normalizeJournalClaim(raw: Record<string, unknown>): JournalClaimItem {
+  return {
+    id: str(raw.id),
+    studentId: str(raw.studentId),
+    studentName: str(raw.studentName),
+    studentEmail: str(raw.studentEmail),
+    studentMobile: str(raw.studentMobile),
+    planTier: raw.planTier === 'premium' ? 'premium' : 'basic',
+    months: Number(raw.months) || 2,
+    note: str(raw.note),
+    isConfirmed: Boolean(raw.isConfirmed),
+    confirmedAt: strOrNull(raw.confirmedAt),
+    createdAt: str(raw.createdAt),
+    updatedAt: str(raw.updatedAt),
+  };
+}
+
+function normalizeEbook(raw: Record<string, unknown>): EbookItem {
+  return {
+    id: str(raw.id),
+    title: str(raw.title),
+    category: str(raw.category) || 'General',
+    description: str(raw.description),
+    originalName: str(raw.originalName) || 'ebook.pdf',
+    fileSizeBytes: Number(raw.fileSizeBytes) || 0,
+    pageCount: Number(raw.pageCount) || 0,
+    visibilityMode: raw.visibilityMode === 'selected' ? 'selected' : 'all',
+    isPublished: Boolean(raw.isPublished),
+    sortOrder: Number(raw.sortOrder) || 1,
+    createdAt: str(raw.createdAt),
+    updatedAt: str(raw.updatedAt),
+    allowedStudentIds: Array.isArray(raw.allowedStudentIds)
+      ? raw.allowedStudentIds.map((id) => String(id))
+      : undefined,
+    allowedStudentNames: Array.isArray(raw.allowedStudentNames)
+      ? raw.allowedStudentNames.map((name) => String(name))
+      : undefined,
   };
 }
 
@@ -328,6 +390,8 @@ function normalizeAdminStudentRow(raw: Record<string, unknown>): AdminStudentRow
     lastWatchedAt: strOrNull(raw.lastWatchedAt),
     hasOpenResetRequest: Boolean(raw.hasOpenResetRequest),
     activeDevicesCount: Number(raw.activeDevicesCount) || 0,
+    isOnlineNow: raw.isOnlineNow !== undefined ? Boolean(raw.isOnlineNow) : undefined,
+    lastSeenAt: raw.lastSeenAt !== undefined ? strOrNull(raw.lastSeenAt) : undefined,
     assignedCourseIds: Array.isArray(raw.assignedCourseIds)
       ? raw.assignedCourseIds.map((id) => String(id))
       : [],
@@ -348,6 +412,8 @@ function normalizeAdminStudentDetail(raw: Record<string, unknown>): AdminStudent
     lastWatchedLessonTitle: strOrNull(raw.lastWatchedLessonTitle),
     lastWatchedAt: strOrNull(raw.lastWatchedAt),
     hasOpenResetRequest: Boolean(raw.hasOpenResetRequest),
+    isOnlineNow: raw.isOnlineNow !== undefined ? Boolean(raw.isOnlineNow) : undefined,
+    lastSeenAt: raw.lastSeenAt !== undefined ? strOrNull(raw.lastSeenAt) : undefined,
     assignedCourseIds: Array.isArray(raw.assignedCourseIds)
       ? raw.assignedCourseIds.map((id) => String(id))
       : [],
@@ -453,18 +519,36 @@ export async function signOutStudentDevice(params: {
   email: string;
   password: string;
   sessionId: string;
-}): Promise<{ devices: ActiveDeviceSession[]; message: string }> {
-  return apiRequest<{ devices: ActiveDeviceSession[]; message: string }>(
-    '/api/auth/student/signout-device',
-    {
-      method: 'POST',
-      json: {
-        email: params.email.trim().toLowerCase(),
-        password: params.password,
-        sessionId: params.sessionId,
-      },
-    }
-  );
+}): Promise<{
+  student?: StudentProfile;
+  devices: ActiveDeviceSession[];
+  message?: string;
+}> {
+  const res = await apiRequest<{
+    token?: string;
+    student?: Record<string, unknown>;
+    devices?: ActiveDeviceSession[];
+    message?: string;
+  }>('/api/auth/student/signout-device', {
+    method: 'POST',
+    json: {
+      email: params.email.trim().toLowerCase(),
+      password: params.password,
+      sessionId: params.sessionId,
+    },
+  });
+  if (res.token && res.student) {
+    setAuthToken(res.token);
+    return {
+      student: normalizeStudent(res.student),
+      devices: Array.isArray(res.devices) ? res.devices : [],
+      message: res.message,
+    };
+  }
+  return {
+    devices: Array.isArray(res.devices) ? res.devices : [],
+    message: res.message,
+  };
 }
 
 export async function registerStudentAccount(params: {
@@ -682,6 +766,34 @@ export async function submitUpgradeRequest(params: {
   };
 }
 
+export async function loadStudentJournalClaims(): Promise<JournalClaimItem[]> {
+  const res = await apiRequest<{ claims: Array<Record<string, unknown>> }>(
+    '/api/student/journal-claims'
+  );
+  return (res.claims || []).map(normalizeJournalClaim);
+}
+
+export async function submitJournalClaim(
+  note?: string
+): Promise<{ claims: JournalClaimItem[]; message: string }> {
+  const res = await apiRequest<{
+    claims: Array<Record<string, unknown>>;
+    message: string;
+  }>('/api/student/journal-claims', {
+    method: 'POST',
+    json: { note: (note || '').trim() },
+  });
+  return {
+    claims: (res.claims || []).map(normalizeJournalClaim),
+    message: res.message,
+  };
+}
+
+export async function loadStudentEbooks(): Promise<EbookItem[]> {
+  const res = await apiRequest<{ ebooks: Array<Record<string, unknown>> }>('/api/student/ebooks');
+  return (res.ebooks || []).map(normalizeEbook);
+}
+
 // ================================
 // ADMIN API
 // ================================
@@ -696,6 +808,8 @@ export async function loadAdminPortalSnapshot(): Promise<{
   quickLinks: QuickLinkItem[];
   tickets: SupportTicketItem[];
   upgradeRequests: UpgradeRequestItem[];
+  journalClaims: JournalClaimItem[];
+  ebooks: EbookItem[];
 }> {
   const [
     overview,
@@ -706,6 +820,8 @@ export async function loadAdminPortalSnapshot(): Promise<{
     quickLinksRes,
     ticketsRes,
     upgradeRes,
+    claimsRes,
+    ebooksRes,
   ] = await Promise.all([
     apiRequest<{ stats: AdminStats; academy: AcademyInfo }>('/api/admin/overview'),
     apiRequest<{ students: Array<Record<string, unknown>> }>('/api/admin/students'),
@@ -715,6 +831,8 @@ export async function loadAdminPortalSnapshot(): Promise<{
     apiRequest<{ links: Array<Record<string, unknown>> }>('/api/admin/quick-links'),
     apiRequest<{ tickets: Array<Record<string, unknown>> }>('/api/admin/tickets'),
     apiRequest<{ requests: Array<Record<string, unknown>> }>('/api/admin/upgrade-requests'),
+    apiRequest<{ claims: Array<Record<string, unknown>> }>('/api/admin/journal-claims'),
+    apiRequest<{ ebooks: Array<Record<string, unknown>> }>('/api/admin/ebooks'),
   ]);
 
   return {
@@ -727,6 +845,8 @@ export async function loadAdminPortalSnapshot(): Promise<{
     quickLinks: (quickLinksRes.links || []).map(normalizeQuickLink),
     tickets: (ticketsRes.tickets || []).map(normalizeTicket),
     upgradeRequests: (upgradeRes.requests || []).map(normalizeUpgradeRequest),
+    journalClaims: (claimsRes.claims || []).map(normalizeJournalClaim),
+    ebooks: (ebooksRes.ebooks || []).map(normalizeEbook),
   };
 }
 
@@ -1071,6 +1191,131 @@ export async function deleteUpgradeRequest(requestId: string): Promise<UpgradeRe
     { method: 'DELETE' }
   );
   return (res.requests || []).map(normalizeUpgradeRequest);
+}
+
+export async function updateJournalClaimConfirmed(
+  claimId: string,
+  isConfirmed: boolean
+): Promise<{ claims: JournalClaimItem[]; message: string }> {
+  const res = await apiRequest<{
+    claims: Array<Record<string, unknown>>;
+    message: string;
+  }>(`/api/admin/journal-claims/${Number(claimId)}`, {
+    method: 'PATCH',
+    json: { isConfirmed },
+  });
+  return {
+    claims: (res.claims || []).map(normalizeJournalClaim),
+    message: res.message,
+  };
+}
+
+export async function deleteJournalClaim(claimId: string): Promise<JournalClaimItem[]> {
+  const res = await apiRequest<{ claims: Array<Record<string, unknown>> }>(
+    `/api/admin/journal-claims/${Number(claimId)}`,
+    { method: 'DELETE' }
+  );
+  return (res.claims || []).map(normalizeJournalClaim);
+}
+
+export async function uploadAdminEbookPdf(file: File): Promise<{
+  fileName: string;
+  fileSizeBytes: number;
+}> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/pdf',
+    'X-Requested-With': 'WealthOnPortal',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch('/api/admin/ebooks/upload', {
+    method: 'POST',
+    credentials: 'include',
+    cache: 'no-store',
+    headers,
+    body: file,
+  });
+  let data: unknown = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const errObj = data && typeof data === 'object' ? (data as { error?: string }) : {};
+    throw new ApiError(errObj.error || `Upload failed (${res.status})`, res.status);
+  }
+  const parsed = data as { fileName: string; fileSizeBytes: number };
+  return { fileName: parsed.fileName, fileSizeBytes: Number(parsed.fileSizeBytes) || file.size };
+}
+
+export async function saveAdminEbook(
+  ebookId: string | null,
+  payload: {
+    title: string;
+    category: string;
+    description: string;
+    fileName?: string;
+    originalName?: string;
+    pageCount?: number;
+    visibilityMode: 'all' | 'selected';
+    isPublished: boolean;
+    allowedStudentIds: string[];
+  }
+): Promise<{ ebooks: EbookItem[]; message: string; id?: string }> {
+  const body = {
+    ...payload,
+    allowedStudentIds: payload.allowedStudentIds.map((id) => Number(id)).filter((n) => n > 0),
+  };
+  const res = ebookId
+    ? await apiRequest<{ ebooks: Array<Record<string, unknown>>; message: string }>(
+        `/api/admin/ebooks/${Number(ebookId)}`,
+        { method: 'PUT', json: body }
+      )
+    : await apiRequest<{ id?: number; ebooks: Array<Record<string, unknown>>; message: string }>(
+        '/api/admin/ebooks',
+        { method: 'POST', json: body }
+      );
+  return {
+    id: 'id' in res && res.id !== undefined ? String(res.id) : ebookId || undefined,
+    ebooks: (res.ebooks || []).map(normalizeEbook),
+    message: res.message,
+  };
+}
+
+export async function updateAdminEbookVisibility(
+  ebookId: string,
+  payload: {
+    visibilityMode: 'all' | 'selected';
+    isPublished: boolean;
+    allowedStudentIds: string[];
+  }
+): Promise<{ ebooks: EbookItem[]; message: string }> {
+  const res = await apiRequest<{ ebooks: Array<Record<string, unknown>>; message: string }>(
+    `/api/admin/ebooks/${Number(ebookId)}/visibility`,
+    {
+      method: 'PATCH',
+      json: {
+        visibilityMode: payload.visibilityMode,
+        isPublished: payload.isPublished,
+        allowedStudentIds: payload.allowedStudentIds.map((id) => Number(id)).filter((n) => n > 0),
+      },
+    }
+  );
+  return {
+    ebooks: (res.ebooks || []).map(normalizeEbook),
+    message: res.message,
+  };
+}
+
+export async function deleteAdminEbook(ebookId: string): Promise<EbookItem[]> {
+  const res = await apiRequest<{ ebooks: Array<Record<string, unknown>> }>(
+    `/api/admin/ebooks/${Number(ebookId)}`,
+    { method: 'DELETE' }
+  );
+  return (res.ebooks || []).map(normalizeEbook);
 }
 
 export async function saveAcademySettings(info: AcademyInfo): Promise<AcademyInfo> {

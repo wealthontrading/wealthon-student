@@ -4,9 +4,13 @@ import {
   Bell,
   BookOpen,
   Check,
+  ChevronDown,
+  ChevronUp,
   Crown,
   Download,
   Eye,
+  FileText,
+  Gift,
   KeyRound,
   LayoutDashboard,
   LifeBuoy,
@@ -36,6 +40,8 @@ import type {
   AdminStats,
   AdminStudentDetail,
   AdminStudentRow,
+  EbookItem,
+  JournalClaimItem,
   NoticeItem,
   PlanTier,
   QuickLinkItem,
@@ -62,16 +68,20 @@ import { AdminCourseManager } from './AdminCourseManager';
 import { AdminQuickLinksManager } from './AdminQuickLinksManager';
 import { AdminTicketsManager } from './AdminTicketsManager';
 import { AdminUpgradeRequestsManager } from './AdminUpgradeRequestsManager';
+import { AdminJournalClaimsManager } from './AdminJournalClaimsManager';
+import { AdminEbooksManager } from './AdminEbooksManager';
 import { PWAInstallButton } from './PWAInstallButton';
 
 type AdminTab =
   | 'dashboard'
   | 'students'
   | 'courses'
+  | 'ebooks'
   | 'quick-links'
   | 'notices'
   | 'tickets'
   | 'upgrade-requests'
+  | 'journal-claims'
   | 'progress'
   | 'settings';
 
@@ -151,6 +161,7 @@ export function AdminPortal({
   const [noticeImportant, setNoticeImportant] = useState(false);
   const [savingNotice, setSavingNotice] = useState(false);
   const [deleteNoticeTarget, setDeleteNoticeTarget] = useState<NoticeItem | null>(null);
+  const [expandedNoticeReadsId, setExpandedNoticeReadsId] = useState<Record<string, boolean>>({});
 
   // Quick Links management state
   const [quickLinks, setQuickLinks] = useState<QuickLinkItem[]>([]);
@@ -177,20 +188,155 @@ export function AdminPortal({
   const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [restoringBackup, setRestoringBackup] = useState(false);
 
-  // Support tickets state
+  // Support tickets, upgrade requests, journal claims, and E-Books state
   const [tickets, setTickets] = useState<SupportTicketItem[]>([]);
   const [upgradeRequests, setUpgradeRequests] = useState<UpgradeRequestItem[]>([]);
+  const [journalClaims, setJournalClaims] = useState<JournalClaimItem[]>([]);
+  const [ebooks, setEbooks] = useState<EbookItem[]>([]);
 
   const snapshotSeqRef = useRef(0);
+  const tabRef = useRef<AdminTab>(tab);
+  tabRef.current = tab;
+  const mobileMenuOpenRef = useRef(mobileMenuOpen);
+  mobileMenuOpenRef.current = mobileMenuOpen;
+  const overlaysRef = useRef({
+    selectedDetail: false,
+    addStudentOpen: false,
+    editStudentTarget: false,
+    courseAccessTarget: false,
+    resetTarget: false,
+    deleteStudentTarget: false,
+    deleteNoticeTarget: false,
+  });
+  overlaysRef.current = {
+    selectedDetail: Boolean(selectedDetail),
+    addStudentOpen,
+    editStudentTarget: Boolean(editStudentTarget),
+    courseAccessTarget: Boolean(courseAccessTarget),
+    resetTarget: Boolean(resetTarget),
+    deleteStudentTarget: Boolean(deleteStudentTarget),
+    deleteNoticeTarget: Boolean(deleteNoticeTarget),
+  };
 
-  const refreshSnapshot = useCallback(async () => {
+  const isPopNavRef = useRef(false);
+  const historyInitializedRef = useRef(false);
+  const lastHistoryKeyRef = useRef<string>('');
+
+  // Keep mobile back button / edge swipe inside Admin Portal (closes modals/drawer first, then returns to previous tab)
+  useEffect(() => {
+    const buildState = (t: AdminTab, sentinel = false) => ({
+      wealthonPortal: 'admin',
+      sentinel,
+      tab: t,
+    });
+
+    if (!historyInitializedRef.current) {
+      historyInitializedRef.current = true;
+      window.history.replaceState(buildState('dashboard', true), '');
+      window.history.pushState(buildState('dashboard', false), '');
+      lastHistoryKeyRef.current = 'dashboard';
+    }
+
+    const onPopState = (event: PopStateEvent) => {
+      const ov = overlaysRef.current;
+      if (ov.deleteNoticeTarget) {
+        setDeleteNoticeTarget(null);
+        window.history.pushState(buildState(tabRef.current, false), '');
+        return;
+      }
+      if (ov.deleteStudentTarget) {
+        setDeleteStudentTarget(null);
+        window.history.pushState(buildState(tabRef.current, false), '');
+        return;
+      }
+      if (ov.courseAccessTarget) {
+        setCourseAccessTarget(null);
+        window.history.pushState(buildState(tabRef.current, false), '');
+        return;
+      }
+      if (ov.editStudentTarget) {
+        setEditStudentTarget(null);
+        window.history.pushState(buildState(tabRef.current, false), '');
+        return;
+      }
+      if (ov.resetTarget) {
+        setResetTarget(null);
+        window.history.pushState(buildState(tabRef.current, false), '');
+        return;
+      }
+      if (ov.addStudentOpen) {
+        setAddStudentOpen(false);
+        window.history.pushState(buildState(tabRef.current, false), '');
+        return;
+      }
+      if (ov.selectedDetail) {
+        setSelectedDetail(null);
+        window.history.pushState(buildState(tabRef.current, false), '');
+        return;
+      }
+      if (mobileMenuOpenRef.current) {
+        setMobileMenuOpen(false);
+        window.history.pushState(buildState(tabRef.current, false), '');
+        return;
+      }
+
+      const st = event.state as {
+        wealthonPortal?: string;
+        sentinel?: boolean;
+        tab?: AdminTab;
+      } | null;
+
+      if (st && st.wealthonPortal === 'admin' && !st.sentinel && st.tab) {
+        isPopNavRef.current = true;
+        lastHistoryKeyRef.current = st.tab;
+        setTab(st.tab);
+        window.scrollTo({ top: 0, behavior: 'auto' });
+        return;
+      }
+
+      // Reached root sentinel: stay safely inside Admin Portal on Dashboard
+      if (tabRef.current !== 'dashboard') {
+        isPopNavRef.current = true;
+        lastHistoryKeyRef.current = 'dashboard';
+        setTab('dashboard');
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
+      window.history.pushState(buildState('dashboard', false), '');
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (!historyInitializedRef.current) return;
+    if (isPopNavRef.current) {
+      isPopNavRef.current = false;
+      return;
+    }
+    if (tab === lastHistoryKeyRef.current) return;
+    lastHistoryKeyRef.current = tab;
+    window.history.pushState(
+      {
+        wealthonPortal: 'admin',
+        sentinel: false,
+        tab,
+      },
+      ''
+    );
+  }, [tab]);
+
+  const refreshSnapshot = useCallback(async (opts?: { silent?: boolean }) => {
+    const isSilent = Boolean(opts?.silent);
     const seq = ++snapshotSeqRef.current;
     try {
       const snap = await loadAdminPortalSnapshot();
       if (seq !== snapshotSeqRef.current) return;
       setStats(snap.stats);
       setAcademy(snap.academy);
-      setAcademyForm(snap.academy);
+      if (!isSilent || tabRef.current !== 'settings') {
+        setAcademyForm(snap.academy);
+      }
       setAllStudents(snap.students);
       setCourses(snap.courses);
       setModules(snap.modules);
@@ -198,8 +344,10 @@ export function AdminPortal({
       setQuickLinks(snap.quickLinks);
       setTickets(snap.tickets);
       setUpgradeRequests(snap.upgradeRequests);
+      setJournalClaims(snap.journalClaims);
+      setEbooks(snap.ebooks);
     } catch (err) {
-      if (seq === snapshotSeqRef.current) {
+      if (seq === snapshotSeqRef.current && !isSilent) {
         onNotify('error', err instanceof Error ? err.message : 'Unable to load academy records.');
       }
     } finally {
@@ -213,18 +361,36 @@ export function AdminPortal({
     void refreshSnapshot();
   }, [refreshSnapshot]);
 
+  // Live background sync keeps online status, notice reads, claims, tickets, and progress up to date
   useEffect(() => {
     const onFocus = () => {
-      void refreshSnapshot();
+      void refreshSnapshot({ silent: true });
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshSnapshot({ silent: true });
+      }
     };
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshSnapshot({ silent: true });
+      }
+    }, 10_000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(intervalId);
+    };
   }, [refreshSnapshot]);
 
   const openTicketsCount = tickets.filter((t) => t.status === 'open').length;
   const pendingUpgradeCount = upgradeRequests.filter(
     (r) => r.status === 'pending' && r.wantsUpgrade
   ).length;
+  const pendingJournalClaimsCount = journalClaims.filter((c) => !c.isConfirmed).length;
+  const liveStudentsCount = allStudents.filter((s) => Boolean(s.isOnlineNow)).length;
 
   const students = allStudents.filter((s) => {
     const q = searchQuery.trim().toLowerCase();
@@ -235,6 +401,7 @@ export function AdminPortal({
       s.mobile.toLowerCase().includes(q);
     if (!matchesSearch) return false;
     if (statusFilter === 'all') return true;
+    if (statusFilter === 'live') return Boolean(s.isOnlineNow);
     if (statusFilter === 'basic' || statusFilter === 'premium') return s.planTier === statusFilter;
     if (statusFilter === 'active') return s.isActive;
     if (statusFilter === 'inactive') return !s.isActive;
@@ -580,15 +747,28 @@ export function AdminPortal({
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     count?: number;
+    blink?: boolean;
   }> = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     {
       id: 'students',
       label: 'Students',
       icon: Users,
-      count: stats?.pendingStudents ? stats.pendingStudents : undefined,
+      count:
+        liveStudentsCount > 0
+          ? liveStudentsCount
+          : stats?.pendingStudents
+            ? stats.pendingStudents
+            : undefined,
+      blink: liveStudentsCount > 0,
     },
     { id: 'courses', label: 'Course Content', icon: BookOpen },
+    {
+      id: 'ebooks',
+      label: 'E-Book Study',
+      icon: FileText,
+      count: ebooks.length ? ebooks.length : undefined,
+    },
     {
       id: 'quick-links',
       label: 'Quick Links',
@@ -612,6 +792,13 @@ export function AdminPortal({
       label: 'Upgrade Requests',
       icon: Crown,
       count: pendingUpgradeCount > 0 ? pendingUpgradeCount : undefined,
+    },
+    {
+      id: 'journal-claims',
+      label: 'Journal Claims',
+      icon: Gift,
+      count: pendingJournalClaimsCount > 0 ? pendingJournalClaimsCount : undefined,
+      blink: pendingJournalClaimsCount > 0,
     },
     { id: 'progress', label: 'Progress Reports', icon: BarChart3 },
     { id: 'settings', label: 'Account Settings', icon: Settings },
@@ -646,11 +833,35 @@ export function AdminPortal({
                 }`}
               >
                 <span className="flex items-center gap-3">
-                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="relative flex items-center justify-center">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    {item.blink && (
+                      <span className="absolute -top-1 -right-1 flex h-2 w-2">
+                        <span
+                          className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-80 ${
+                            item.id === 'students' ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
+                          }`}
+                        />
+                        <span
+                          className={`relative inline-flex rounded-full h-2 w-2 ${
+                            item.id === 'students' ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
+                          }`}
+                        />
+                      </span>
+                    )}
+                  </span>
                   <span>{item.label}</span>
                 </span>
                 {item.count !== undefined && (
-                  <span className="font-mono text-xs tabular-nums text-white bg-[#7C3AED] px-1.5 py-0.5 rounded-md">
+                  <span
+                    className={`font-mono text-xs tabular-nums text-white px-1.5 py-0.5 rounded-md ${
+                      item.blink && item.id === 'students'
+                        ? 'bg-[#059669]'
+                        : item.blink
+                          ? 'bg-[#D97706]'
+                          : 'bg-[#7C3AED]'
+                    }`}
+                  >
                     {item.count}
                   </span>
                 )}
@@ -715,11 +926,35 @@ export function AdminPortal({
                     }`}
                   >
                     <span className="flex items-center gap-3">
-                      <Icon className="w-4 h-4" />
+                      <span className="relative flex items-center justify-center">
+                        <Icon className="w-4 h-4" />
+                        {item.blink && (
+                          <span className="absolute -top-1 -right-1 flex h-2 w-2">
+                            <span
+                              className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-80 ${
+                                item.id === 'students' ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
+                              }`}
+                            />
+                            <span
+                              className={`relative inline-flex rounded-full h-2 w-2 ${
+                                item.id === 'students' ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
+                              }`}
+                            />
+                          </span>
+                        )}
+                      </span>
                       <span>{item.label}</span>
                     </span>
                     {item.count !== undefined && (
-                      <span className="font-mono text-xs tabular-nums text-white bg-[#7C3AED] px-1.5 py-0.5 rounded-md">
+                      <span
+                        className={`font-mono text-xs tabular-nums text-white px-1.5 py-0.5 rounded-md ${
+                          item.blink && item.id === 'students'
+                            ? 'bg-[#059669]'
+                            : item.blink
+                              ? 'bg-[#D97706]'
+                              : 'bg-[#7C3AED]'
+                        }`}
+                      >
                         {item.count}
                       </span>
                     )}
@@ -1006,6 +1241,7 @@ export function AdminPortal({
                     <div className="flex items-center gap-1 p-1 bg-[#F2EFFA] rounded-xl overflow-x-auto">
                       {[
                         { id: 'all', label: 'All' },
+                        { id: 'live', label: `Live (${liveStudentsCount})`, isLive: true },
                         { id: 'pending', label: 'Pending' },
                         { id: 'approved', label: 'Approved' },
                         { id: 'basic', label: 'Basic' },
@@ -1018,13 +1254,23 @@ export function AdminPortal({
                           key={f.id}
                           type="button"
                           onClick={() => setStatusFilter(f.id)}
-                          className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                          className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                             statusFilter === f.id
-                              ? 'bg-white text-[#4C1D95] shadow-sm'
-                              : 'text-[#5B5273] hover:text-[#19122B]'
+                              ? f.isLive
+                                ? 'bg-[#ECFDF5] text-[#047857] shadow-sm ring-1 ring-[#6EE7B7]'
+                                : 'bg-white text-[#4C1D95] shadow-sm'
+                              : f.isLive && liveStudentsCount > 0
+                                ? 'text-[#059669] hover:bg-[#ECFDF5]'
+                                : 'text-[#5B5273] hover:text-[#19122B]'
                           }`}
                         >
-                          {f.label}
+                          {f.isLive && liveStudentsCount > 0 && (
+                            <span className="relative flex h-2 w-2 shrink-0">
+                              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
+                              <span className="relative inline-flex rounded-full h-2 w-2 bg-[#059669]" />
+                            </span>
+                          )}
+                          <span>{f.label}</span>
                         </button>
                       ))}
                     </div>
@@ -1054,10 +1300,22 @@ export function AdminPortal({
                                   onClick={() => void openStudentReport(s.id)}
                                   className="text-left group"
                                 >
-                                  <p className="font-semibold text-[#19122B] group-hover:text-[#4C1D95]">
-                                    {s.name}
+                                  <p className="font-semibold text-[#19122B] group-hover:text-[#4C1D95] flex flex-wrap items-center gap-1.5">
+                                    <span>{s.name}</span>
+                                    {s.isOnlineNow && (
+                                      <span
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#ECFDF5] border border-[#6EE7B7] text-[10px] font-bold text-[#047857]"
+                                        title="Student is currently active on the portal"
+                                      >
+                                        <span className="relative flex h-2 w-2 shrink-0">
+                                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
+                                          <span className="relative inline-flex rounded-full h-2 w-2 bg-[#059669]" />
+                                        </span>
+                                        <span>Live</span>
+                                      </span>
+                                    )}
                                     {s.hasOpenResetRequest && (
-                                      <span className="ml-2 text-xs font-medium text-[#B45309]">
+                                      <span className="text-xs font-medium text-[#B45309]">
                                         · Reset requested
                                       </span>
                                     )}
@@ -1289,6 +1547,25 @@ export function AdminPortal({
                 />
               )}
 
+              {/* ========= C1D. PREMIUM 2-MONTH JOURNAL CLAIMS MANAGEMENT ========= */}
+              {tab === 'journal-claims' && (
+                <AdminJournalClaimsManager
+                  claims={journalClaims}
+                  onClaimsChange={setJournalClaims}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {/* ========= C1E. E-BOOK STUDY PDF MANAGEMENT ========= */}
+              {tab === 'ebooks' && (
+                <AdminEbooksManager
+                  ebooks={ebooks}
+                  students={allStudents}
+                  onEbooksChange={setEbooks}
+                  onNotify={onNotify}
+                />
+              )}
+
               {/* ========= C2. STUDENT NOTICES MANAGEMENT ========= */}
               {tab === 'notices' && (
                 <div className="space-y-6 animate-fade-in">
@@ -1433,6 +1710,95 @@ export function AdminPortal({
                             <p className="text-sm text-[#3F3752] leading-relaxed whitespace-pre-line">
                               {notice.message}
                             </p>
+
+                            {/* Admin-only Notice Read Receipts */}
+                            {(() => {
+                              const seenBy = notice.seenBy ?? [];
+                              const seenCount = notice.seenCount ?? seenBy.length;
+                              const totalApproved = notice.totalApprovedStudents ?? 0;
+                              const isExpanded = Boolean(expandedNoticeReadsId[notice.id]);
+                              return (
+                                <div className="pt-2.5 border-t border-[#E5E0F2]/80">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#4C1D95]">
+                                      <Eye className="w-3.5 h-3.5" />
+                                      <span>
+                                        Seen by{' '}
+                                        <span className="font-mono tabular-nums">
+                                          {seenCount}
+                                        </span>
+                                        {totalApproved > 0 ? (
+                                          <>
+                                            {' '}
+                                            /{' '}
+                                            <span className="font-mono tabular-nums">
+                                              {totalApproved}
+                                            </span>
+                                          </>
+                                        ) : null}{' '}
+                                        {seenCount === 1 ? 'student' : 'students'}
+                                      </span>
+                                    </div>
+                                    {seenBy.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setExpandedNoticeReadsId((prev) => ({
+                                            ...prev,
+                                            [notice.id]: !prev[notice.id],
+                                          }))
+                                        }
+                                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#5B21B6] hover:text-[#3B0764]"
+                                      >
+                                        <span>{isExpanded ? 'Hide viewers' : 'Who saw this?'}</span>
+                                        {isExpanded ? (
+                                          <ChevronUp className="w-3.5 h-3.5" />
+                                        ) : (
+                                          <ChevronDown className="w-3.5 h-3.5" />
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  {seenBy.length === 0 ? (
+                                    <p className="text-xs text-[#7C7394] mt-1.5">
+                                      No students have viewed this notice yet.
+                                    </p>
+                                  ) : isExpanded ? (
+                                    <div className="mt-2.5 rounded-xl bg-white border border-[#E5E0F2] divide-y divide-[#F2EFFA] max-h-56 overflow-y-auto">
+                                      {seenBy.map((viewer) => (
+                                        <div
+                                          key={`${notice.id}-${viewer.studentId}`}
+                                          className="px-3.5 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs"
+                                        >
+                                          <div className="min-w-0">
+                                            <span className="font-semibold text-[#19122B]">
+                                              {viewer.name}
+                                            </span>
+                                            <span className="text-[#7C7394] ml-1.5">
+                                              {viewer.email}
+                                            </span>
+                                          </div>
+                                          <span className="text-[11px] font-mono text-[#5B5273] whitespace-nowrap shrink-0">
+                                            {formatDateTime(viewer.readAt)}
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <p className="text-xs text-[#5B5273] mt-1 truncate">
+                                      {seenBy
+                                        .slice(0, 4)
+                                        .map((v) => v.name)
+                                        .join(', ')}
+                                      {seenBy.length > 4
+                                        ? ` +${seenBy.length - 4} more`
+                                        : ''}
+                                    </p>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </article>
                         ))
                       )}
@@ -1768,8 +2134,17 @@ export function AdminPortal({
                     <p className="text-xs font-semibold text-[#5B21B6]">
                       Student Progress Report
                     </p>
-                    <h2 className="text-xl font-bold text-[#19122B] mt-0.5">
-                      {selectedDetail.student.name}
+                    <h2 className="text-xl font-bold text-[#19122B] mt-0.5 flex flex-wrap items-center gap-2">
+                      <span>{selectedDetail.student.name}</span>
+                      {selectedDetail.isOnlineNow && (
+                        <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#ECFDF5] border border-[#6EE7B7] text-[11px] font-bold text-[#047857]">
+                          <span className="relative flex h-2 w-2 shrink-0">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
+                            <span className="relative inline-flex rounded-full h-2 w-2 bg-[#059669]" />
+                          </span>
+                          <span>Live Now</span>
+                        </span>
+                      )}
                     </h2>
                     <p className="text-xs text-[#5B5273] mt-1">
                       {selectedDetail.student.planTier === 'premium' ? 'Premium Plan' : 'Basic Plan'} ·{' '}

@@ -174,14 +174,27 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
         password: loginPassword,
         sessionId,
       });
-      setActiveDevices(res.devices);
+      if (res.student) {
+        persistRememberedEmail(loginEmail, rememberMe);
+        onNotify('success', 'Device signed out. Signed in successfully.');
+        onStudentAuth(res.student);
+        return;
+      }
+      const nextDevices = Array.isArray(res.devices) ? res.devices : [];
+      setActiveDevices(nextDevices);
       onNotify('info', 'Device signed out. Signing you in now…');
-      if (res.devices.length < 2) {
+      if (nextDevices.length < 2) {
         const loginRes = await signInStudent(loginEmail, loginPassword);
         persistRememberedEmail(loginEmail, rememberMe);
         onStudentAuth(loginRes.student);
       }
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'DEVICE_LIMIT_REACHED') {
+        const data = err.data as { devices?: ActiveDeviceSession[] } | undefined;
+        setActiveDevices(Array.isArray(data?.devices) ? data.devices : []);
+        setFormError(err.message);
+        return;
+      }
       setFormError(err instanceof Error ? err.message : 'Unable to sign out that device.');
     } finally {
       setRemovingDeviceId(null);
@@ -444,7 +457,7 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
                   out one device below to log in here.
                 </p>
                 <div className="space-y-2.5">
-                  {activeDevices.map((d) => (
+                  {(Array.isArray(activeDevices) ? activeDevices : []).map((d) => (
                     <div
                       key={d.id}
                       className="flex items-center justify-between gap-3 p-3 rounded-xl border border-[#E5E0F2] bg-[#FAF9FE]"

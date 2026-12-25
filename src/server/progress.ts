@@ -13,7 +13,7 @@ type StudentDashboardSummary = any;
 type StudentLesson = any;
 type StudentModule = any;
 type StudentProfile = any;
-import { db, getAcademySettings } from './db.js';
+import { checkpointDatabase, db, getAcademySettings } from './db.js';
 import { defaultYouTubeThumbnail } from './youtube.js';
 
 interface DbStudentRow {
@@ -534,13 +534,21 @@ export function getAdminStudentsList(search?: string, statusFilter?: string): Ad
      WHERE lp.student_id = ? AND m.is_published = 1 AND l.is_published = 1`
   );
 
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const onlineThresholdMs = 120_000; // active within last 2 minutes = Live
   const activeDeviceRows = db
     .prepare(
-      "SELECT user_id, COUNT(*) AS count FROM sessions WHERE user_type = 'student' AND expires_at > ? GROUP BY user_id"
+      "SELECT user_id, COUNT(*) AS count, MAX(last_seen_at) AS max_last_seen FROM sessions WHERE user_type = 'student' AND expires_at > ? GROUP BY user_id"
     )
-    .all(nowIso) as Array<{ user_id: number; count: number }>;
+    .all(nowIso) as Array<{ user_id: number; count: number; max_last_seen: string | null }>;
   const activeDevicesMap = new Map(activeDeviceRows.map((r) => [r.user_id, r.count]));
+  const lastSeenMap = new Map(activeDeviceRows.map((r) => [r.user_id, r.max_last_seen || null]));
+  const onlineSet = new Set(
+    activeDeviceRows
+      .filter((r) => r.max_last_seen && nowMs - new Date(r.max_last_seen).getTime() <= onlineThresholdMs)
+      .map((r) => r.user_id)
+  );
 
   const courseTitleRows = db
     .prepare('SELECT id, title FROM courses ORDER BY sort_order ASC, id ASC')
@@ -622,6 +630,8 @@ export function getAdminStudentsList(search?: string, statusFilter?: string): Ad
       lastWatchedAt,
       hasOpenResetRequest: openResetSet.has(row.id),
       activeDevicesCount: activeDevicesMap.get(row.id) ?? 0,
+      isOnlineNow: onlineSet.has(row.id),
+      lastSeenAt: lastSeenMap.get(row.id) ?? null,
       assignedCourseIds,
       assignedCourseTitles,
     };
@@ -730,6 +740,15 @@ export function getAdminStudentDetail(studentId: number): AdminStudentDetail | n
     };
   });
 
+  const nowMs = Date.now();
+  const sessionPresence = db
+    .prepare(
+      "SELECT MAX(last_seen_at) AS max_last_seen FROM sessions WHERE user_type = 'student' AND user_id = ? AND expires_at > ?"
+    )
+    .get(studentId, new Date(nowMs).toISOString()) as { max_last_seen: string | null } | undefined;
+  const lastSeenAt = sessionPresence?.max_last_seen ?? null;
+  const isOnlineNow = Boolean(lastSeenAt && nowMs - new Date(lastSeenAt).getTime() <= 120_000);
+
   return {
     student: mapStudentProfile(row),
     overallProgressPercentage: totalLessons > 0 ? roundOneDecimal(overallPctSum / totalLessons) : 0,
@@ -739,6 +758,8 @@ export function getAdminStudentDetail(studentId: number): AdminStudentDetail | n
     lastWatchedLessonTitle,
     lastWatchedAt,
     hasOpenResetRequest: openResetRow.count > 0,
+    isOnlineNow,
+    lastSeenAt,
     assignedCourseIds,
     assignedCourseTitles,
     modules,
@@ -879,14 +900,54 @@ export function getAllNoticesAdmin(): NoticeItem[] {
     updated_at: string;
   }>;
 
-  return rows.map((r) => ({
-    id: r.id,
-    title: r.title,
-    message: r.message,
-    isImportant: r.is_important === 1,
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
-  }));
+  const totalApprovedRow = db
+    .prepare("SELECT COUNT(*) AS count FROM students WHERE approval_status = 'approved'")
+    .get() as { count: number };
+
+  const readRows = db
+    .prepare(
+      `SELECT nr.notice_id, nr.student_id, nr.read_at, s.name, s.email
+       FROM notice_reads nr
+       INNER JOIN students s ON s.id = nr.student_id
+       ORDER BY nr.read_at DESC`
+    )
+    .all() as unknown as Array<{
+    notice_id: number;
+    student_id: number;
+    read_at: string;
+    name: string;
+    email: string;
+  }>;
+
+  const seenMap = new Map<
+    number,
+    Array<{ studentId: string; name: string; email: string; readAt: string }>
+  >();
+  for (const rr of readRows) {
+    const arr = seenMap.get(rr.notice_id) ?? [];
+    arr.push({
+      studentId: String(rr.student_id),
+      name: rr.name,
+      email: rr.email,
+      readAt: rr.read_at,
+    });
+    seenMap.set(rr.notice_id, arr);
+  }
+
+  return rows.map((r) => {
+    const seenBy = seenMap.get(r.id) ?? [];
+    return {
+      id: r.id,
+      title: r.title,
+      message: r.message,
+      isImportant: r.is_important === 1,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      seenCount: seenBy.length,
+      totalApprovedStudents: totalApprovedRow.count,
+      seenBy,
+    };
+  });
 }
 
 interface DbQuickLinkRow {
@@ -1061,6 +1122,63 @@ export function getAllUpgradeRequestsAdmin() {
     )
     .all() as unknown as DbUpgradeRequestRow[];
   return rows.map(mapUpgradeRequestRow);
+}
+
+interface DbJournalClaimRow {
+  id: number;
+  student_id: number;
+  student_name: string;
+  student_email: string;
+  student_mobile: string;
+  plan_tier: string;
+  months: number;
+  note: string;
+  is_confirmed: number;
+  confirmed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export function mapJournalClaimRow(r: DbJournalClaimRow) {
+  return {
+    id: r.id,
+    studentId: r.student_id,
+    studentName: r.student_name,
+    studentEmail: r.student_email,
+    studentMobile: r.student_mobile || '',
+    planTier: r.plan_tier === 'basic' ? 'basic' : 'premium',
+    months: Number(r.months) || 2,
+    note: r.note || '',
+    isConfirmed: r.is_confirmed === 1,
+    confirmedAt: r.confirmed_at ?? null,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function getJournalClaimsForStudent(studentId: number) {
+  const rows = db
+    .prepare(
+      `SELECT id, student_id, student_name, student_email, student_mobile, plan_tier,
+              months, note, is_confirmed, confirmed_at, created_at, updated_at
+       FROM journal_claims
+       WHERE student_id = ?
+       ORDER BY created_at DESC, id DESC`
+    )
+    .all(studentId) as unknown as DbJournalClaimRow[];
+  return rows.map(mapJournalClaimRow);
+}
+
+export function getAllJournalClaimsAdmin() {
+  const rows = db
+    .prepare(
+      `SELECT id, student_id, student_name, student_email, student_mobile, plan_tier,
+              months, note, is_confirmed, confirmed_at, created_at, updated_at
+       FROM journal_claims
+       ORDER BY is_confirmed ASC, created_at DESC, id DESC`
+    )
+    .all() as unknown as DbJournalClaimRow[];
+  return rows.map(mapJournalClaimRow);
 }
 
 export function buildAdminStudentPreviewDashboard(adminId: string): StudentDashboardSummary {
@@ -1333,6 +1451,40 @@ export interface DatabaseBackupPayload {
       created_at: string;
       updated_at: string;
     }>;
+    journal_claims?: Array<{
+      id: number;
+      student_id: number;
+      student_name: string;
+      student_email: string;
+      student_mobile: string;
+      plan_tier: string;
+      months: number;
+      note: string;
+      is_confirmed: number;
+      confirmed_at: string | null;
+      created_at: string;
+      updated_at: string;
+    }>;
+    ebooks?: Array<{
+      id: number;
+      title: string;
+      category: string;
+      description: string;
+      file_name: string;
+      original_name: string;
+      file_size_bytes: number;
+      page_count: number;
+      visibility_mode: string;
+      is_published: number;
+      sort_order: number;
+      created_at: string;
+      updated_at: string;
+    }>;
+    ebook_students?: Array<{
+      ebook_id: number;
+      student_id: number;
+      granted_at: string;
+    }>;
   };
 }
 
@@ -1416,6 +1568,26 @@ export function exportDatabaseBackup(): DatabaseBackupPayload {
            FROM upgrade_requests ORDER BY id ASC`
         )
         .all() as unknown as NonNullable<DatabaseBackupPayload['data']['upgrade_requests']>,
+      journal_claims: db
+        .prepare(
+          `SELECT id, student_id, student_name, student_email, student_mobile, plan_tier,
+                  months, note, is_confirmed, confirmed_at, created_at, updated_at
+           FROM journal_claims ORDER BY id ASC`
+        )
+        .all() as unknown as NonNullable<DatabaseBackupPayload['data']['journal_claims']>,
+      ebooks: db
+        .prepare(
+          `SELECT id, title, category, description, file_name, original_name, file_size_bytes,
+                  page_count, visibility_mode, is_published, sort_order, created_at, updated_at
+           FROM ebooks ORDER BY sort_order ASC, id ASC`
+        )
+        .all() as unknown as NonNullable<DatabaseBackupPayload['data']['ebooks']>,
+      ebook_students: db
+        .prepare(
+          `SELECT ebook_id, student_id, granted_at
+           FROM ebook_students ORDER BY ebook_id ASC, student_id ASC`
+        )
+        .all() as unknown as NonNullable<DatabaseBackupPayload['data']['ebook_students']>,
     },
   };
 }
@@ -1489,7 +1661,13 @@ export function restoreDatabaseBackup(payload: unknown): {
     for (const flagKey of [
       'seeded_wealthon_drive_v1',
       'cleared_initial_demo_v1',
+      'cleared_drive_fake_dur_v1',
+      'assigned_custom_thumbs_v1',
+      'assigned_logo_thumbs_v2',
+      'added_m1_class4_yt_v1',
+      'replaced_drive_with_youtube_v1',
       'seeded_quick_links_v1',
+      'migrated_quick_links_dhan_hq_v1',
       'migrated_multi_courses_v1',
     ]) {
       upsertFlag.run(flagKey, '1', now);
@@ -1546,12 +1724,17 @@ export function restoreDatabaseBackup(payload: unknown): {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
     let lessonCount = 0;
+    const lessonDurationMap = new Map<number, number>();
     for (const r of lessons) {
       const id = Number(r.id);
       const moduleId = Number(r.module_id);
       if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(moduleId) || typeof r.title !== 'string') {
         continue;
       }
+      const cleanDuration = Number.isFinite(Number(r.duration_seconds))
+        ? Math.max(0, Math.round(Number(r.duration_seconds)))
+        : 0;
+      lessonDurationMap.set(id, cleanDuration);
       insLesson.run(
         id,
         moduleId,
@@ -1560,7 +1743,7 @@ export function restoreDatabaseBackup(payload: unknown): {
         typeof r.youtube_url === 'string' ? r.youtube_url : '',
         typeof r.youtube_video_id === 'string' ? r.youtube_video_id : '',
         typeof r.thumbnail_url === 'string' ? r.thumbnail_url : '',
-        Number.isFinite(Number(r.duration_seconds)) ? Math.max(0, Math.round(Number(r.duration_seconds))) : 0,
+        cleanDuration,
         Number.isInteger(Number(r.sort_order)) ? Number(r.sort_order) : 1,
         r.is_published ? 1 : 0,
         typeof r.created_at === 'string' ? r.created_at : now,
@@ -1621,15 +1804,39 @@ export function restoreDatabaseBackup(payload: unknown): {
       const sid = Number(r.student_id);
       const lid = Number(r.lesson_id);
       if (!Number.isInteger(sid) || !Number.isInteger(lid)) continue;
+      const watchedTotal = Number.isFinite(Number(r.watched_seconds_total))
+        ? Math.max(0, Number(r.watched_seconds_total))
+        : 0;
+      const rawDuration = Number.isFinite(Number(r.video_duration_seconds))
+        ? Math.max(0, Number(r.video_duration_seconds))
+        : 0;
+      const lessonDuration = lessonDurationMap.get(lid) ?? 0;
+      const effectiveDuration = lessonDuration > 0 ? lessonDuration : rawDuration;
+      const rawPct = Number.isFinite(Number(r.watched_percentage))
+        ? Math.min(100, Math.max(0, Number(r.watched_percentage)))
+        : 0;
+      const wasCompleted = Boolean(r.is_completed);
+
+      let effectivePct = rawPct;
+      if (lessonDuration > 0 && rawDuration !== lessonDuration) {
+        effectivePct = wasCompleted
+          ? 100
+          : Math.min(100, Math.round((watchedTotal / lessonDuration) * 1000) / 10);
+      }
+      const effectiveCompleted = wasCompleted || effectivePct >= 98 ? 1 : 0;
+      if (effectiveCompleted) {
+        effectivePct = 100;
+      }
+
       insProgress.run(
         sid,
         lid,
         Number.isFinite(Number(r.last_position_seconds)) ? Math.max(0, Number(r.last_position_seconds)) : 0,
         Number.isFinite(Number(r.max_watched_seconds)) ? Math.max(0, Number(r.max_watched_seconds)) : 0,
-        Number.isFinite(Number(r.watched_seconds_total)) ? Math.max(0, Number(r.watched_seconds_total)) : 0,
-        Number.isFinite(Number(r.video_duration_seconds)) ? Math.max(0, Number(r.video_duration_seconds)) : 0,
-        Number.isFinite(Number(r.watched_percentage)) ? Math.min(100, Math.max(0, Number(r.watched_percentage))) : 0,
-        r.is_completed ? 1 : 0,
+        watchedTotal,
+        effectiveDuration,
+        effectivePct,
+        effectiveCompleted,
         typeof r.last_watched_at === 'string' ? r.last_watched_at : null
       );
     }
@@ -1779,8 +1986,100 @@ export function restoreDatabaseBackup(payload: unknown): {
       }
     }
 
+    if (Array.isArray(data.journal_claims)) {
+      db.exec('DELETE FROM journal_claims;');
+      const insClaim = db.prepare(
+        `INSERT INTO journal_claims
+          (id, student_id, student_name, student_email, student_mobile, plan_tier,
+           months, note, is_confirmed, confirmed_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of data.journal_claims as Array<Record<string, unknown>>) {
+        const id = Number(r.id);
+        const sid = Number(r.student_id);
+        if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(sid)) continue;
+        insClaim.run(
+          id,
+          sid,
+          typeof r.student_name === 'string' ? r.student_name : '',
+          typeof r.student_email === 'string' ? r.student_email : '',
+          typeof r.student_mobile === 'string' ? r.student_mobile : '',
+          r.plan_tier === 'basic' ? 'basic' : 'premium',
+          Number.isFinite(Number(r.months)) ? Math.max(1, Math.round(Number(r.months))) : 2,
+          typeof r.note === 'string' ? r.note : '',
+          r.is_confirmed ? 1 : 0,
+          typeof r.confirmed_at === 'string' ? r.confirmed_at : null,
+          typeof r.created_at === 'string' ? r.created_at : now,
+          typeof r.updated_at === 'string' ? r.updated_at : now
+        );
+      }
+    } else {
+      db.exec('DELETE FROM journal_claims WHERE student_id NOT IN (SELECT id FROM students);');
+    }
+
+    if (Array.isArray(data.ebooks)) {
+      db.exec('DELETE FROM ebook_students;');
+      db.exec('DELETE FROM ebooks;');
+      const insEbook = db.prepare(
+        `INSERT INTO ebooks
+          (id, title, category, description, file_name, original_name, file_size_bytes,
+           page_count, visibility_mode, is_published, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of data.ebooks as Array<Record<string, unknown>>) {
+        const id = Number(r.id);
+        if (
+          !Number.isInteger(id) ||
+          id <= 0 ||
+          typeof r.title !== 'string' ||
+          typeof r.file_name !== 'string'
+        ) {
+          continue;
+        }
+        const vis = r.visibility_mode === 'selected' ? 'selected' : 'all';
+        insEbook.run(
+          id,
+          r.title,
+          typeof r.category === 'string' && r.category.trim() ? r.category.trim() : 'General',
+          typeof r.description === 'string' ? r.description : '',
+          r.file_name,
+          typeof r.original_name === 'string' ? r.original_name : 'ebook.pdf',
+          Number.isFinite(Number(r.file_size_bytes)) ? Math.max(0, Math.round(Number(r.file_size_bytes))) : 0,
+          Number.isFinite(Number(r.page_count)) ? Math.max(0, Math.round(Number(r.page_count))) : 0,
+          vis,
+          r.is_published ? 1 : 0,
+          Number.isInteger(Number(r.sort_order)) ? Number(r.sort_order) : 1,
+          typeof r.created_at === 'string' ? r.created_at : now,
+          typeof r.updated_at === 'string' ? r.updated_at : now
+        );
+      }
+      if (Array.isArray(data.ebook_students)) {
+        const insEs = db.prepare(
+          'INSERT OR IGNORE INTO ebook_students (ebook_id, student_id, granted_at) VALUES (?, ?, ?)'
+        );
+        for (const r of data.ebook_students as Array<Record<string, unknown>>) {
+          const eid = Number(r.ebook_id);
+          const sid = Number(r.student_id);
+          if (!Number.isInteger(eid) || !Number.isInteger(sid)) continue;
+          insEs.run(eid, sid, typeof r.granted_at === 'string' ? r.granted_at : now);
+        }
+      }
+    } else {
+      db.exec('DELETE FROM ebook_students WHERE student_id NOT IN (SELECT id FROM students);');
+    }
+
+    if (!Array.isArray(data.support_tickets)) {
+      db.exec('DELETE FROM support_tickets WHERE student_id NOT IN (SELECT id FROM students);');
+    }
+    if (!Array.isArray(data.upgrade_requests)) {
+      db.exec('DELETE FROM upgrade_requests WHERE student_id NOT IN (SELECT id FROM students);');
+    }
+    db.exec('DELETE FROM password_reset_requests WHERE student_id NOT IN (SELECT id FROM students);');
+    db.exec("DELETE FROM sessions WHERE user_type = 'student' AND user_id NOT IN (SELECT id FROM students);");
+
     db.exec('COMMIT;');
     db.exec('PRAGMA foreign_keys = ON;');
+    checkpointDatabase();
     return {
       students: studentCount,
       modules: modCount,
@@ -1791,5 +2090,147 @@ export function restoreDatabaseBackup(payload: unknown): {
     db.exec('ROLLBACK;');
     db.exec('PRAGMA foreign_keys = ON;');
     throw err;
+  }
+}
+
+export interface DbEbookRow {
+  id: number;
+  title: string;
+  category: string;
+  description: string;
+  file_name: string;
+  original_name: string;
+  file_size_bytes: number;
+  page_count: number;
+  visibility_mode: 'all' | 'selected';
+  is_published: number;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+function mapEbookPublicRow(r: DbEbookRow) {
+  return {
+    id: r.id,
+    title: r.title,
+    category: r.category || 'General',
+    description: r.description || '',
+    originalName: r.original_name || 'ebook.pdf',
+    fileSizeBytes: Number(r.file_size_bytes) || 0,
+    pageCount: Number(r.page_count) || 0,
+    visibilityMode: r.visibility_mode === 'selected' ? 'selected' : 'all',
+    isPublished: r.is_published === 1,
+    sortOrder: Number(r.sort_order) || 1,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function getEbooksForStudent(studentId: number) {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT e.id, e.title, e.category, e.description, e.file_name, e.original_name,
+              e.file_size_bytes, e.page_count, e.visibility_mode, e.is_published,
+              e.sort_order, e.created_at, e.updated_at
+       FROM ebooks e
+       LEFT JOIN ebook_students es ON es.ebook_id = e.id AND es.student_id = ?
+       WHERE e.is_published = 1
+         AND (e.visibility_mode = 'all' OR es.student_id IS NOT NULL)
+       ORDER BY e.category ASC, e.sort_order ASC, e.id DESC`
+    )
+    .all(studentId) as unknown as DbEbookRow[];
+
+  return rows.map((r) => ({
+    ...mapEbookPublicRow(r),
+  }));
+}
+
+export function getAllEbooksAdmin() {
+  const rows = db
+    .prepare(
+      `SELECT id, title, category, description, file_name, original_name,
+              file_size_bytes, page_count, visibility_mode, is_published,
+              sort_order, created_at, updated_at
+       FROM ebooks
+       ORDER BY sort_order ASC, id DESC`
+    )
+    .all() as unknown as DbEbookRow[];
+
+  const assignments = db
+    .prepare(
+      `SELECT es.ebook_id, s.id AS student_id, s.name AS student_name
+       FROM ebook_students es
+       INNER JOIN students s ON s.id = es.student_id
+       ORDER BY s.name ASC`
+    )
+    .all() as unknown as Array<{ ebook_id: number; student_id: number; student_name: string }>;
+
+  const idsByEbook = new Map<number, number[]>();
+  const namesByEbook = new Map<number, string[]>();
+  for (const a of assignments) {
+    const ids = idsByEbook.get(a.ebook_id) ?? [];
+    ids.push(a.student_id);
+    idsByEbook.set(a.ebook_id, ids);
+    const names = namesByEbook.get(a.ebook_id) ?? [];
+    names.push(a.student_name);
+    namesByEbook.set(a.ebook_id, names);
+  }
+
+  return rows.map((r) => ({
+    ...mapEbookPublicRow(r),
+    allowedStudentIds: idsByEbook.get(r.id) ?? [],
+    allowedStudentNames: namesByEbook.get(r.id) ?? [],
+  }));
+}
+
+export function getEbookFileRow(ebookId: number): DbEbookRow | undefined {
+  return db
+    .prepare(
+      `SELECT id, title, category, description, file_name, original_name,
+              file_size_bytes, page_count, visibility_mode, is_published,
+              sort_order, created_at, updated_at
+       FROM ebooks
+       WHERE id = ?`
+    )
+    .get(ebookId) as DbEbookRow | undefined;
+}
+
+export function canStudentAccessEbook(studentId: number, ebookId: number): boolean {
+  const row = db
+    .prepare(
+      `SELECT e.id, e.is_published, e.visibility_mode,
+              (SELECT 1 FROM ebook_students es WHERE es.ebook_id = e.id AND es.student_id = ?) AS has_access
+       FROM ebooks e
+       WHERE e.id = ?`
+    )
+    .get(studentId, ebookId) as
+    | { id: number; is_published: number; visibility_mode: string; has_access: number | null }
+    | undefined;
+  if (!row || row.is_published !== 1) return false;
+  if (row.visibility_mode === 'all') return true;
+  return row.has_access === 1;
+}
+
+export function setEbookAllowedStudents(ebookId: number, rawStudentIds: unknown[]): void {
+  const now = new Date().toISOString();
+  const validIds = Array.from(
+    new Set(
+      rawStudentIds
+        .map((v) => Number(v))
+        .filter((n) => Number.isInteger(n) && n > 0)
+    )
+  );
+  db.prepare('DELETE FROM ebook_students WHERE ebook_id = ?').run(ebookId);
+  if (validIds.length === 0) return;
+
+  const existingStudents = db
+    .prepare(`SELECT id FROM students WHERE id IN (${validIds.map(() => '?').join(',')})`)
+    .all(...validIds) as unknown as Array<{ id: number }>;
+
+  const insertStmt = db.prepare(
+    'INSERT OR IGNORE INTO ebook_students (ebook_id, student_id, granted_at) VALUES (?, ?, ?)'
+  );
+  for (const s of existingStudents) {
+    insertStmt.run(ebookId, s.id, now);
   }
 }

@@ -8,9 +8,11 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_PATH = path.join(DATA_DIR, 'wealthon.sqlite');
 
 export const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads', 'thumbnails');
+export const EBOOKS_DIR = path.resolve(DATA_DIR, 'ebooks');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(EBOOKS_DIR, { recursive: true });
 
 export const db = new DatabaseSync(DB_PATH);
 
@@ -197,6 +199,44 @@ export function initDatabase(): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS journal_claims (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      student_name TEXT NOT NULL,
+      student_email TEXT NOT NULL,
+      student_mobile TEXT NOT NULL DEFAULT '',
+      plan_tier TEXT NOT NULL DEFAULT 'premium',
+      months INTEGER NOT NULL DEFAULT 2,
+      note TEXT NOT NULL DEFAULT '',
+      is_confirmed INTEGER NOT NULL DEFAULT 0,
+      confirmed_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ebooks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL,
+      category TEXT NOT NULL DEFAULT 'General',
+      description TEXT NOT NULL DEFAULT '',
+      file_name TEXT NOT NULL,
+      original_name TEXT NOT NULL,
+      file_size_bytes INTEGER NOT NULL DEFAULT 0,
+      page_count INTEGER NOT NULL DEFAULT 0,
+      visibility_mode TEXT NOT NULL DEFAULT 'all' CHECK (visibility_mode IN ('all', 'selected')),
+      is_published INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ebook_students (
+      ebook_id INTEGER NOT NULL REFERENCES ebooks(id) ON DELETE CASCADE,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      granted_at TEXT NOT NULL,
+      PRIMARY KEY (ebook_id, student_id)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_lessons_module ON lessons(module_id, sort_order);
     CREATE INDEX IF NOT EXISTS idx_progress_student ON lesson_progress(student_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_type, user_id);
@@ -205,6 +245,9 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_student_courses_course ON student_courses(course_id);
     CREATE INDEX IF NOT EXISTS idx_tickets_student ON support_tickets(student_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_upgrade_requests_student ON upgrade_requests(student_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_journal_claims_student ON journal_claims(student_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_ebooks_category ON ebooks(category, sort_order, id);
+    CREATE INDEX IF NOT EXISTS idx_ebook_students_student ON ebook_students(student_id);
   `);
 
   const now = new Date().toISOString();
