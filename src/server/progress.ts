@@ -1531,6 +1531,8 @@ export interface DatabaseBackupPayload {
       audio_file_name: string;
       audio_mime_type: string;
       audio_duration_seconds: number;
+      image_file_name?: string;
+      image_mime_type?: string;
       is_read_by_admin: number;
       is_read_by_student: number;
       created_at: string;
@@ -1661,7 +1663,8 @@ export function exportDatabaseBackup(): DatabaseBackupPayload {
       chat_messages: db
         .prepare(
           `SELECT id, student_id, sender_role, message_type, body, audio_file_name,
-                  audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at
+                  audio_mime_type, audio_duration_seconds, image_file_name, image_mime_type,
+                  is_read_by_admin, is_read_by_student, created_at
            FROM chat_messages ORDER BY id ASC`
         )
         .all() as unknown as NonNullable<DatabaseBackupPayload['data']['chat_messages']>,
@@ -2126,22 +2129,27 @@ export function restoreDatabaseBackup(payload: unknown): {
       const insChat = db.prepare(
         `INSERT INTO chat_messages
           (id, student_id, sender_role, message_type, body, audio_file_name,
-           audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           audio_mime_type, audio_duration_seconds, image_file_name, image_mime_type,
+           is_read_by_admin, is_read_by_student, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const r of data.chat_messages as Array<Record<string, unknown>>) {
         const id = Number(r.id);
         const sid = Number(r.student_id);
         if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(sid)) continue;
+        const mType =
+          r.message_type === 'image' ? 'image' : r.message_type === 'voice' ? 'voice' : 'text';
         insChat.run(
           id,
           sid,
           r.sender_role === 'admin' ? 'admin' : 'student',
-          r.message_type === 'voice' ? 'voice' : 'text',
+          mType,
           typeof r.body === 'string' ? r.body : '',
           typeof r.audio_file_name === 'string' ? r.audio_file_name : '',
           typeof r.audio_mime_type === 'string' ? r.audio_mime_type : '',
           Number.isFinite(Number(r.audio_duration_seconds)) ? Math.max(0, Number(r.audio_duration_seconds)) : 0,
+          typeof r.image_file_name === 'string' ? r.image_file_name : '',
+          typeof r.image_mime_type === 'string' ? r.image_mime_type : '',
           r.is_read_by_admin ? 1 : 0,
           r.is_read_by_student ? 1 : 0,
           typeof r.created_at === 'string' ? r.created_at : now
@@ -2569,18 +2577,20 @@ export function getEbookViewSummariesAdmin() {
 }
 
 // ==========================================
-// PRIVATE 1-TO-1 CHAT HELPERS (Student <-> Admin "Technical Support")
+// PRIVATE 1-TO-1 CHAT HELPERS (Student <-> Admin "Chat Support")
 // ==========================================
 
 export interface DbChatMessageRow {
   id: number;
   student_id: number;
   sender_role: 'student' | 'admin';
-  message_type: 'text' | 'voice';
+  message_type: 'text' | 'image' | 'voice';
   body: string;
   audio_file_name: string;
   audio_mime_type: string;
   audio_duration_seconds: number;
+  image_file_name: string;
+  image_mime_type: string;
   is_read_by_admin: number;
   is_read_by_student: number;
   created_at: string;
@@ -2591,11 +2601,13 @@ export function mapChatMessageRow(r: DbChatMessageRow, studentDisplayName?: stri
     id: r.id,
     studentId: r.student_id,
     senderRole: r.sender_role === 'admin' ? 'admin' : 'student',
-    senderLabel: r.sender_role === 'admin' ? 'Technical Support' : (studentDisplayName || 'Student'),
-    messageType: r.message_type === 'voice' ? 'voice' : 'text',
+    senderLabel: r.sender_role === 'admin' ? 'Chat Support' : (studentDisplayName || 'Student'),
+    messageType: r.message_type === 'image' ? 'image' : r.message_type === 'voice' ? 'voice' : 'text',
     body: r.body || '',
     audioDurationSeconds: Number(r.audio_duration_seconds) || 0,
     audioMimeType: r.audio_mime_type || '',
+    imageMimeType: r.image_mime_type || '',
+    hasImage: Boolean(r.image_file_name),
     isReadByAdmin: r.is_read_by_admin === 1,
     isReadByStudent: r.is_read_by_student === 1,
     createdAt: r.created_at,
@@ -2609,7 +2621,8 @@ export function getChatMessagesForStudent(studentId: number) {
   const rows = db
     .prepare(
       `SELECT id, student_id, sender_role, message_type, body, audio_file_name,
-              audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at
+              audio_mime_type, audio_duration_seconds, image_file_name, image_mime_type,
+              is_read_by_admin, is_read_by_student, created_at
        FROM chat_messages
        WHERE student_id = ?
        ORDER BY created_at ASC, id ASC`
@@ -2622,7 +2635,8 @@ export function getChatMessageFileRow(messageId: number): DbChatMessageRow | und
   return db
     .prepare(
       `SELECT id, student_id, sender_role, message_type, body, audio_file_name,
-              audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at
+              audio_mime_type, audio_duration_seconds, image_file_name, image_mime_type,
+              is_read_by_admin, is_read_by_student, created_at
        FROM chat_messages
        WHERE id = ?`
     )
@@ -2705,7 +2719,8 @@ export function getAdminChatThreads() {
     const lastRows = db
       .prepare(
         `SELECT id, student_id, sender_role, message_type, body, audio_file_name,
-                audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at
+                audio_mime_type, audio_duration_seconds, image_file_name, image_mime_type,
+                is_read_by_admin, is_read_by_student, created_at
          FROM chat_messages
          WHERE id IN (${lastIds.map(() => '?').join(',')})`
       )
@@ -2722,9 +2737,11 @@ export function getAdminChatThreads() {
     let preview = '';
     if (lm) {
       preview =
-        lm.message_type === 'voice'
-          ? 'Voice message'
-          : (lm.body || '').slice(0, 120);
+        lm.message_type === 'image'
+          ? (lm.body ? lm.body.slice(0, 100) : 'Photo')
+          : lm.message_type === 'voice'
+            ? 'Voice message'
+            : (lm.body || '').slice(0, 120);
     }
     return {
       studentId: s.id,

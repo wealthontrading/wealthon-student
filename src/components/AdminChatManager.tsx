@@ -5,33 +5,35 @@ import {
   Check,
   CheckCheck,
   Crown,
+  Image as ImageIcon,
+  ImagePlus,
   Loader2,
   MessageSquare,
-  Mic,
   Search,
   Send,
   Trash2,
   TrendingUp,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import type { AdminChatThread, ChatMessageItem } from '../shared/types';
 import {
-  formatVoiceDuration,
-  getSupportedRecorderMimeType,
   isChatSoundEnabled,
   playChatNotificationSound,
   setChatSoundEnabled,
   unlockChatAudio,
 } from '../lib/chatAudio';
+import { syncPushSubscriptionIfGranted } from '../lib/pushNotifications';
 import {
   deleteAdminChatMessage,
   loadAdminChatMessages,
   loadAdminChatThreads,
+  sendAdminChatImage,
   sendAdminChatText,
-  sendAdminChatVoice,
 } from '../lib/serverStore';
 import { BullLoader, ConfirmModal } from './BrandUI';
+import { ChatPhotoBubble } from './ChatPhotoBubble';
 import { ChatVoiceBubble } from './ChatVoiceBubble';
 import { PushNotificationButton } from './PushNotificationButton';
 
@@ -40,6 +42,9 @@ interface AdminChatManagerProps {
   onThreadsChange: (threads: AdminChatThread[], totalUnread: number) => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
+
+const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
 
 function formatShortDate(iso: string | null | undefined): string {
   if (!iso) return '—';
@@ -66,26 +71,23 @@ function formatChatTime(iso: string): string {
   }
 }
 
-function formatThreadTime(iso: string | null): string {
+function formatListTime(iso: string | null): string {
   if (!iso) return '';
   try {
     const d = new Date(iso);
     const today = new Date();
-    const sameDay =
+    const isToday =
       d.getFullYear() === today.getFullYear() &&
       d.getMonth() === today.getMonth() &&
       d.getDate() === today.getDate();
-    if (sameDay) {
+    if (isToday) {
       return new Intl.DateTimeFormat('en-IN', {
         hour: '2-digit',
         minute: '2-digit',
         hour12: true,
       }).format(d);
     }
-    return new Intl.DateTimeFormat('en-IN', {
-      day: '2-digit',
-      month: 'short',
-    }).format(d);
+    return new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short' }).format(d);
   } catch {
     return '';
   }
@@ -106,27 +108,21 @@ export function AdminChatManager({
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isChatSoundEnabled());
   const [deleteTarget, setDeleteTarget] = useState<ChatMessageItem | null>(null);
 
-  // Voice recording state
-  const [recording, setRecording] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  const [micError, setMicError] = useState<string | null>(null);
-
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const recordStartRef = useRef<number>(0);
-  const timerRef = useRef<number | null>(null);
-  const cancelRecordRef = useRef<boolean>(false);
+  // Photo attachment state (photos only — no PDF)
+  const [selectedPhoto, setSelectedPhoto] = useState<File | null>(null);
+  const [selectedPhotoPreview, setSelectedPhotoPreview] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const prevMsgCountRef = useRef<number>(0);
-  const activeRequestSeqRef = useRef<number>(0);
-  const selectedStudentIdRef = useRef<string | null>(selectedStudentId);
-  selectedStudentIdRef.current = selectedStudentId;
+  const activeStudentRef = useRef<string | null>(null);
+  activeStudentRef.current = selectedStudentId;
   const onThreadsChangeRef = useRef(onThreadsChange);
   onThreadsChangeRef.current = onThreadsChange;
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
+  const loadSeqRef = useRef(0);
 
   const scrollToBottom = useCallback((smooth = true) => {
     window.setTimeout(() => {
@@ -134,31 +130,50 @@ export function AdminChatManager({
     }, 50);
   }, []);
 
-  // Ensure Premium Plan students stay pinned at the TOP in display order
+  // Silently keep admin push subscription synced if permission already granted
+  useEffect(() => {
+    void syncPushSubscriptionIfGranted('admin');
+  }, []);
+
+  const clearSelectedPhoto = useCallback(() => {
+    setSelectedPhotoPreview((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setSelectedPhoto(null);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  }, []);
+
+  // Clear pending photo when switching students
+  useEffect(() => {
+    clearSelectedPhoto();
+    setPhotoError(null);
+  }, [selectedStudentId, clearSelectedPhoto]);
+
   const sortedFilteredThreads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const filtered = threads.filter((t) => {
-      if (!q) return true;
-      return (
-        t.studentName.toLowerCase().includes(q) ||
-        t.studentEmail.toLowerCase().includes(q) ||
-        t.studentMobile.toLowerCase().includes(q)
-      );
-    });
-    return [...filtered].sort((a, b) => {
+    const list = q
+      ? threads.filter(
+          (t) =>
+            t.studentName.toLowerCase().includes(q) ||
+            t.studentEmail.toLowerCase().includes(q) ||
+            t.studentMobile.toLowerCase().includes(q)
+        )
+      : threads.slice();
+
+    list.sort((a, b) => {
       if (a.planTier !== b.planTier) {
         return a.planTier === 'premium' ? -1 : 1;
       }
       if ((a.unreadByAdminCount > 0) !== (b.unreadByAdminCount > 0)) {
         return a.unreadByAdminCount > 0 ? -1 : 1;
       }
-      if (a.lastMessageAt && b.lastMessageAt) {
-        return b.lastMessageAt.localeCompare(a.lastMessageAt);
-      }
-      if (a.lastMessageAt) return -1;
-      if (b.lastMessageAt) return 1;
+      const aTime = a.lastMessageAt ? new Date(a.lastMessageAt).getTime() : 0;
+      const bTime = b.lastMessageAt ? new Date(b.lastMessageAt).getTime() : 0;
+      if (aTime !== bTime) return bTime - aTime;
       return a.studentName.localeCompare(b.studentName);
     });
+    return list;
   }, [threads, searchQuery]);
 
   const premiumThreads = useMemo(
@@ -171,48 +186,45 @@ export function AdminChatManager({
   );
 
   const activeThread = useMemo(
-    () => threads.find((t) => t.studentId === selectedStudentId) ?? null,
+    () => threads.find((t) => t.studentId === selectedStudentId) || null,
     [threads, selectedStudentId]
   );
 
   const loadSelectedThread = useCallback(
     async (studentId: string, silent = false) => {
-      const seq = silent ? activeRequestSeqRef.current : ++activeRequestSeqRef.current;
+      const seq = ++loadSeqRef.current;
       if (!silent) {
         setLoadingMessages(true);
         setMessagesError(null);
       }
       try {
         const res = await loadAdminChatMessages(studentId, true);
-        if (selectedStudentIdRef.current !== studentId) return;
-        if (!silent && seq !== activeRequestSeqRef.current) return;
+        if (activeStudentRef.current !== studentId) return;
+        if (!silent && seq !== loadSeqRef.current) return;
         setMessages(res.messages);
         setMessagesError(null);
+        const isNewIncoming = silent && res.messages.length > prevMsgCountRef.current;
         if (!silent) {
           prevMsgCountRef.current = res.messages.length;
           scrollToBottom(false);
-        } else if (res.messages.length > prevMsgCountRef.current) {
+        } else if (isNewIncoming) {
           prevMsgCountRef.current = res.messages.length;
           scrollToBottom(true);
         }
-        // Refresh thread counts in background without blocking message rendering
-        loadAdminChatThreads()
-          .then((listRes) => {
-            onThreadsChangeRef.current(listRes.threads, listRes.totalUnread);
-          })
-          .catch(() => {
-            // Keep existing thread list on transient error
-          });
+        if (!silent || isNewIncoming) {
+          const threadsRes = await loadAdminChatThreads();
+          if (activeStudentRef.current === studentId) {
+            onThreadsChangeRef.current(threadsRes.threads, threadsRes.totalUnread);
+          }
+        }
       } catch (err) {
-        if (selectedStudentIdRef.current !== studentId) return;
-        if (!silent && seq !== activeRequestSeqRef.current) return;
-        const msg = err instanceof Error ? err.message : 'Unable to load conversation.';
-        if (!silent) {
+        if (!silent && activeStudentRef.current === studentId) {
+          const msg = err instanceof Error ? err.message : 'Unable to load conversation.';
           setMessagesError(msg);
           onNotifyRef.current('error', msg);
         }
       } finally {
-        if (!silent && seq === activeRequestSeqRef.current && selectedStudentIdRef.current === studentId) {
+        if (!silent && activeStudentRef.current === studentId && seq === loadSeqRef.current) {
           setLoadingMessages(false);
         }
       }
@@ -221,39 +233,26 @@ export function AdminChatManager({
   );
 
   useEffect(() => {
-    if (selectedStudentId) {
-      setMessages([]);
-      setMessagesError(null);
-      prevMsgCountRef.current = 0;
-      void loadSelectedThread(selectedStudentId, false);
-    } else {
-      activeRequestSeqRef.current += 1;
+    if (!selectedStudentId) {
       setMessages([]);
       setMessagesError(null);
       setLoadingMessages(false);
+      prevMsgCountRef.current = 0;
+      return;
     }
+    void loadSelectedThread(selectedStudentId, false);
   }, [selectedStudentId, loadSelectedThread]);
 
-  // Poll active conversation every 4s
+  // Fast 4-second live polling for the open conversation
   useEffect(() => {
     if (!selectedStudentId) return;
     const id = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        void loadSelectedThread(selectedStudentId, true);
+      if (document.visibilityState === 'visible' && activeStudentRef.current) {
+        void loadSelectedThread(activeStudentRef.current, true);
       }
     }, 4000);
     return () => window.clearInterval(id);
   }, [selectedStudentId, loadSelectedThread]);
-
-  // Clean up mic stream on unmount
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) window.clearInterval(timerRef.current);
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach((t) => t.stop());
-      }
-    };
-  }, []);
 
   const toggleSound = () => {
     const next = !soundEnabled;
@@ -268,12 +267,64 @@ export function AdminChatManager({
     }
   };
 
-  const handleSendText = async (e?: React.FormEvent) => {
+  const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setPhotoError(null);
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const lowerName = file.name.toLowerCase();
+    if (
+      file.type === 'application/pdf' ||
+      lowerName.endsWith('.pdf') ||
+      file.type === 'image/svg+xml' ||
+      lowerName.endsWith('.svg') ||
+      !ALLOWED_IMAGE_TYPES.includes(file.type)
+    ) {
+      setPhotoError('Only photos (JPG, PNG, WebP, GIF) are allowed. PDF files cannot be uploaded.');
+      e.target.value = '';
+      return;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      setPhotoError('Photo size must be less than 10 MB.');
+      e.target.value = '';
+      return;
+    }
+
+    setSelectedPhotoPreview((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return URL.createObjectURL(file);
+    });
+    setSelectedPhoto(file);
+  };
+
+  const handleSend = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!selectedStudentId) return;
-    const trimmed = draft.trim();
-    if (!trimmed || sending) return;
+    if (!selectedStudentId || sending) return;
     unlockChatAudio();
+
+    if (selectedPhoto) {
+      const fileToSend = selectedPhoto;
+      const captionToSend = draft.trim();
+      setSending(true);
+      setPhotoError(null);
+      try {
+        const res = await sendAdminChatImage(selectedStudentId, fileToSend, captionToSend);
+        setMessages(res.messages);
+        prevMsgCountRef.current = res.messages.length;
+        onThreadsChange(res.threads, res.totalUnread);
+        clearSelectedPhoto();
+        setDraft('');
+        scrollToBottom(true);
+      } catch (err) {
+        onNotify('error', err instanceof Error ? err.message : 'Unable to send photo.');
+      } finally {
+        setSending(false);
+      }
+      return;
+    }
+
+    const trimmed = draft.trim();
+    if (!trimmed) return;
     setSending(true);
     setDraft('');
     try {
@@ -284,134 +335,29 @@ export function AdminChatManager({
       scrollToBottom(true);
     } catch (err) {
       setDraft(trimmed);
-      onNotify('error', err instanceof Error ? err.message : 'Unable to send reply.');
+      onNotify('error', err instanceof Error ? err.message : 'Failed to send reply.');
     } finally {
       setSending(false);
     }
   };
 
-  const stopTracks = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }
-    if (timerRef.current) {
-      window.clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-  };
-
-  const startVoiceRecording = async () => {
-    if (!selectedStudentId) return;
-    setMicError(null);
-    unlockChatAudio();
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setMicError('Voice recording is not supported on this browser.');
-      return;
-    }
-    if (typeof MediaRecorder === 'undefined') {
-      setMicError('Voice recorder is unavailable on this device.');
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      streamRef.current = stream;
-      const mimeType = getSupportedRecorderMimeType();
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
-      mediaRecorderRef.current = recorder;
-      chunksRef.current = [];
-      cancelRecordRef.current = false;
-      recordStartRef.current = Date.now();
-      setRecordingSeconds(0);
-      setRecording(true);
-
-      const targetId = selectedStudentId;
-
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          chunksRef.current.push(ev.data);
-        }
-      };
-
-      recorder.onstop = async () => {
-        const elapsed = Math.max(0.5, (Date.now() - recordStartRef.current) / 1000);
-        const wasCancelled = cancelRecordRef.current;
-        const chosenMime = recorder.mimeType || mimeType || 'audio/webm';
-        stopTracks();
-        setRecording(false);
-        setRecordingSeconds(0);
-
-        if (wasCancelled || chunksRef.current.length === 0) {
-          chunksRef.current = [];
-          return;
-        }
-        const blob = new Blob(chunksRef.current, { type: chosenMime });
-        chunksRef.current = [];
-        if (blob.size < 200) {
-          onNotify('info', 'Voice note was too short.');
-          return;
-        }
-
-        setSending(true);
-        try {
-          const res = await sendAdminChatVoice(targetId, blob, elapsed);
-          if (selectedStudentId === targetId) {
-            setMessages(res.messages);
-            prevMsgCountRef.current = res.messages.length;
-            scrollToBottom(true);
-          }
-          onThreadsChange(res.threads, res.totalUnread);
-        } catch (err) {
-          onNotify('error', err instanceof Error ? err.message : 'Unable to send voice reply.');
-        } finally {
-          setSending(false);
-        }
-      };
-
-      recorder.start(200);
-      timerRef.current = window.setInterval(() => {
-        const secs = Math.floor((Date.now() - recordStartRef.current) / 1000);
-        setRecordingSeconds(secs);
-        if (secs >= 300) recorder.stop();
-      }, 250);
-    } catch {
-      stopTracks();
-      setRecording(false);
-      setMicError('Microphone permission denied. Please allow microphone access.');
-    }
-  };
-
-  const finishVoiceRecording = (cancel: boolean) => {
-    cancelRecordRef.current = cancel;
-    const rec = mediaRecorderRef.current;
-    if (rec && rec.state !== 'inactive') {
-      rec.stop();
-    } else {
-      stopTracks();
-      setRecording(false);
-      setRecordingSeconds(0);
-    }
-  };
-
   const handleConfirmDelete = async () => {
     if (!deleteTarget) return;
+    const msgId = deleteTarget.id;
+    setDeleteTarget(null);
     try {
-      const res = await deleteAdminChatMessage(deleteTarget.id);
+      const res = await deleteAdminChatMessage(msgId);
       setMessages(res.messages);
       prevMsgCountRef.current = res.messages.length;
       onThreadsChange(res.threads, res.totalUnread);
       onNotify('success', 'Message deleted.');
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Unable to delete message.');
-    } finally {
-      setDeleteTarget(null);
+      onNotify('error', err instanceof Error ? err.message : 'Failed to delete message.');
     }
   };
 
   const renderThreadRow = (thread: AdminChatThread) => {
-    const isActive = thread.studentId === selectedStudentId;
+    const isSelected = thread.studentId === selectedStudentId;
     const isPremium = thread.planTier === 'premium';
     const hasUnread = thread.unreadByAdminCount > 0;
 
@@ -420,42 +366,57 @@ export function AdminChatManager({
         key={thread.studentId}
         type="button"
         onClick={() => setSelectedStudentId(thread.studentId)}
-        className={`w-full text-left px-3.5 py-3 flex items-start gap-3 border-b border-[#EFEBF7] transition-colors ${
-          isActive
+        className={`w-full text-left px-3.5 py-3 flex items-center gap-3 border-b border-[#EFEBF7] transition-colors cursor-pointer ${
+          isSelected
             ? 'bg-[#EDE9FE]'
-            : isPremium
-              ? 'bg-[#FFFDF5] hover:bg-[#FEF9E7]'
-              : 'bg-white hover:bg-[#F8F7FC]'
+            : hasUnread
+              ? 'bg-[#FFF1F2]/70 hover:bg-[#FFE4E6]/70'
+              : 'bg-white hover:bg-[#F8F6FC]'
         }`}
       >
-        <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#4C1D95] text-white text-sm font-bold">
-          {thread.studentName.slice(0, 1).toUpperCase()}
+        <div className="relative shrink-0">
+          <div
+            className={`w-11 h-11 rounded-full flex items-center justify-center font-bold text-sm ${
+              isPremium
+                ? 'bg-gradient-to-br from-[#FCD34D] to-[#D97706] text-[#3B0764]'
+                : 'bg-[#F3EFFE] text-[#4C1D95]'
+            }`}
+          >
+            {thread.studentName.slice(0, 1).toUpperCase()}
+          </div>
           {thread.isOnlineNow && (
-            <span className="absolute bottom-0 right-0 h-2.5 w-2.5 rounded-full bg-[#22C55E] ring-2 ring-white" />
+            <span
+              className="absolute bottom-0 right-0 h-3 w-3 rounded-full bg-[#22C55E] ring-2 ring-white"
+              title="Online now"
+            />
           )}
         </div>
 
-        <div className="flex-1 min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 min-w-0">
               <span className="text-sm font-bold text-[#19122B] truncate">
                 {thread.studentName}
               </span>
               {isPremium && (
-                <Crown className="h-3.5 w-3.5 text-[#D97706] shrink-0" />
+                <Crown className="h-3.5 w-3.5 text-[#D97706] shrink-0" aria-label="Premium Plan" />
               )}
             </div>
-            <span className="text-[10px] text-[#7C7394] shrink-0">
-              {formatThreadTime(thread.lastMessageAt)}
+            <span
+              className={`text-[10px] font-medium shrink-0 ${
+                hasUnread ? 'text-[#E11D48] font-bold' : 'text-[#7C7394]'
+              }`}
+            >
+              {formatListTime(thread.lastMessageAt)}
             </span>
           </div>
 
           <div className="mt-0.5 flex items-center justify-between gap-2">
             <p className="text-xs text-[#5B5273] truncate flex items-center gap-1">
-              {thread.lastMessageType === 'voice' ? (
+              {thread.lastMessageType === 'image' ? (
                 <>
-                  <Mic className="h-3 w-3 text-[#5B21B6] shrink-0" />
-                  <span>Voice message</span>
+                  <ImageIcon className="h-3 w-3 text-[#5B21B6] shrink-0" />
+                  <span>{thread.lastMessagePreview || 'Photo'}</span>
                 </>
               ) : thread.lastMessagePreview ? (
                 <span className="truncate">
@@ -494,7 +455,7 @@ export function AdminChatManager({
               <div>
                 <h1 className="text-base font-bold text-[#19122B]">Student Chats</h1>
                 <p className="text-[11px] text-[#5B5273]">
-                  Replies appear as <span className="font-semibold text-[#4C1D95]">Technical Support</span>
+                  Replies appear as <span className="font-semibold text-[#4C1D95]">Chat Support</span>
                 </p>
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
@@ -502,7 +463,7 @@ export function AdminChatManager({
                 <button
                   type="button"
                   onClick={toggleSound}
-                  className={`p-2 rounded-lg border transition ${
+                  className={`p-2 rounded-lg border transition cursor-pointer ${
                     soundEnabled
                       ? 'bg-[#F3EFFE] border-[#DDD6FE] text-[#4C1D95]'
                       : 'bg-white border-[#E5E0F2] text-[#7C7394]'
@@ -584,7 +545,7 @@ export function AdminChatManager({
                     <button
                       type="button"
                       onClick={() => setSelectedStudentId(null)}
-                      className="md:hidden p-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white shrink-0"
+                      className="md:hidden p-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white shrink-0 cursor-pointer"
                       aria-label="Back to student list"
                     >
                       <ArrowLeft className="h-4 w-4" />
@@ -654,7 +615,7 @@ export function AdminChatManager({
                     <button
                       type="button"
                       onClick={() => void loadSelectedThread(activeThread.studentId, false)}
-                      className="px-4 py-2 rounded-lg bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold"
+                      className="px-4 py-2 rounded-lg bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold cursor-pointer"
                     >
                       Try Again
                     </button>
@@ -665,8 +626,8 @@ export function AdminChatManager({
                       No messages yet with {activeThread.studentName}
                     </p>
                     <p className="text-xs text-[#5B5273]">
-                      Send a message or voice note below. It will appear to the student under the name{' '}
-                      <strong>Technical Support</strong>.
+                      Send a message or photo below. It will appear to the student under the name{' '}
+                      <strong>Chat Support</strong>.
                     </p>
                   </div>
                 ) : (
@@ -681,7 +642,7 @@ export function AdminChatManager({
                           <button
                             type="button"
                             onClick={() => setDeleteTarget(msg)}
-                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-md text-[#9A90B3] hover:text-rose-600 hover:bg-white transition shrink-0"
+                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-md text-[#9A90B3] hover:text-rose-600 hover:bg-white transition shrink-0 cursor-pointer"
                             title="Delete message"
                             aria-label="Delete message"
                           >
@@ -701,10 +662,17 @@ export function AdminChatManager({
                               isMine ? 'text-[#FCD34D]' : 'text-[#5B21B6]'
                             }`}
                           >
-                            {isMine ? 'Technical Support (You)' : activeThread.studentName}
+                            {isMine ? 'Chat Support (You)' : activeThread.studentName}
                           </p>
 
-                          {msg.messageType === 'voice' ? (
+                          {msg.messageType === 'image' ? (
+                            <ChatPhotoBubble
+                              messageId={msg.id}
+                              role="admin"
+                              caption={msg.body}
+                              isMine={isMine}
+                            />
+                          ) : msg.messageType === 'voice' ? (
                             <ChatVoiceBubble
                               messageId={msg.id}
                               role="admin"
@@ -736,7 +704,7 @@ export function AdminChatManager({
                           <button
                             type="button"
                             onClick={() => setDeleteTarget(msg)}
-                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-md text-[#9A90B3] hover:text-rose-600 hover:bg-white transition shrink-0"
+                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-md text-[#9A90B3] hover:text-rose-600 hover:bg-white transition shrink-0 cursor-pointer"
                             title="Delete message"
                             aria-label="Delete message"
                           >
@@ -750,88 +718,91 @@ export function AdminChatManager({
                 <div ref={bottomRef} />
               </div>
 
-              {micError && (
-                <div className="px-4 py-2 bg-rose-50 border-t border-rose-200 text-xs font-medium text-rose-700 flex items-center justify-between gap-2">
-                  <span>{micError}</span>
+              {photoError && (
+                <div className="px-4 py-2 bg-rose-50 border-t border-rose-200 text-xs font-medium text-rose-700 flex items-center justify-between gap-2 shrink-0">
+                  <span>{photoError}</span>
                   <button
                     type="button"
-                    onClick={() => setMicError(null)}
-                    className="font-bold underline shrink-0"
+                    onClick={() => setPhotoError(null)}
+                    className="font-bold underline shrink-0 cursor-pointer"
                   >
                     Dismiss
                   </button>
                 </div>
               )}
 
-              {/* Admin Reply Composer */}
-              <footer className="px-3 sm:px-4 py-3 bg-white border-t border-[#E5E0F2] shrink-0">
-                {recording ? (
-                  <div className="flex items-center justify-between gap-3 bg-[#FFF1F2] border border-[#FECDD3] rounded-xl px-3.5 py-2.5">
-                    <button
-                      type="button"
-                      onClick={() => finishVoiceRecording(true)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-xs font-semibold text-rose-600 hover:bg-rose-50"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Cancel</span>
-                    </button>
-
-                    <div className="flex items-center gap-2 text-sm font-bold text-rose-700 font-mono">
-                      <span className="h-2.5 w-2.5 rounded-full bg-rose-600 animate-pulse" />
-                      <span>Recording {formatVoiceDuration(recordingSeconds)}</span>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => finishVoiceRecording(false)}
-                      className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#4C1D95] text-white text-xs font-semibold hover:bg-[#3B0764]"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>Send</span>
-                    </button>
-                  </div>
-                ) : (
-                  <form onSubmit={(e) => void handleSendText(e)} className="flex items-end gap-2">
-                    <input
-                      type="text"
-                      value={draft}
-                      onChange={(e) => setDraft(e.target.value)}
-                      maxLength={2000}
-                      disabled={sending}
-                      placeholder={`Reply to ${activeThread.studentName} as Technical Support…`}
-                      className="flex-1 px-4 py-2.5 rounded-xl border border-[#DCD5EC] bg-[#F8F7FC] text-sm text-[#19122B] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#5B21B6]"
+              {selectedPhoto && selectedPhotoPreview && (
+                <div className="px-3 sm:px-4 py-2.5 bg-[#F8F7FC] border-t border-[#E5E0F2] flex items-center gap-3 shrink-0">
+                  <div className="relative h-14 w-14 rounded-xl overflow-hidden border border-[#DDD6FE] shrink-0 bg-white">
+                    <img
+                      src={selectedPhotoPreview}
+                      alt="Selected photo preview"
+                      className="h-full w-full object-cover"
                     />
-                    {draft.trim() ? (
-                      <button
-                        type="submit"
-                        disabled={sending}
-                        aria-label="Send reply"
-                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#4C1D95] text-white hover:bg-[#3B0764] disabled:opacity-55 transition-colors"
-                      >
-                        {sending ? (
-                          <Loader2 className="w-5 h-5 animate-spin" />
-                        ) : (
-                          <Send className="w-5 h-5" />
-                        )}
-                      </button>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-[#19122B] truncate">{selectedPhoto.name}</p>
+                    <p className="text-[11px] text-[#5B5273]">
+                      Ready to send photo · add an optional caption below
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={clearSelectedPhoto}
+                    className="p-1.5 rounded-lg text-[#7C7394] hover:text-rose-600 hover:bg-rose-50 shrink-0 cursor-pointer"
+                    aria-label="Remove selected photo"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
+              {/* Admin Reply Composer (Text + Photo Only — No Voice, No PDF) */}
+              <footer className="px-3 sm:px-4 py-3 bg-white border-t border-[#E5E0F2] shrink-0">
+                <form onSubmit={(e) => void handleSend(e)} className="flex items-end gap-2">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    onChange={handlePhotoChange}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={sending}
+                    onClick={() => fileInputRef.current?.click()}
+                    aria-label="Attach photo"
+                    title="Attach photo (JPG, PNG, WebP, GIF only — no PDF)"
+                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[#DCD5EC] bg-[#F8F7FC] text-[#4C1D95] hover:bg-[#EDE9FE] disabled:opacity-55 transition-colors cursor-pointer"
+                  >
+                    <ImagePlus className="w-5 h-5" />
+                  </button>
+                  <input
+                    type="text"
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    maxLength={selectedPhoto ? 600 : 2000}
+                    disabled={sending}
+                    placeholder={
+                      selectedPhoto
+                        ? 'Add a caption for your photo…'
+                        : `Reply to ${activeThread.studentName} as Chat Support…`
+                    }
+                    className="flex-1 px-4 py-2.5 rounded-xl border border-[#DCD5EC] bg-[#F8F7FC] text-sm text-[#19122B] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#5B21B6]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={sending || (!draft.trim() && !selectedPhoto)}
+                    aria-label="Send reply"
+                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#4C1D95] text-white hover:bg-[#3B0764] disabled:opacity-45 transition-colors cursor-pointer"
+                  >
+                    {sending ? (
+                      <Loader2 className="w-5 h-5 animate-spin" />
                     ) : (
-                      <button
-                        type="button"
-                        disabled={sending}
-                        onClick={() => void startVoiceRecording()}
-                        aria-label="Record voice reply"
-                        title="Record voice reply"
-                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[#4C1D95] text-white hover:bg-[#3B0764] disabled:opacity-55 transition-colors"
-                      >
-                        {sending ? (
-                          <Loader2 className="w-5 h-5 animate-spin" />
-                        ) : (
-                          <Mic className="w-5 h-5" />
-                        )}
-                      </button>
+                      <Send className="w-5 h-5" />
                     )}
-                  </form>
-                )}
+                  </button>
+                </form>
               </footer>
             </>
           )}

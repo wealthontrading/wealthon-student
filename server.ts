@@ -21,6 +21,7 @@ import {
 } from './src/server/auth.js';
 import {
   CHAT_AUDIO_DIR,
+  CHAT_IMAGES_DIR,
   checkpointDatabase,
   db,
   EBOOKS_DIR,
@@ -75,8 +76,11 @@ import {
   savePushSubscription,
   sendPushToAllAdmins,
   sendPushToAllApprovedStudents,
+  sendPushToCourseEnrolledStudents,
   sendPushToStudents,
   sendPushToUser,
+  sendTestPushToUser,
+  startInactivityReminderScheduler,
 } from './src/server/push.js';
 
 initDatabase();
@@ -96,7 +100,9 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     req.path === '/api/admin/restore' ||
     req.path === '/api/admin/ebooks/upload' ||
     req.path === '/api/student/chat/audio' ||
-    /^\/api\/admin\/chat\/threads\/\d+\/audio$/.test(req.path)
+    req.path === '/api/student/chat/image' ||
+    /^\/api\/admin\/chat\/threads\/\d+\/audio$/.test(req.path) ||
+    /^\/api\/admin\/chat\/threads\/\d+\/image$/.test(req.path)
   ) {
     next();
     return;
@@ -279,8 +285,27 @@ function requireStudent(req: AuthenticatedRequest, res: Response, next: NextFunc
     res.status(403).json({ error: 'Your account has been deactivated. Contact the academy administrator.' });
     return;
   }
+  touchStudentLastActive(session.userId);
   req.sessionUser = session;
   next();
+}
+
+const studentLastActiveCache = new Map<number, number>();
+const STUDENT_ACTIVE_THROTTLE_MS = 5 * 60 * 1000;
+
+function touchStudentLastActive(studentId: number): void {
+  const nowMs = Date.now();
+  const prevMs = studentLastActiveCache.get(studentId) ?? 0;
+  if (nowMs - prevMs < STUDENT_ACTIVE_THROTTLE_MS) return;
+  studentLastActiveCache.set(studentId, nowMs);
+  try {
+    db.prepare('UPDATE students SET last_active_at = ? WHERE id = ?').run(
+      new Date(nowMs).toISOString(),
+      studentId
+    );
+  } catch {
+    // Non-fatal activity timestamp update
+  }
 }
 
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
@@ -1885,9 +1910,120 @@ app.post('/api/student/quick-links/:id/click', requireStudent, (req: Authenticat
 });
 
 // ==========================================
-// PRIVATE 1-TO-1 CHAT (All Plans <-> Admin "Technical Support")
+// PRIVATE 1-TO-1 CHAT (All Plans <-> Admin "Chat Support")
 // ==========================================
 const MAX_CHAT_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_CHAT_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB
+
+function detectSafeImageFormat(buffer: Buffer): { mimeType: string; ext: string } | null {
+  if (buffer.length < 12) return null;
+  // JPEG: FF D8 FF
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { mimeType: 'image/jpeg', ext: '.jpg' };
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return { mimeType: 'image/png', ext: '.png' };
+  }
+  // GIF: GIF87a or GIF89a
+  if (
+    buffer[0] === 0x47 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x38 &&
+    (buffer[4] === 0x37 || buffer[4] === 0x39) &&
+    buffer[5] === 0x61
+  ) {
+    return { mimeType: 'image/gif', ext: '.gif' };
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buffer[0] === 0x52 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x46 &&
+    buffer[8] === 0x57 &&
+    buffer[9] === 0x45 &&
+    buffer[10] === 0x42 &&
+    buffer[11] === 0x50
+  ) {
+    return { mimeType: 'image/webp', ext: '.webp' };
+  }
+  return null;
+}
+
+function resolveSafeChatImagePath(fileName: string): string | null {
+  if (!fileName || fileName.includes('..') || fileName.includes('/') || fileName.includes('\\')) {
+    return null;
+  }
+  const safeBase = path.basename(fileName);
+  const resolved = path.resolve(CHAT_IMAGES_DIR, safeBase);
+  if (!resolved.startsWith(CHAT_IMAGES_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function safeDeleteChatImageIfUnused(fileName: string): void {
+  if (!fileName) return;
+  try {
+    const countRow = db
+      .prepare('SELECT COUNT(*) AS c FROM chat_messages WHERE image_file_name = ?')
+      .get(fileName) as { c: number };
+    if ((countRow?.c ?? 0) === 0) {
+      const resolved = resolveSafeChatImagePath(fileName);
+      if (resolved && fs.existsSync(resolved)) {
+        fs.unlinkSync(resolved);
+      }
+    }
+  } catch {
+    // Non-fatal cleanup error
+  }
+}
+
+function saveChatImageBuffer(
+  buffer: unknown,
+  rawContentType: string | undefined
+): { fileName: string; mimeType: string } | { error: string } {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    return { error: 'Please select a valid photo file (JPG, PNG, WebP, or GIF).' };
+  }
+  if (buffer.length > MAX_CHAT_IMAGE_BYTES) {
+    return { error: 'Photo must be smaller than 10 MB.' };
+  }
+  const declared = String(rawContentType || '').toLowerCase();
+  if (declared.includes('pdf') || declared.includes('svg')) {
+    return { error: 'Only photo files (JPG, PNG, WebP, GIF) are allowed. PDFs are not supported in chat.' };
+  }
+  const detected = detectSafeImageFormat(buffer);
+  if (!detected) {
+    return { error: 'Only real photo files (JPG, PNG, WebP, GIF) are allowed. PDF and document uploads are blocked.' };
+  }
+  const fileName = `${crypto.randomUUID()}${detected.ext}`;
+  const target = resolveSafeChatImagePath(fileName);
+  if (!target) {
+    return { error: 'Could not save uploaded photo.' };
+  }
+  fs.writeFileSync(target, buffer);
+  return { fileName, mimeType: detected.mimeType };
+}
+
+function decodeCaptionHeader(raw: string | string[] | undefined): string {
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (!val) return '';
+  try {
+    return decodeURIComponent(val).trim().slice(0, 600);
+  } catch {
+    return String(val).trim().slice(0, 600);
+  }
+}
 const UUID_AUDIO_REGEX = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.(webm|mp4|ogg|mp3|wav|m4a|aac)$/i;
 
 const AUDIO_MIME_TO_EXT: Record<string, { ext: string; canonicalMime: string }> = {
@@ -2104,27 +2240,25 @@ app.post('/api/student/chat/messages', requireStudent, (req: AuthenticatedReques
 });
 
 app.post(
-  '/api/student/chat/audio',
+  '/api/student/chat/image',
   requireStudent,
-  express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '10mb' }),
+  express.raw({ type: ['image/*', 'application/octet-stream'], limit: '10mb' }),
   (req: AuthenticatedRequest, res: Response) => {
     const studentId = req.sessionUser!.userId;
-    const saved = saveChatAudioBuffer(req.body, req.headers['content-type']);
+    const saved = saveChatImageBuffer(req.body, req.headers['content-type']);
     if ('error' in saved) {
       res.status(400).json({ error: saved.error });
       return;
     }
-    const rawDuration = Number(req.headers['x-audio-duration']);
-    const durationSeconds = Number.isFinite(rawDuration)
-      ? Math.max(0, Math.min(600, Math.round(rawDuration * 10) / 10))
-      : 0;
+    const caption = decodeCaptionHeader(req.headers['x-image-caption']);
     const now = new Date().toISOString();
 
     db.prepare(
       `INSERT INTO chat_messages
-        (student_id, sender_role, message_type, body, audio_file_name, audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at)
-       VALUES (?, 'student', 'voice', '', ?, ?, ?, 0, 1, ?)`
-    ).run(studentId, saved.fileName, saved.mimeType, durationSeconds, now);
+        (student_id, sender_role, message_type, body, audio_file_name, audio_mime_type, audio_duration_seconds,
+         image_file_name, image_mime_type, is_read_by_admin, is_read_by_student, created_at)
+       VALUES (?, 'student', 'image', ?, '', '', 0, ?, ?, 0, 1, ?)`
+    ).run(studentId, caption, saved.fileName, saved.mimeType, now);
     checkpointDatabase();
 
     const senderRow = db.prepare('SELECT name FROM students WHERE id = ?').get(studentId) as
@@ -2132,8 +2266,8 @@ app.post(
       | undefined;
     void sendPushToAllAdmins({
       title: senderRow?.name || 'Student Message',
-      body: 'Sent a voice message',
-      url: '/',
+      body: caption ? `Photo: ${caption.slice(0, 120)}` : 'Sent a photo',
+      url: '/?openTab=chat',
       tab: 'chat',
       tag: `wealthon-chat-student-${studentId}`,
     }).catch(() => {});
@@ -2143,6 +2277,41 @@ app.post(
       unreadCount: getUnreadChatCountForStudent(studentId),
       latestAdminMessageId: getLatestAdminChatMessageIdForStudent(studentId),
     });
+  }
+);
+
+app.get('/api/student/chat/image/:id', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  const messageId = parsePositiveInt(req.params.id);
+  if (!messageId) {
+    res.status(400).json({ error: 'Invalid message ID.' });
+    return;
+  }
+  const row = getChatMessageFileRow(messageId);
+  if (!row || row.message_type !== 'image' || !row.image_file_name) {
+    res.status(404).json({ error: 'Photo not found.' });
+    return;
+  }
+  if (row.student_id !== studentId) {
+    res.status(403).json({ error: 'You do not have permission to view this photo.' });
+    return;
+  }
+  const resolved = resolveSafeChatImagePath(row.image_file_name);
+  if (!resolved || !fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'Photo file is unavailable.' });
+    return;
+  }
+  res.setHeader('Content-Type', row.image_mime_type || 'image/jpeg');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.sendFile(resolved);
+});
+
+app.post(
+  '/api/student/chat/audio',
+  requireStudent,
+  (_req: AuthenticatedRequest, res: Response) => {
+    res.status(410).json({ error: 'Voice messages have been replaced by photo uploads.' });
   }
 );
 
@@ -2241,9 +2410,9 @@ app.post('/api/admin/chat/threads/:studentId/messages', requireAdmin, (req: Auth
   checkpointDatabase();
 
   void sendPushToUser('student', studentId, {
-    title: 'Technical Support',
+    title: 'Chat Support',
     body: body.slice(0, 140),
-    url: '/',
+    url: '/?openTab=chat',
     tab: 'chat',
     tag: 'wealthon-chat-support',
   }).catch(() => {});
@@ -2256,9 +2425,9 @@ app.post('/api/admin/chat/threads/:studentId/messages', requireAdmin, (req: Auth
 });
 
 app.post(
-  '/api/admin/chat/threads/:studentId/audio',
+  '/api/admin/chat/threads/:studentId/image',
   requireAdmin,
-  express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '10mb' }),
+  express.raw({ type: ['image/*', 'application/octet-stream'], limit: '10mb' }),
   (req: AuthenticatedRequest, res: Response) => {
     const studentId = parsePositiveInt(req.params.studentId);
     if (!studentId) {
@@ -2270,31 +2439,29 @@ app.post(
       res.status(404).json({ error: 'Student not found.' });
       return;
     }
-    const saved = saveChatAudioBuffer(req.body, req.headers['content-type']);
+    const saved = saveChatImageBuffer(req.body, req.headers['content-type']);
     if ('error' in saved) {
       res.status(400).json({ error: saved.error });
       return;
     }
-    const rawDuration = Number(req.headers['x-audio-duration']);
-    const durationSeconds = Number.isFinite(rawDuration)
-      ? Math.max(0, Math.min(600, Math.round(rawDuration * 10) / 10))
-      : 0;
+    const caption = decodeCaptionHeader(req.headers['x-image-caption']);
     const now = new Date().toISOString();
 
     db.prepare(
       `INSERT INTO chat_messages
-        (student_id, sender_role, message_type, body, audio_file_name, audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at)
-       VALUES (?, 'admin', 'voice', '', ?, ?, ?, 1, 0, ?)`
-    ).run(studentId, saved.fileName, saved.mimeType, durationSeconds, now);
+        (student_id, sender_role, message_type, body, audio_file_name, audio_mime_type, audio_duration_seconds,
+         image_file_name, image_mime_type, is_read_by_admin, is_read_by_student, created_at)
+       VALUES (?, 'admin', 'image', ?, '', '', 0, ?, ?, 1, 0, ?)`
+    ).run(studentId, caption, saved.fileName, saved.mimeType, now);
     db.prepare(
       "UPDATE chat_messages SET is_read_by_admin = 1 WHERE student_id = ? AND sender_role = 'student' AND is_read_by_admin = 0"
     ).run(studentId);
     checkpointDatabase();
 
     void sendPushToUser('student', studentId, {
-      title: 'Technical Support',
-      body: 'Sent a voice message',
-      url: '/',
+      title: 'Chat Support',
+      body: caption ? `Photo: ${caption.slice(0, 120)}` : 'Sent a photo',
+      url: '/?openTab=chat',
       tab: 'chat',
       tag: 'wealthon-chat-support',
     }).catch(() => {});
@@ -2304,6 +2471,36 @@ app.post(
       threads: getAdminChatThreads(),
       totalUnread: getTotalUnreadChatCountForAdmin(),
     });
+  }
+);
+
+app.get('/api/admin/chat/image/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const messageId = parsePositiveInt(req.params.id);
+  if (!messageId) {
+    res.status(400).json({ error: 'Invalid message ID.' });
+    return;
+  }
+  const row = getChatMessageFileRow(messageId);
+  if (!row || row.message_type !== 'image' || !row.image_file_name) {
+    res.status(404).json({ error: 'Photo not found.' });
+    return;
+  }
+  const resolved = resolveSafeChatImagePath(row.image_file_name);
+  if (!resolved || !fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'Photo file is unavailable.' });
+    return;
+  }
+  res.setHeader('Content-Type', row.image_mime_type || 'image/jpeg');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.sendFile(resolved);
+});
+
+app.post(
+  '/api/admin/chat/threads/:studentId/audio',
+  requireAdmin,
+  (_req: AuthenticatedRequest, res: Response) => {
+    res.status(410).json({ error: 'Voice messages have been replaced by photo uploads.' });
   }
 );
 
@@ -2341,20 +2538,22 @@ app.delete('/api/student/push/subscribe', requireStudent, (req: AuthenticatedReq
 });
 
 app.post('/api/student/push/test', requireStudent, async (req: AuthenticatedRequest, res: Response) => {
-  const count = await sendPushToUser('student', req.sessionUser!.userId, {
+  const result = await sendTestPushToUser('student', req.sessionUser!.userId, {
     title: 'WealthOn Alerts Active',
-    body: 'You will receive phone alerts even when the portal is closed.',
-    url: '/',
+    body: 'Phone notifications are working! You will get alerts even when the site is closed.',
+    url: '/?openTab=chat',
     tab: 'chat',
-    tag: 'wealthon-test',
+    tag: `wealthon-test-${Date.now()}`,
   });
   res.json({
-    ok: count > 0,
-    sent: count,
+    ok: result.sent > 0,
+    sent: result.sent,
     message:
-      count > 0
-        ? 'Test notification sent to your device!'
-        : 'No active push subscription found on this device. Please tap Enable Alerts first.',
+      result.sent > 0
+        ? 'Test notification sent! Check your phone notification bar.'
+        : result.failed > 0
+          ? `Push delivery failed (${result.lastError || 'unknown error'}). Try turning alerts off and back on.`
+          : 'No active push subscription found on this device. Please tap Enable Alerts first.',
   });
 });
 
@@ -2387,20 +2586,22 @@ app.delete('/api/admin/push/subscribe', requireAdmin, (req: AuthenticatedRequest
 });
 
 app.post('/api/admin/push/test', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
-  const count = await sendPushToUser('admin', req.sessionUser!.userId, {
+  const result = await sendTestPushToUser('admin', req.sessionUser!.userId, {
     title: 'WealthOn Admin Alerts Active',
-    body: 'You will receive phone alerts whenever a student sends a message.',
-    url: '/',
+    body: 'You will receive phone alerts whenever a student sends a message or photo.',
+    url: '/?openTab=chat',
     tab: 'chat',
-    tag: 'wealthon-admin-test',
+    tag: `wealthon-admin-test-${Date.now()}`,
   });
   res.json({
-    ok: count > 0,
-    sent: count,
+    ok: result.sent > 0,
+    sent: result.sent,
     message:
-      count > 0
-        ? 'Test notification sent to your device!'
-        : 'No active push subscription found on this device. Please tap Enable Alerts first.',
+      result.sent > 0
+        ? 'Test notification sent! Check your phone notification bar.'
+        : result.failed > 0
+          ? `Push delivery failed (${result.lastError || 'unknown error'}). Try turning alerts off and back on.`
+          : 'No active push subscription found on this device. Please tap Enable Alerts first.',
   });
 });
 
@@ -2433,6 +2634,9 @@ app.delete('/api/admin/chat/messages/:id', requireAdmin, (req: AuthenticatedRequ
   db.prepare('DELETE FROM chat_messages WHERE id = ?').run(messageId);
   if (existing.audio_file_name) {
     safeDeleteChatAudioIfUnused(existing.audio_file_name);
+  }
+  if (existing.image_file_name) {
+    safeDeleteChatImageIfUnused(existing.image_file_name);
   }
   checkpointDatabase();
   res.json({
@@ -2963,6 +3167,17 @@ app.post('/api/admin/quick-links', requireAdmin, (req: AuthenticatedRequest, res
   ).run(title, description, url, imageUrl, badge, sortOrder, isPublished ? 1 : 0, now, now);
 
   checkpointDatabase();
+
+  if (isPublished) {
+    void sendPushToAllApprovedStudents({
+      title: `New Resource: ${title}`,
+      body: description ? description.slice(0, 140) : 'A new quick link has been added to your portal.',
+      url: '/?openTab=quick-links',
+      tab: 'quick-links',
+      tag: 'wealthon-quick-link',
+    }).catch(() => {});
+  }
+
   res.status(201).json({ links: getAllQuickLinksAdmin(), message: 'Quick link added.' });
 });
 
@@ -3088,6 +3303,17 @@ app.post('/api/admin/courses', requireAdmin, (req: AuthenticatedRequest, res: Re
     .run(title, description.slice(0, 1200), thumbnailUrl, badge, sortOrder, isPublished ? 1 : 0, now, now);
 
   checkpointDatabase();
+
+  if (isPublished) {
+    void sendPushToAllApprovedStudents({
+      title: `New Course Added: ${title}`,
+      body: description ? description.slice(0, 140) : 'Open your student portal to explore the new course.',
+      url: '/?openTab=dashboard',
+      tab: 'dashboard',
+      tag: `wealthon-course-${Number(result.lastInsertRowid)}`,
+    }).catch(() => {});
+  }
+
   res.status(201).json({
     id: Number(result.lastInsertRowid),
     courses: getAdminCourses(),
@@ -3401,6 +3627,32 @@ app.post('/api/admin/lessons', requireAdmin, (req: AuthenticatedRequest, res: Re
     );
 
   checkpointDatabase();
+
+  if (isPublished) {
+    const modMeta = db
+      .prepare(
+        `SELECT m.course_id, c.title AS course_title
+         FROM modules m
+         LEFT JOIN courses c ON c.id = m.course_id
+         WHERE m.id = ?`
+      )
+      .get(moduleId) as { course_id: number | null; course_title?: string } | undefined;
+    const payload = {
+      title: `New Class: ${title}`,
+      body: modMeta?.course_title
+        ? `Added to ${modMeta.course_title}. Tap to start watching!`
+        : 'A new recorded class is now available in your portal.',
+      url: '/?openTab=dashboard',
+      tab: 'dashboard',
+      tag: `wealthon-lesson-${Number(result.lastInsertRowid)}`,
+    };
+    if (modMeta?.course_id) {
+      void sendPushToCourseEnrolledStudents(modMeta.course_id, payload).catch(() => {});
+    } else {
+      void sendPushToAllApprovedStudents(payload).catch(() => {});
+    }
+  }
+
   res.status(201).json({
     id: Number(result.lastInsertRowid),
     courses: getAdminCourses(),
@@ -3756,6 +4008,10 @@ async function startServer(): Promise<void> {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`WealthOn Trading Academy server running on http://localhost:${PORT}`);
+    startInactivityReminderScheduler((studentId) => {
+      const dash = buildStudentDashboard(studentId);
+      return dash ? Number(dash.overallProgressPercentage) || 0 : 100;
+    });
   });
 
   const handleShutdown = () => {

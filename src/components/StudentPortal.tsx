@@ -63,7 +63,11 @@ import { StudentEbookStudyPage } from './StudentEbookStudyPage';
 import { EbookPortraitReader } from './EbookPortraitReader';
 import { StudentChatPage } from './StudentChatPage';
 import { PushNotificationButton } from './PushNotificationButton';
-import { installPushServiceWorkerListener } from '../lib/pushNotifications';
+import {
+  consumeOpenTabParam,
+  installPushServiceWorkerListener,
+  syncPushSubscriptionIfGranted,
+} from '../lib/pushNotifications';
 
 type StudentTab =
   | 'dashboard'
@@ -495,10 +499,13 @@ export function StudentPortal({
     void refreshEbooks({ silent: tab !== 'ebooks' });
   }, [refreshEbooks, tab]);
 
-  // Install audio unlock & Web Push notification click listener once
+  // Install audio unlock, silent push sync, openTab deep-link, & Web Push notification click listener
   useEffect(() => {
     installChatAudioUnlockListeners();
-    const cleanup = installPushServiceWorkerListener((nextTab) => {
+    if (!isAdminPreview) {
+      void syncPushSubscriptionIfGranted('student');
+    }
+    const navigateFromNotif = (nextTab: string) => {
       if (
         nextTab === 'dashboard' ||
         nextTab === 'course' ||
@@ -513,9 +520,14 @@ export function StudentPortal({
         if (nextTab === 'claim-journal' && currentTier !== 'premium') return;
         setTab(nextTab as StudentTab);
       }
-    });
+    };
+    const openTab = consumeOpenTabParam();
+    if (openTab) {
+      navigateFromNotif(openTab);
+    }
+    const cleanup = installPushServiceWorkerListener(navigateFromNotif);
     return cleanup;
-  }, [dashboard?.student.planTier, initialStudent.planTier]);
+  }, [dashboard?.student.planTier, initialStudent.planTier, isAdminPreview]);
 
   // Fast 4s chat unread polling (lightweight, never interrupts video or PDF reading)
   useEffect(() => {
@@ -533,7 +545,7 @@ export function StudentPortal({
           tabRef.current !== 'chat'
         ) {
           playChatNotificationSound();
-          onNotify('info', 'New message from Technical Support!');
+          onNotify('info', 'New message from Chat Support!');
         }
         lastSeenAdminChatMsgIdRef.current = Math.max(
           lastSeenAdminChatMsgIdRef.current,
@@ -816,7 +828,7 @@ export function StudentPortal({
     },
     {
       id: 'chat',
-      label: 'Technical Support',
+      label: 'Chat Support',
       shortLabel: 'Chat',
       icon: MessageCircle,
       badgeCount: unreadChatCount > 0 ? unreadChatCount : undefined,

@@ -90,8 +90,14 @@ self.addEventListener('push', (event: PushEvent) => {
 
   const title = (payload.title || 'WealthOn Trading Academy').slice(0, 120);
   const body = (payload.body || 'You have a new update inside your portal.').slice(0, 280);
-  const targetUrl = payload.url || '/';
-  const tag = payload.tag || 'wealthon-update';
+  const tab = payload.tab || '';
+  const targetUrl =
+    payload.url && payload.url !== '/'
+      ? payload.url
+      : tab
+        ? `/?openTab=${encodeURIComponent(tab)}`
+        : '/';
+  const tag = payload.tag || `wealthon-${Date.now()}`;
 
   const notifOptions = {
     body,
@@ -99,12 +105,14 @@ self.addEventListener('push', (event: PushEvent) => {
     badge: payload.badge || '/pwa-192x192.png',
     tag,
     renotify: true,
-    vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : [160, 70, 160],
+    silent: false,
+    sound: payload.sound || '/assets/aistudio/universfield-new-notification-065-494546_54630ad0.mp3',
+    vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : [200, 100, 200],
     data: {
       url: targetUrl,
-      tab: payload.tab || '',
+      tab,
     },
-  } as NotificationOptions & { renotify?: boolean; vibrate?: number[] };
+  } as NotificationOptions & { renotify?: boolean; vibrate?: number[]; sound?: string };
 
   event.waitUntil(
     (async () => {
@@ -116,11 +124,11 @@ self.addEventListener('push', (event: PushEvent) => {
       for (const client of windowClients) {
         client.postMessage({
           type: 'WEALTHON_PUSH_RECEIVED',
-          payload: { title, body, url: targetUrl, tag, tab: payload.tab || '' },
+          payload: { title, body, url: targetUrl, tag, tab },
         });
       }
 
-      // Always show native phone/OS notification so backgrounded/locked phones receive it
+      // Always show native phone notification bar alert (even when app/site is closed)
       await self.registration.showNotification(title, notifOptions);
     })()
   );
@@ -129,7 +137,8 @@ self.addEventListener('push', (event: PushEvent) => {
 self.addEventListener('notificationclick', (event: NotificationEvent) => {
   event.notification.close();
   const data = (event.notification.data || {}) as { url?: string; tab?: string };
-  const targetUrl = data.url || '/';
+  const tab = data.tab || '';
+  const targetUrl = data.url || (tab ? `/?openTab=${encodeURIComponent(tab)}` : '/');
 
   event.waitUntil(
     (async () => {
@@ -143,7 +152,7 @@ self.addEventListener('notificationclick', (event: NotificationEvent) => {
           client.postMessage({
             type: 'WEALTHON_NOTIFICATION_CLICK',
             url: targetUrl,
-            tab: data.tab || '',
+            tab,
           });
           return;
         }

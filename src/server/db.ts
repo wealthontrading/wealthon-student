@@ -10,11 +10,13 @@ const DB_PATH = path.join(DATA_DIR, 'wealthon.sqlite');
 export const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads', 'thumbnails');
 export const EBOOKS_DIR = path.resolve(DATA_DIR, 'ebooks');
 export const CHAT_AUDIO_DIR = path.resolve(DATA_DIR, 'chat-audio');
+export const CHAT_IMAGES_DIR = path.resolve(DATA_DIR, 'chat-images');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(EBOOKS_DIR, { recursive: true });
 fs.mkdirSync(CHAT_AUDIO_DIR, { recursive: true });
+fs.mkdirSync(CHAT_IMAGES_DIR, { recursive: true });
 
 export const db = new DatabaseSync(DB_PATH);
 
@@ -243,11 +245,13 @@ export function initDatabase(): void {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
       sender_role TEXT NOT NULL CHECK (sender_role IN ('student', 'admin')),
-      message_type TEXT NOT NULL DEFAULT 'text' CHECK (message_type IN ('text', 'voice')),
+      message_type TEXT NOT NULL DEFAULT 'text' CHECK (message_type IN ('text', 'image', 'voice')),
       body TEXT NOT NULL DEFAULT '',
       audio_file_name TEXT NOT NULL DEFAULT '',
       audio_mime_type TEXT NOT NULL DEFAULT '',
       audio_duration_seconds REAL NOT NULL DEFAULT 0,
+      image_file_name TEXT NOT NULL DEFAULT '',
+      image_mime_type TEXT NOT NULL DEFAULT '',
       is_read_by_admin INTEGER NOT NULL DEFAULT 0,
       is_read_by_student INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL
@@ -334,6 +338,68 @@ export function initDatabase(): void {
   }
   if (!studentCols.some((c) => c.name === 'terms_accepted_at')) {
     db.exec('ALTER TABLE students ADD COLUMN terms_accepted_at TEXT');
+  }
+  if (!studentCols.some((c) => c.name === 'last_active_at')) {
+    db.exec('ALTER TABLE students ADD COLUMN last_active_at TEXT');
+    db.exec('UPDATE students SET last_active_at = COALESCE(last_login_at, created_at) WHERE last_active_at IS NULL');
+  }
+  if (!studentCols.some((c) => c.name === 'last_inactivity_push_at')) {
+    db.exec('ALTER TABLE students ADD COLUMN last_inactivity_push_at TEXT');
+  }
+
+  // Safe migration for chat_messages table to support 'image' message_type & photo columns
+  const chatTableSqlRow = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chat_messages'")
+    .get() as { sql?: string } | undefined;
+  const chatTableSql = chatTableSqlRow?.sql || '';
+  if (chatTableSql && !chatTableSql.includes("'image'")) {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      db.exec(`
+        BEGIN TRANSACTION;
+        CREATE TABLE chat_messages_new (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+          sender_role TEXT NOT NULL CHECK (sender_role IN ('student', 'admin')),
+          message_type TEXT NOT NULL DEFAULT 'text' CHECK (message_type IN ('text', 'image', 'voice')),
+          body TEXT NOT NULL DEFAULT '',
+          audio_file_name TEXT NOT NULL DEFAULT '',
+          audio_mime_type TEXT NOT NULL DEFAULT '',
+          audio_duration_seconds REAL NOT NULL DEFAULT 0,
+          image_file_name TEXT NOT NULL DEFAULT '',
+          image_mime_type TEXT NOT NULL DEFAULT '',
+          is_read_by_admin INTEGER NOT NULL DEFAULT 0,
+          is_read_by_student INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO chat_messages_new
+          (id, student_id, sender_role, message_type, body, audio_file_name,
+           audio_mime_type, audio_duration_seconds, image_file_name, image_mime_type,
+           is_read_by_admin, is_read_by_student, created_at)
+        SELECT id, student_id, sender_role, message_type, body, audio_file_name,
+               audio_mime_type, audio_duration_seconds, '', '',
+               is_read_by_admin, is_read_by_student, created_at
+        FROM chat_messages;
+        DROP TABLE chat_messages;
+        ALTER TABLE chat_messages_new RENAME TO chat_messages;
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_student ON chat_messages(student_id, created_at, id);
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_unread_admin ON chat_messages(sender_role, is_read_by_admin);
+        COMMIT;
+      `);
+    } catch (err) {
+      try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } else {
+    const chatCols = db.prepare('PRAGMA table_info(chat_messages)').all() as Array<{ name: string }>;
+    if (!chatCols.some((c) => c.name === 'image_file_name')) {
+      db.exec("ALTER TABLE chat_messages ADD COLUMN image_file_name TEXT NOT NULL DEFAULT ''");
+    }
+    if (!chatCols.some((c) => c.name === 'image_mime_type')) {
+      db.exec("ALTER TABLE chat_messages ADD COLUMN image_mime_type TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   // Safe migration for existing sessions table missing device tracking columns

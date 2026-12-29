@@ -310,16 +310,22 @@ function normalizeJournalClaim(raw: Record<string, unknown>): JournalClaimItem {
 }
 
 function normalizeChatMessage(raw: Record<string, unknown>): ChatMessageItem {
+  const rawType = raw.messageType;
+  const messageType = rawType === 'image' ? 'image' : rawType === 'voice' ? 'voice' : 'text';
   return {
     id: str(raw.id),
     studentId: str(raw.studentId),
     senderRole: raw.senderRole === 'admin' ? 'admin' : 'student',
     senderLabel:
-      str(raw.senderLabel) || (raw.senderRole === 'admin' ? 'Technical Support' : 'Student'),
-    messageType: raw.messageType === 'voice' ? 'voice' : 'text',
+      str(raw.senderLabel) === 'Technical Support'
+        ? 'Chat Support'
+        : str(raw.senderLabel) || (raw.senderRole === 'admin' ? 'Chat Support' : 'Student'),
+    messageType,
     body: str(raw.body),
     audioDurationSeconds: Number(raw.audioDurationSeconds) || 0,
     audioMimeType: str(raw.audioMimeType),
+    imageMimeType: str(raw.imageMimeType),
+    hasImage: Boolean(raw.hasImage),
     isReadByAdmin: Boolean(raw.isReadByAdmin),
     isReadByStudent: Boolean(raw.isReadByStudent),
     createdAt: str(raw.createdAt),
@@ -337,7 +343,7 @@ function normalizeAdminChatThread(raw: Record<string, unknown>): AdminChatThread
     overallProgressPercentage: Number(raw.overallProgressPercentage) || 0,
     isOnlineNow: Boolean(raw.isOnlineNow),
     lastMessageType:
-      raw.lastMessageType === 'voice' || raw.lastMessageType === 'text'
+      raw.lastMessageType === 'image' || raw.lastMessageType === 'voice' || raw.lastMessageType === 'text'
         ? raw.lastMessageType
         : null,
     lastMessagePreview: str(raw.lastMessagePreview),
@@ -991,29 +997,29 @@ export async function sendStudentChatText(body: string): Promise<{
   };
 }
 
-export async function sendStudentChatVoice(
-  blob: Blob,
-  durationSeconds: number
+export async function sendStudentChatImage(
+  file: File,
+  caption = ''
 ): Promise<{
   messages: ChatMessageItem[];
   unreadCount: number;
   latestAdminMessageId: number;
 }> {
   const token = getAuthToken();
-  const baseMime = (blob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+  const safeCaption = caption.trim().slice(0, 600);
   const headers: Record<string, string> = {
-    'Content-Type': baseMime,
+    'Content-Type': file.type || 'image/jpeg',
     'X-Requested-With': 'WealthOnPortal',
-    'X-Audio-Duration': String(Math.max(0, Math.round(durationSeconds * 10) / 10)),
+    'X-Image-Caption': encodeURIComponent(safeCaption),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  const res = await fetch('/api/student/chat/audio', {
+  const res = await fetch('/api/student/chat/image', {
     method: 'POST',
     credentials: 'include',
     cache: 'no-store',
     headers,
-    body: blob,
+    body: file,
   });
   let data: unknown = null;
   try {
@@ -1023,7 +1029,7 @@ export async function sendStudentChatVoice(
   }
   if (!res.ok) {
     const errObj = data && typeof data === 'object' ? (data as { error?: string }) : {};
-    throw new ApiError(errObj.error || `Voice upload failed (${res.status})`, res.status);
+    throw new ApiError(errObj.error || `Photo upload failed (${res.status})`, res.status);
   }
   const parsed = data as {
     messages?: Array<Record<string, unknown>>;
@@ -1224,30 +1230,30 @@ export async function sendAdminChatText(
   };
 }
 
-export async function sendAdminChatVoice(
+export async function sendAdminChatImage(
   studentId: string,
-  blob: Blob,
-  durationSeconds: number
+  file: File,
+  caption = ''
 ): Promise<{
   messages: ChatMessageItem[];
   threads: AdminChatThread[];
   totalUnread: number;
 }> {
   const token = getAuthToken();
-  const baseMime = (blob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+  const safeCaption = caption.trim().slice(0, 600);
   const headers: Record<string, string> = {
-    'Content-Type': baseMime,
+    'Content-Type': file.type || 'image/jpeg',
     'X-Requested-With': 'WealthOnPortal',
-    'X-Audio-Duration': String(Math.max(0, Math.round(durationSeconds * 10) / 10)),
+    'X-Image-Caption': encodeURIComponent(safeCaption),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  const res = await fetch(`/api/admin/chat/threads/${Number(studentId)}/audio`, {
+  const res = await fetch(`/api/admin/chat/threads/${Number(studentId)}/image`, {
     method: 'POST',
     credentials: 'include',
     cache: 'no-store',
     headers,
-    body: blob,
+    body: file,
   });
   let data: unknown = null;
   try {
@@ -1257,7 +1263,7 @@ export async function sendAdminChatVoice(
   }
   if (!res.ok) {
     const errObj = data && typeof data === 'object' ? (data as { error?: string }) : {};
-    throw new ApiError(errObj.error || `Voice upload failed (${res.status})`, res.status);
+    throw new ApiError(errObj.error || `Photo upload failed (${res.status})`, res.status);
   }
   const parsed = data as {
     messages?: Array<Record<string, unknown>>;

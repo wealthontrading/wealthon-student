@@ -136,12 +136,23 @@ export function getPushSubscriptionCount(userType: 'student' | 'admin', userId: 
   return Number(row?.c ?? 0);
 }
 
-async function deliverToRows(rows: PushSubRow[], payload: WebPushPayload): Promise<number> {
-  if (!rows.length) return 0;
+export interface PushDeliveryResult {
+  sent: number;
+  failed: number;
+  lastError: string | null;
+}
+
+async function deliverToRowsDetailed(
+  rows: PushSubRow[],
+  payload: WebPushPayload
+): Promise<PushDeliveryResult> {
+  if (!rows.length) return { sent: 0, failed: 0, lastError: null };
   try {
     ensureVapidConfig();
-  } catch {
-    return 0;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'VAPID initialization failed';
+    console.error('[push] VAPID error:', msg);
+    return { sent: 0, failed: rows.length, lastError: msg };
   }
 
   const serialized = JSON.stringify({
@@ -152,10 +163,14 @@ async function deliverToRows(rows: PushSubRow[], payload: WebPushPayload): Promi
     tab: payload.tab || '',
     icon: payload.icon || '/pwa-192x192.png',
     badge: payload.badge || '/pwa-192x192.png',
-    vibrate: [160, 70, 160],
+    sound: '/assets/aistudio/universfield-new-notification-065-494546_54630ad0.mp3',
+    vibrate: [200, 100, 200],
   });
 
-  let sentCount = 0;
+  let sent = 0;
+  let failed = 0;
+  let lastError: string | null = null;
+
   await Promise.allSettled(
     rows.map(async (row) => {
       try {
@@ -165,23 +180,46 @@ async function deliverToRows(rows: PushSubRow[], payload: WebPushPayload): Promi
             keys: { p256dh: row.p256dh, auth: row.auth },
           },
           serialized,
-          { TTL: 60 * 60 * 24 } // Keep queued for 24h if phone is temporarily offline
+          { TTL: 60 * 60 * 24, urgency: 'high' }
         );
-        sentCount += 1;
+        sent += 1;
       } catch (err) {
+        failed += 1;
         const statusCode = (err as { statusCode?: number })?.statusCode;
+        const errBody = (err as { body?: string; message?: string })?.body || (err as Error)?.message || 'Unknown push error';
+        lastError = `${statusCode ? `HTTP ${statusCode}: ` : ''}${String(errBody).slice(0, 140)}`;
         if (statusCode === 404 || statusCode === 410) {
           try {
             db.prepare('DELETE FROM push_subscriptions WHERE id = ?').run(row.id);
           } catch {
             // Non-fatal cleanup error
           }
+        } else {
+          console.warn('[push] Delivery failed:', lastError);
         }
       }
     })
   );
 
-  return sentCount;
+  return { sent, failed, lastError };
+}
+
+async function deliverToRows(rows: PushSubRow[], payload: WebPushPayload): Promise<number> {
+  const result = await deliverToRowsDetailed(rows, payload);
+  return result.sent;
+}
+
+export async function sendTestPushToUser(
+  userType: 'student' | 'admin',
+  userId: number,
+  payload: WebPushPayload
+): Promise<PushDeliveryResult> {
+  const rows = db
+    .prepare(
+      'SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_type = ? AND user_id = ?'
+    )
+    .all(userType, userId) as unknown as PushSubRow[];
+  return deliverToRowsDetailed(rows, payload);
 }
 
 export async function sendPushToUser(
@@ -220,6 +258,25 @@ export async function sendPushToStudents(
   return deliverToRows(rows, payload);
 }
 
+export async function sendPushToCourseEnrolledStudents(
+  courseId: number,
+  payload: WebPushPayload
+): Promise<number> {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT ps.id, ps.endpoint, ps.p256dh, ps.auth
+       FROM push_subscriptions ps
+       INNER JOIN students s ON s.id = ps.user_id
+       INNER JOIN student_courses sc ON sc.student_id = s.id
+       WHERE ps.user_type = 'student'
+         AND s.approval_status = 'approved'
+         AND s.is_active = 1
+         AND sc.course_id = ?`
+    )
+    .all(courseId) as unknown as PushSubRow[];
+  return deliverToRows(rows, payload);
+}
+
 export async function sendPushToAllApprovedStudents(payload: WebPushPayload): Promise<number> {
   const rows = db
     .prepare(
@@ -243,4 +300,84 @@ export async function sendPushToAllAdmins(payload: WebPushPayload): Promise<numb
     )
     .all() as unknown as PushSubRow[];
   return deliverToRows(rows, payload);
+}
+
+const INACTIVITY_THRESHOLD_MS = 8 * 60 * 60 * 1000; // 8 hours
+const INACTIVITY_CHECK_INTERVAL_MS = 5 * 60 * 1000; // Check every 5 minutes
+let inactivityTimer: ReturnType<typeof setInterval> | null = null;
+let inactivityCheckRunning = false;
+
+export async function runInactivityReminderCheck(
+  getStudentProgressPct: (studentId: number) => number
+): Promise<number> {
+  if (inactivityCheckRunning) return 0;
+  inactivityCheckRunning = true;
+  let remindedCount = 0;
+
+  try {
+    const cutoffIso = new Date(Date.now() - INACTIVITY_THRESHOLD_MS).toISOString();
+    const candidates = db
+      .prepare(
+        `SELECT DISTINCT s.id, s.name,
+                COALESCE(s.last_active_at, s.last_login_at, s.created_at) AS ref_active,
+                s.last_inactivity_push_at
+         FROM students s
+         INNER JOIN push_subscriptions ps
+           ON ps.user_type = 'student' AND ps.user_id = s.id
+         WHERE s.approval_status = 'approved'
+           AND s.is_active = 1
+           AND COALESCE(s.last_active_at, s.last_login_at, s.created_at) <= ?
+           AND (s.last_inactivity_push_at IS NULL
+                OR s.last_inactivity_push_at < COALESCE(s.last_active_at, s.last_login_at, s.created_at))`
+      )
+      .all(cutoffIso) as unknown as Array<{
+      id: number;
+      name: string;
+      ref_active: string;
+      last_inactivity_push_at: string | null;
+    }>;
+
+    const nowIso = new Date().toISOString();
+    for (const student of candidates) {
+      const completedRaw = getStudentProgressPct(student.id);
+      const completedPct = Math.max(0, Math.min(100, Math.round(completedRaw)));
+      const remainingPct = Math.max(0, 100 - completedPct);
+
+      // Only nudge students who still have course content left to finish
+      if (remainingPct > 0) {
+        const sent = await sendPushToUser('student', student.id, {
+          title: 'Come back! Your Algo Strategy is waiting',
+          body: `You have ${remainingPct}% left to complete (${completedPct}% done). Tap to continue learning!`,
+          url: '/?openTab=dashboard',
+          tab: 'dashboard',
+          tag: `wealthon-inactivity-${student.id}`,
+        });
+        if (sent > 0) remindedCount += 1;
+      }
+
+      db.prepare('UPDATE students SET last_inactivity_push_at = ? WHERE id = ?').run(nowIso, student.id);
+    }
+  } catch (err) {
+    console.warn('[push] Inactivity check error:', err instanceof Error ? err.message : err);
+  } finally {
+    inactivityCheckRunning = false;
+  }
+
+  return remindedCount;
+}
+
+export function startInactivityReminderScheduler(
+  getStudentProgressPct: (studentId: number) => number
+): void {
+  if (inactivityTimer) return;
+  // Initial check shortly after startup
+  const initialTimeout = setTimeout(() => {
+    void runInactivityReminderCheck(getStudentProgressPct);
+  }, 20_000);
+  if (typeof initialTimeout.unref === 'function') initialTimeout.unref();
+
+  inactivityTimer = setInterval(() => {
+    void runInactivityReminderCheck(getStudentProgressPct);
+  }, INACTIVITY_CHECK_INTERVAL_MS);
+  if (typeof inactivityTimer.unref === 'function') inactivityTimer.unref();
 }

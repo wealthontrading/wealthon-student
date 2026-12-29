@@ -81,7 +81,11 @@ import { AdminEbooksManager } from './AdminEbooksManager';
 import { AdminChatManager } from './AdminChatManager';
 import { PWAInstallButton } from './PWAInstallButton';
 import { PushNotificationButton } from './PushNotificationButton';
-import { installPushServiceWorkerListener } from '../lib/pushNotifications';
+import {
+  consumeOpenTabParam,
+  installPushServiceWorkerListener,
+  syncPushSubscriptionIfGranted,
+} from '../lib/pushNotifications';
 
 type AdminTab =
   | 'dashboard'
@@ -407,9 +411,14 @@ export function AdminPortal({
     };
   }, [refreshSnapshot]);
 
-  // Install audio unlock & push notification click listener for incoming student chats
+  // Install audio unlock, silent push sync, openTab deep-link, & notification click listener
   useEffect(() => {
     installChatAudioUnlockListeners();
+    void syncPushSubscriptionIfGranted('admin');
+    const openTab = consumeOpenTabParam();
+    if (openTab === 'chat') {
+      setTab('chat');
+    }
     const cleanup = installPushServiceWorkerListener((nextTab) => {
       if (nextTab === 'chat') {
         setTab('chat');

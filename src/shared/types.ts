@@ -89,7 +89,7 @@ export interface JournalClaimItem {
 }
 
 export type ChatSenderRole = 'student' | 'admin';
-export type ChatMessageType = 'text' | 'voice';
+export type ChatMessageType = 'text' | 'image' | 'voice';
 
 export interface ChatMessageItem {
   id: string;
@@ -100,6 +100,8 @@ export interface ChatMessageItem {
   body: string;
   audioDurationSeconds: number;
   audioMimeType: string;
+  imageMimeType: string;
+  hasImage: boolean;
   isReadByAdmin: boolean;
   isReadByStudent: boolean;
   createdAt: string;
