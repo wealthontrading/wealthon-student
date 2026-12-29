@@ -9,12 +9,14 @@ import {
   KeyRound,
   Link2,
   Loader2,
+  Mail,
   Save,
   Search,
   Trash2,
   User,
 } from 'lucide-react';
 import type { JournalClaimItem } from '../shared/types';
+import type { StudentEmailContext } from '../lib/adminEmail';
 import { formatDateTime } from '../lib/api';
 import {
   deleteJournalClaim,
@@ -26,6 +28,7 @@ import { ConfirmModal } from './BrandUI';
 interface AdminJournalClaimsManagerProps {
   claims: JournalClaimItem[];
   onClaimsChange: (claims: JournalClaimItem[]) => void;
+  onSendEmail?: (ctx: StudentEmailContext) => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
@@ -34,6 +37,7 @@ type ClaimFilter = 'all' | 'pending' | 'confirmed';
 export function AdminJournalClaimsManager({
   claims,
   onClaimsChange,
+  onSendEmail,
   onNotify,
 }: AdminJournalClaimsManagerProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -115,6 +119,20 @@ export function AdminJournalClaimsManager({
         return next;
       });
       onNotify('success', res.message);
+      if (approve && trimmedId && trimmedPass && onSendEmail) {
+        onSendEmail({
+          studentName: claim.studentName,
+          studentEmail: claim.studentEmail,
+          studentMobile: claim.studentMobile,
+          planTier: 'premium',
+          journalId: trimmedId,
+          journalPassword: trimmedPass,
+          journalLink: claim.journalLink || 'https://wealthonjournal.in/',
+          journalMonths: claim.months,
+          initialTemplate: 'journal-approved',
+          contextLabel: 'Journal Activated — Send Login Email',
+        });
+      }
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Unable to save journal credentials.');
     } finally {
@@ -421,7 +439,31 @@ export function AdminJournalClaimsManager({
                         ? 'Student can currently see ID, Password, and click the portal link.'
                         : 'Link stays locked for this student until you save ID & Password and approve.'}
                     </p>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {onSendEmail && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSendEmail({
+                              studentName: claim.studentName,
+                              studentEmail: claim.studentEmail,
+                              studentMobile: claim.studentMobile,
+                              planTier: 'premium',
+                              journalId: draft.journalId.trim() || claim.journalId,
+                              journalPassword: draft.journalPassword.trim() || claim.journalPassword,
+                              journalLink: claim.journalLink || 'https://wealthonjournal.in/',
+                              journalMonths: claim.months,
+                              initialTemplate: 'journal-approved',
+                              contextLabel: 'Send Journal Login Email',
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-[#DDD6FE] text-[#4C1D95] bg-white hover:bg-[#F5F2FF] transition-colors"
+                          title={`Send email to ${claim.studentEmail} from help.wealthon@gmail.com`}
+                        >
+                          <Mail className="w-3.5 h-3.5" />
+                          <span>Send Mail</span>
+                        </button>
+                      )}
                       {claim.isConfirmed && isDirty && (
                         <button
                           type="button"

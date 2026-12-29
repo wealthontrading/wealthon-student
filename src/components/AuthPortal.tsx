@@ -46,7 +46,7 @@ interface AuthPortalProps {
 }
 
 export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalProps) {
-  const [mode, setMode] = useState<AuthMode>('student-login');
+  const [mode, setMode] = useState<AuthMode>('student-register');
   const [supportEmail, setSupportEmail] = useState(DEFAULT_ACADEMY_INFO.supportEmail);
 
   // Student login (Remember Me stores email ID only — never passwords)
@@ -295,7 +295,7 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
         <div className="w-full max-w-[440px] flex flex-col items-center">
           <button
             type="button"
-            onClick={() => switchMode('student-login')}
+            onClick={() => switchMode('student-register')}
             className="mb-8 focus-visible:outline-2 rounded-xl transition-transform duration-150 hover:scale-[1.01]"
             aria-label="WealthOn Trading Academy"
           >
@@ -307,17 +307,6 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
               <div className="grid grid-cols-2 gap-1 p-1 bg-[#F2EFFA] rounded-xl mb-6">
                 <button
                   type="button"
-                  onClick={() => switchMode('student-login')}
-                  className={`py-2 px-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                    mode === 'student-login' || mode === 'forgot-password'
-                      ? 'bg-white text-[#4C1D95] shadow-sm'
-                      : 'text-[#5B5273] hover:text-[#19122B]'
-                  }`}
-                >
-                  Student Login
-                </button>
-                <button
-                  type="button"
                   onClick={() => switchMode('student-register')}
                   className={`py-2 px-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
                     mode === 'student-register'
@@ -326,6 +315,17 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
                   }`}
                 >
                   Register
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchMode('student-login')}
+                  className={`py-2 px-2 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                    mode === 'student-login' || mode === 'forgot-password'
+                      ? 'bg-white text-[#4C1D95] shadow-sm'
+                      : 'text-[#5B5273] hover:text-[#19122B]'
+                  }`}
+                >
+                  Student Login
                 </button>
               </div>
             )}
@@ -644,6 +644,17 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
                         </>
                       )}
                     </button>
+
+                    <p className="text-xs text-center text-[#5B5273] pt-2">
+                      Already registered?{' '}
+                      <button
+                        type="button"
+                        onClick={() => switchMode('student-login')}
+                        className="font-semibold text-[#5B21B6] hover:text-[#3B0764]"
+                      >
+                        Go to Student Login
+                      </button>
+                    </p>
                   </form>
                 )}
               </div>

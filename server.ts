@@ -2670,7 +2670,7 @@ app.get('/api/admin/chat/audio/:id', requireAdmin, (req: AuthenticatedRequest, r
 // E-BOOK STUDY (Private PDF Storage & View-Only Streaming)
 // ==========================================
 const UUID_PDF_REGEX = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.pdf$/i;
-const MAX_EBOOK_BYTES = 25 * 1024 * 1024; // 25 MB
+const MAX_EBOOK_BYTES = 50 * 1024 * 1024; // 50 MB
 
 function resolveSafeEbookPath(fileName: string): string | null {
   const safeBase = path.basename(String(fileName || ''));
@@ -2707,7 +2707,15 @@ function streamEbookPdfResponse(
   filePath: string,
   downloadFileName?: string
 ): void {
+  try {
+    const stat = fs.statSync(filePath);
+    res.setHeader('Content-Length', String(stat.size));
+  } catch {
+    res.status(404).json({ error: 'PDF file not found on server. Please ask Admin to re-upload this e-book.' });
+    return;
+  }
   res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Accept-Ranges', 'none');
   if (downloadFileName) {
     const safeName = sanitizePdfDownloadName(downloadFileName);
     res.setHeader(
@@ -2757,7 +2765,9 @@ app.get('/api/student/ebooks/:id/file', requireStudent, (req: AuthenticatedReque
   }
   const resolved = resolveSafeEbookPath(row.file_name);
   if (!resolved || !fs.existsSync(resolved)) {
-    res.status(404).json({ error: 'E-book PDF file is currently unavailable.' });
+    res.status(404).json({
+      error: 'This PDF file is currently being re-uploaded by the academy admin. Please check back shortly.',
+    });
     return;
   }
   const isDownload = req.query.download === '1';
@@ -2787,7 +2797,7 @@ app.get('/api/admin/ebooks/views', requireAdmin, (_req: AuthenticatedRequest, re
 app.post(
   '/api/admin/ebooks/upload',
   requireAdmin,
-  express.raw({ type: 'application/pdf', limit: '25mb' }),
+  express.raw({ type: ['application/pdf', 'application/octet-stream'], limit: '50mb' }),
   (req: AuthenticatedRequest, res: Response) => {
     const buffer = req.body;
     if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
@@ -2795,7 +2805,7 @@ app.post(
       return;
     }
     if (buffer.length > MAX_EBOOK_BYTES) {
-      res.status(400).json({ error: 'PDF file must be 25 MB or smaller.' });
+      res.status(400).json({ error: 'PDF file must be 50 MB or smaller.' });
       return;
     }
     // Verify %PDF- magic signature

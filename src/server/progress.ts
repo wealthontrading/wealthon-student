@@ -13,7 +13,9 @@ type StudentDashboardSummary = any;
 type StudentLesson = any;
 type StudentModule = any;
 type StudentProfile = any;
-import { checkpointDatabase, db, getAcademySettings } from './db.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { checkpointDatabase, db, EBOOKS_DIR, getAcademySettings } from './db.js';
 import { defaultYouTubeThumbnail } from './youtube.js';
 
 interface DbStudentRow {
@@ -2291,6 +2293,18 @@ export interface DbEbookRow {
   updated_at: string;
 }
 
+function checkEbookFileExists(fileName: string): boolean {
+  const safeBase = path.basename(String(fileName || ''));
+  if (!safeBase) return false;
+  const resolved = path.resolve(EBOOKS_DIR, safeBase);
+  if (!resolved.startsWith(EBOOKS_DIR + path.sep)) return false;
+  try {
+    return fs.existsSync(resolved);
+  } catch {
+    return false;
+  }
+}
+
 function mapEbookPublicRow(r: DbEbookRow) {
   return {
     id: r.id,
@@ -2305,6 +2319,7 @@ function mapEbookPublicRow(r: DbEbookRow) {
     sortOrder: Number(r.sort_order) || 1,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
+    fileAvailable: checkEbookFileExists(r.file_name),
   };
 }
 

@@ -230,8 +230,8 @@ export function AdminEbooksManager({
       onNotify('error', 'Please select a valid PDF (.pdf) file.');
       return;
     }
-    if (file.size > 25 * 1024 * 1024) {
-      onNotify('error', 'PDF file must be 25 MB or smaller.');
+    if (file.size > 50 * 1024 * 1024) {
+      onNotify('error', 'PDF file must be 50 MB or smaller.');
       return;
     }
 
@@ -534,6 +534,22 @@ export function AdminEbooksManager({
                     </p>
                   )}
 
+                  {book.fileAvailable === false && (
+                    <div className="rounded-xl border border-[#FECACA] bg-[#FEF2F2] px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#991B1B]">
+                      <div className="flex items-center gap-2 font-semibold">
+                        <Upload className="h-3.5 w-3.5 shrink-0" />
+                        <span>PDF file missing on server — re-upload to enable Read &amp; Download</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openEditModal(book)}
+                        className="rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer transition shrink-0"
+                      >
+                        Re-upload PDF
+                      </button>
+                    </div>
+                  )}
+
                   {/* Audience visibility pill */}
                   <div
                     className={`rounded-xl border px-3 py-2 text-xs ${
@@ -720,8 +736,10 @@ export function AdminEbooksManager({
                       <Upload className="h-6 w-6 text-[#7C3AED]" />
                       <span className="text-xs font-semibold text-[#19122B]">
                         {editingEbook
-                          ? `Current file: ${editingEbook.originalName}`
-                          : 'Click to upload study PDF (max 25 MB)'}
+                          ? editingEbook.fileAvailable === false
+                            ? `PDF missing — upload "${editingEbook.originalName}" again`
+                            : `Current file: ${editingEbook.originalName}`
+                          : 'Click to upload study PDF (max 50 MB)'}
                       </span>
                       <span className="text-[11px] text-[#7C7394]">
                         Stored securely — allowed students can read online and download PDF

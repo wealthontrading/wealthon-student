@@ -79,6 +79,8 @@ import { AdminUpgradeRequestsManager } from './AdminUpgradeRequestsManager';
 import { AdminJournalClaimsManager } from './AdminJournalClaimsManager';
 import { AdminEbooksManager } from './AdminEbooksManager';
 import { AdminChatManager } from './AdminChatManager';
+import { SendStudentEmailModal } from './SendStudentEmailModal';
+import type { StudentEmailContext, StudentEmailTemplate } from '../lib/adminEmail';
 import { PWAInstallButton } from './PWAInstallButton';
 import { PushNotificationButton } from './PushNotificationButton';
 import {
@@ -217,6 +219,9 @@ export function AdminPortal({
   const [journalClaims, setJournalClaims] = useState<JournalClaimItem[]>([]);
   const [ebooks, setEbooks] = useState<EbookItem[]>([]);
   const [ebookViewSummaries, setEbookViewSummaries] = useState<EbookViewSummary[]>([]);
+  const [emailModalContext, setEmailModalContext] = useState<StudentEmailContext | null>(null);
+  // Strictly in-memory map for the current admin tab session (never stored in DB/localStorage)
+  const recentPasswordsRef = useRef<Map<string, string>>(new Map());
 
   const snapshotSeqRef = useRef(0);
   const tabRef = useRef<AdminTab>(tab);
@@ -512,6 +517,42 @@ export function AdminPortal({
     return s.approvalStatus === statusFilter;
   });
 
+  function openStudentEmailModal(
+    student: {
+      id: string;
+      name: string;
+      email: string;
+      mobile?: string;
+      planTier?: PlanTier;
+      assignedCourseIds?: string[];
+    },
+    opts?: {
+      password?: string;
+      initialTemplate?: StudentEmailTemplate;
+      contextLabel?: string;
+      assignedCourseCount?: number;
+    }
+  ) {
+    const emailKey = student.email.trim().toLowerCase();
+    const cachedPassword =
+      opts?.password ||
+      recentPasswordsRef.current.get(student.id) ||
+      recentPasswordsRef.current.get(emailKey) ||
+      '';
+    setEmailModalContext({
+      studentName: student.name,
+      studentEmail: student.email,
+      studentMobile: student.mobile,
+      planTier: student.planTier,
+      password: cachedPassword || undefined,
+      assignedCourseCount:
+        opts?.assignedCourseCount ??
+        (Array.isArray(student.assignedCourseIds) ? student.assignedCourseIds.length : undefined),
+      initialTemplate: opts?.initialTemplate ?? 'activation',
+      contextLabel: opts?.contextLabel,
+    });
+  }
+
   async function updateStudentStatus(
     id: string,
     patch: {
@@ -556,17 +597,50 @@ export function AdminPortal({
     e.preventDefault();
     setCreatingStudent(true);
     try {
+      const createdPassword = addPassword;
+      const fallbackEmail = addEmail.trim().toLowerCase();
+      const fallbackName = addName.trim();
+      const fallbackMobile = addMobile.trim();
+      const fallbackPlan = addPlan;
       const created = await createAdminStudentAccount({
-        name: addName,
-        email: addEmail,
-        mobile: addMobile,
-        password: addPassword,
-        planTier: addPlan,
+        name: fallbackName,
+        email: fallbackEmail,
+        mobile: fallbackMobile,
+        password: createdPassword,
+        planTier: fallbackPlan,
         assignedCourseIds: addCourseIds,
       });
+      const resolvedEmail = (created.email || fallbackEmail).trim().toLowerCase();
+      if (created.id) {
+        recentPasswordsRef.current.set(created.id, createdPassword);
+      }
+      if (resolvedEmail) {
+        recentPasswordsRef.current.set(resolvedEmail, createdPassword);
+      }
       setAddStudentOpen(false);
       await refreshSnapshot();
-      onNotify('success', `Student account created for ${created.name} (${created.email}).`);
+      onNotify(
+        'success',
+        `Student account created for ${created.name || fallbackName} (${resolvedEmail}).`
+      );
+      openStudentEmailModal(
+        {
+          id: created.id || '',
+          name: created.name || fallbackName,
+          email: created.email || fallbackEmail,
+          mobile: created.mobile || fallbackMobile,
+          planTier: created.planTier || fallbackPlan,
+          assignedCourseIds: created.assignedCourseIds?.length
+            ? created.assignedCourseIds
+            : addCourseIds,
+        },
+        {
+          password: createdPassword,
+          assignedCourseCount: addCourseIds.length,
+          initialTemplate: 'activation',
+          contextLabel: 'Account Created — Send Welcome Email',
+        }
+      );
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Could not create student account.');
     } finally {
@@ -631,30 +705,47 @@ export function AdminPortal({
     if (!courseAccessTarget) return;
     setSavingCourseAccess(true);
     try {
-      if (courseAccessTarget.mode === 'approve') {
+      const targetSnapshot = courseAccessTarget;
+      const matchedStudent = allStudents.find((s) => s.id === targetSnapshot.id);
+      if (targetSnapshot.mode === 'approve') {
         await updateStudentStatus(
-          courseAccessTarget.id,
+          targetSnapshot.id,
           { approvalStatus: 'approved', isActive: true, assignedCourseIds: selectedCourseIds },
-          `${courseAccessTarget.name} approved with access to ${selectedCourseIds.length} ${
+          `${targetSnapshot.name} approved with access to ${selectedCourseIds.length} ${
             selectedCourseIds.length === 1 ? 'course' : 'courses'
           }.`
         );
+        setCourseAccessTarget(null);
+        openStudentEmailModal(
+          {
+            id: targetSnapshot.id,
+            name: targetSnapshot.name,
+            email: targetSnapshot.email,
+            mobile: matchedStudent?.mobile,
+            planTier: matchedStudent?.planTier ?? 'basic',
+          },
+          {
+            assignedCourseCount: selectedCourseIds.length,
+            initialTemplate: 'activation',
+            contextLabel: 'Activation Complete — Send Login Email',
+          }
+        );
       } else {
-        await updateAdminStudent(courseAccessTarget.id, {
+        await updateAdminStudent(targetSnapshot.id, {
           assignedCourseIds: selectedCourseIds,
         });
-        if (selectedDetail?.student.id === courseAccessTarget.id) {
-          setSelectedDetail(await getAdminStudentDetail(courseAccessTarget.id));
+        if (selectedDetail?.student.id === targetSnapshot.id) {
+          setSelectedDetail(await getAdminStudentDetail(targetSnapshot.id));
         }
         await refreshSnapshot();
         onNotify(
           'success',
-          `Course access updated for ${courseAccessTarget.name} (${selectedCourseIds.length} ${
+          `Course access updated for ${targetSnapshot.name} (${selectedCourseIds.length} ${
             selectedCourseIds.length === 1 ? 'course' : 'courses'
           }).`
         );
+        setCourseAccessTarget(null);
       }
-      setCourseAccessTarget(null);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Unable to save course access.');
     } finally {
@@ -684,11 +775,20 @@ export function AdminPortal({
     }
     setResetting(true);
     try {
-      const msg = await resetAdminStudentPassword(resetTarget.id, resetPasswordInput);
+      const targetStudent = resetTarget;
+      const newPass = resetPasswordInput;
+      const msg = await resetAdminStudentPassword(targetStudent.id, newPass);
+      recentPasswordsRef.current.set(targetStudent.id, newPass);
+      recentPasswordsRef.current.set(targetStudent.email.trim().toLowerCase(), newPass);
       setResetTarget(null);
       setResetPasswordInput('');
       await refreshSnapshot();
       onNotify('success', msg);
+      openStudentEmailModal(targetStudent, {
+        password: newPass,
+        initialTemplate: 'password-reset',
+        contextLabel: 'Password Updated — Send New Login Email',
+      });
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Password reset failed.');
     } finally {
@@ -1265,6 +1365,20 @@ export function AdminPortal({
                                 <button
                                   type="button"
                                   onClick={() =>
+                                    openStudentEmailModal(s, {
+                                      initialTemplate: 'activation',
+                                      contextLabel: 'Send Email to Student',
+                                    })
+                                  }
+                                  className="p-1.5 text-[#4C1D95] border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg shrink-0"
+                                  title="Send email via help.wealthon@gmail.com"
+                                  aria-label={`Send email to ${s.name}`}
+                                >
+                                  <Mail className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
                                     void updateStudentStatus(
                                       s.id,
                                       { approvalStatus: 'rejected' },
@@ -1565,21 +1679,44 @@ export function AdminPortal({
                                       </button>
                                       <button
                                         type="button"
-                                        onClick={() =>
+                                        onClick={() => {
+                                          const willActivate = !s.isActive;
                                           void updateStudentStatus(
                                             s.id,
-                                            { isActive: !s.isActive },
-                                            s.isActive
-                                              ? `${s.name} deactivated.`
-                                              : `${s.name} reactivated.`
-                                          )
-                                        }
+                                            { isActive: willActivate },
+                                            willActivate
+                                              ? `${s.name} reactivated.`
+                                              : `${s.name} deactivated.`
+                                          ).then(() => {
+                                            if (willActivate) {
+                                              openStudentEmailModal(s, {
+                                                initialTemplate: 'activation',
+                                                contextLabel: 'Account Activated — Send Login Email',
+                                              });
+                                            }
+                                          });
+                                        }}
                                         className="px-2.5 py-1 text-xs font-medium rounded-lg border border-[#E5E0F2] hover:bg-[#F5F2FF] whitespace-nowrap shrink-0"
                                       >
                                         {s.isActive ? 'Deactivate' : 'Activate'}
                                       </button>
                                     </>
                                   )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openStudentEmailModal(s, {
+                                        initialTemplate: 'activation',
+                                        contextLabel: 'Send Login Email',
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg border border-[#DDD6FE] whitespace-nowrap shrink-0"
+                                    title={`Send email to ${s.email} from help.wealthon@gmail.com`}
+                                    aria-label={`Send email to ${s.name}`}
+                                  >
+                                    <Mail className="w-3.5 h-3.5" />
+                                    <span className="hidden xl:inline">Mail</span>
+                                  </button>
                                   <button
                                     type="button"
                                     onClick={() => openEditStudentModal(s)}
@@ -1593,8 +1730,8 @@ export function AdminPortal({
                                     type="button"
                                     onClick={() => setResetTarget(s)}
                                     className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] rounded-lg border border-[#E5E0F2]"
-                                    title="Send password reset email"
-                                    aria-label="Send password reset email"
+                                    title="Set new password & email student"
+                                    aria-label="Set new password & email student"
                                   >
                                     <KeyRound className="w-3.5 h-3.5" />
                                   </button>
@@ -1675,6 +1812,7 @@ export function AdminPortal({
                 <AdminTicketsManager
                   tickets={tickets}
                   onTicketsChange={setTickets}
+                  onSendEmail={(ctx) => setEmailModalContext(ctx)}
                   onNotify={onNotify}
                 />
               )}
@@ -1685,6 +1823,7 @@ export function AdminPortal({
                   requests={upgradeRequests}
                   onRequestsChange={setUpgradeRequests}
                   onStudentUpgraded={() => void refreshSnapshot()}
+                  onSendEmail={(ctx) => setEmailModalContext(ctx)}
                   onNotify={onNotify}
                 />
               )}
@@ -1694,6 +1833,7 @@ export function AdminPortal({
                 <AdminJournalClaimsManager
                   claims={journalClaims}
                   onClaimsChange={setJournalClaims}
+                  onSendEmail={(ctx) => setEmailModalContext(ctx)}
                   onNotify={onNotify}
                 />
               )}
@@ -2010,13 +2150,29 @@ export function AdminPortal({
                                 {formatDateTime(s.lastWatchedAt)}
                               </td>
                               <td className="py-3.5 px-4 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => void openStudentReport(s.id)}
-                                  className="px-3 py-1.5 text-xs font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg whitespace-nowrap shrink-0"
-                                >
-                                  View Report
-                                </button>
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openStudentEmailModal(s, {
+                                        initialTemplate: 'general',
+                                        contextLabel: 'Email Student from Progress',
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#4C1D95] border border-[#DDD6FE] bg-white hover:bg-[#F5F2FF] rounded-lg whitespace-nowrap shrink-0"
+                                    title={`Send email to ${s.email} from help.wealthon@gmail.com`}
+                                  >
+                                    <Mail className="w-3.5 h-3.5" />
+                                    <span>Mail</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void openStudentReport(s.id)}
+                                    className="px-3 py-1.5 text-xs font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg whitespace-nowrap shrink-0"
+                                  >
+                                    View Report
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                           ))}
@@ -2334,6 +2490,29 @@ export function AdminPortal({
                       <span>
                         Courses ({selectedDetail.assignedCourseIds?.length ?? 0}/{courses.length || 0})
                       </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openStudentEmailModal(
+                          {
+                            id: selectedDetail.student.id,
+                            name: selectedDetail.student.name,
+                            email: selectedDetail.student.email,
+                            mobile: selectedDetail.student.mobile,
+                            planTier: selectedDetail.student.planTier,
+                            assignedCourseIds: selectedDetail.assignedCourseIds,
+                          },
+                          {
+                            initialTemplate: 'activation',
+                            contextLabel: 'Send Login Email to Student',
+                          }
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#4C1D95] border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg"
+                    >
+                      <Mail className="w-3.5 h-3.5" />
+                      <span>Send Mail</span>
                     </button>
                     <button
                       type="button"
@@ -2869,6 +3048,12 @@ export function AdminPortal({
         danger
         onConfirm={() => void handleConfirmDeleteNotice()}
         onCancel={() => setDeleteNoticeTarget(null)}
+      />
+
+      <SendStudentEmailModal
+        context={emailModalContext}
+        onClose={() => setEmailModalContext(null)}
+        onNotify={onNotify}
       />
     </div>
   );

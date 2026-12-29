@@ -17,6 +17,7 @@ export interface EbookItem {
   sortOrder: number;
   createdAt: string;
   updatedAt: string;
+  fileAvailable?: boolean;
   // Admin-only audience details
   allowedStudentIds?: string[];
   allowedStudentNames?: string[];

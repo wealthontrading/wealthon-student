@@ -4,6 +4,7 @@ import {
   Clock,
   Crown,
   Loader2,
+  Mail,
   Search,
   ThumbsDown,
   ThumbsUp,
@@ -11,6 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { UpgradeRequestItem, UpgradeRequestStatus } from '../shared/types';
+import type { StudentEmailContext } from '../lib/adminEmail';
 import { formatDateTime } from '../lib/api';
 import { deleteUpgradeRequest, updateUpgradeRequestStatus } from '../lib/serverStore';
 import { ConfirmModal } from './BrandUI';
@@ -19,6 +21,7 @@ interface AdminUpgradeRequestsManagerProps {
   requests: UpgradeRequestItem[];
   onRequestsChange: (requests: UpgradeRequestItem[]) => void;
   onStudentUpgraded: () => void;
+  onSendEmail?: (ctx: StudentEmailContext) => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
@@ -28,6 +31,7 @@ export function AdminUpgradeRequestsManager({
   requests,
   onRequestsChange,
   onStudentUpgraded,
+  onSendEmail,
   onNotify,
 }: AdminUpgradeRequestsManagerProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -85,6 +89,16 @@ export function AdminUpgradeRequestsManager({
           ? `${req.studentName} has been upgraded to Premium.`
           : res.message || `Request status updated to ${status}.`
       );
+      if (upgradeStudent && onSendEmail) {
+        onSendEmail({
+          studentName: req.studentName,
+          studentEmail: req.studentEmail,
+          studentMobile: req.studentMobile,
+          planTier: 'premium',
+          initialTemplate: 'activation',
+          contextLabel: 'Premium Upgrade Complete — Send Email',
+        });
+      }
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Unable to update request.');
     } finally {
@@ -280,6 +294,26 @@ export function AdminUpgradeRequestsManager({
                 )}
 
                 <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  {onSendEmail && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSendEmail({
+                          studentName: req.studentName,
+                          studentEmail: req.studentEmail,
+                          studentMobile: req.studentMobile,
+                          planTier: req.status === 'approved' ? 'premium' : req.currentPlan,
+                          initialTemplate: req.status === 'approved' ? 'activation' : 'general',
+                          contextLabel: 'Send Email to Student',
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#4C1D95] bg-white hover:bg-[#F5F2FF] border border-[#DDD6FE] rounded-lg transition-colors"
+                      title={`Send email to ${req.studentEmail} from help.wealthon@gmail.com`}
+                    >
+                      <Mail className="w-3.5 h-3.5" />
+                      <span>Send Mail</span>
+                    </button>
+                  )}
                   {req.status !== 'pending' && (
                     <button
                       type="button"

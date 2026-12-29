@@ -210,29 +210,35 @@ export function StudentEbookStudyPage({
                         </span>
                         <span className="font-mono">{formatFileSize(book.fileSizeBytes)}</span>
                       </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => onOpenEbook(book)}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] active:scale-[0.99] px-3 py-2.5 text-xs sm:text-sm font-semibold text-white transition cursor-pointer shadow-sm"
-                        >
-                          <BookOpen className="h-4 w-4" />
-                          <span>Read</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={downloadingId === book.id}
-                          onClick={() => void handleDownload(book)}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] disabled:opacity-60 px-3 py-2.5 text-xs sm:text-sm font-semibold text-[#4C1D95] transition cursor-pointer"
-                        >
-                          {downloadingId === book.id ? (
-                            <Loader2 className="h-4 w-4 animate-spin" />
-                          ) : (
-                            <Download className="h-4 w-4" />
-                          )}
-                          <span>{downloadingId === book.id ? 'Saving…' : 'Download'}</span>
-                        </button>
-                      </div>
+                      {book.fileAvailable === false ? (
+                        <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-3 py-2.5 text-center text-xs font-semibold text-[#92400E]">
+                          PDF file is being uploaded — please check back soon.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onOpenEbook(book)}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] active:scale-[0.99] px-3 py-2.5 text-xs sm:text-sm font-semibold text-white transition cursor-pointer shadow-sm"
+                          >
+                            <BookOpen className="h-4 w-4" />
+                            <span>Read</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={downloadingId === book.id}
+                            onClick={() => void handleDownload(book)}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] disabled:opacity-60 px-3 py-2.5 text-xs sm:text-sm font-semibold text-[#4C1D95] transition cursor-pointer"
+                          >
+                            {downloadingId === book.id ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <Download className="h-4 w-4" />
+                            )}
+                            <span>{downloadingId === book.id ? 'Saving…' : 'Download'}</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </article>

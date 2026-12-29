@@ -4,12 +4,14 @@ import {
   Clock,
   LifeBuoy,
   Loader2,
+  Mail,
   MessageSquareReply,
   Search,
   Send,
   Trash2,
 } from 'lucide-react';
 import type { SupportTicketItem, TicketStatus } from '../shared/types';
+import type { StudentEmailContext } from '../lib/adminEmail';
 import { formatDateTime } from '../lib/api';
 import { deleteSupportTicket, replyToSupportTicket } from '../lib/serverStore';
 import { ConfirmModal } from './BrandUI';
@@ -17,12 +19,14 @@ import { ConfirmModal } from './BrandUI';
 interface AdminTicketsManagerProps {
   tickets: SupportTicketItem[];
   onTicketsChange: (tickets: SupportTicketItem[]) => void;
+  onSendEmail?: (ctx: StudentEmailContext) => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
 export function AdminTicketsManager({
   tickets,
   onTicketsChange,
+  onSendEmail,
   onNotify,
 }: AdminTicketsManagerProps) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -239,15 +243,36 @@ export function AdminTicketsManager({
                       {formatDateTime(t.createdAt)}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setDeleteTarget(t)}
-                    className="self-start p-1.5 text-[#5B5273] hover:text-[#B91C1C] border border-[#E5E0F2] rounded-lg"
-                    title="Delete ticket"
-                    aria-label="Delete ticket"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  <div className="flex items-center gap-1.5 self-start shrink-0">
+                    {onSendEmail && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSendEmail({
+                            studentName: t.studentName,
+                            studentEmail: t.studentEmail,
+                            studentMobile: t.studentMobile,
+                            initialTemplate: 'general',
+                            contextLabel: 'Reply via Email (help.wealthon@gmail.com)',
+                          })
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] border border-[#DDD6FE] rounded-lg"
+                        title={`Send email to ${t.studentEmail} from help.wealthon@gmail.com`}
+                      >
+                        <Mail className="w-3.5 h-3.5" />
+                        <span>Mail</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setDeleteTarget(t)}
+                      className="p-1.5 text-[#5B5273] hover:text-[#B91C1C] border border-[#E5E0F2] rounded-lg"
+                      title="Delete ticket"
+                      aria-label="Delete ticket"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
 
                 <div className="rounded-xl bg-[#FAF9FE] border border-[#EFEBF7] p-3.5 text-sm text-[#19122B] leading-relaxed whitespace-pre-line">

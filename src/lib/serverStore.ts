@@ -408,6 +408,7 @@ function normalizeEbook(raw: Record<string, unknown>): EbookItem {
     sortOrder: Number(raw.sortOrder) || 1,
     createdAt: str(raw.createdAt),
     updatedAt: str(raw.updatedAt),
+    fileAvailable: raw.fileAvailable === undefined ? true : Boolean(raw.fileAvailable),
     allowedStudentIds: Array.isArray(raw.allowedStudentIds)
       ? raw.allowedStudentIds.map((id) => String(id))
       : undefined,
@@ -1149,17 +1150,24 @@ export async function downloadEbookPdf(
     }
     throw new ApiError(message, res.status);
   }
-  const blob = await res.blob();
-  const objectUrl = URL.createObjectURL(blob);
+  const rawBlob = await res.blob();
+  const pdfBlob =
+    rawBlob.type === 'application/pdf'
+      ? rawBlob
+      : new Blob([rawBlob], { type: 'application/pdf' });
+  const objectUrl = URL.createObjectURL(pdfBlob);
   const cleanName = (fallbackName || 'ebook.pdf').trim();
   const finalName = cleanName.toLowerCase().endsWith('.pdf') ? cleanName : `${cleanName}.pdf`;
   const anchor = document.createElement('a');
   anchor.href = objectUrl;
   anchor.download = finalName;
+  anchor.rel = 'noopener';
+  anchor.style.display = 'none';
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+  // Keep blob URL alive longer so mobile browsers finish saving large PDFs cleanly
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
 }
 
 export async function loadAdminQuickLinkClicks(): Promise<QuickLinkClickSummary[]> {
