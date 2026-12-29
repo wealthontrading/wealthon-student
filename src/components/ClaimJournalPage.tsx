@@ -1,17 +1,25 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   Crown,
+  ExternalLink,
+  Eye,
+  EyeOff,
   Gift,
-  Loader2,
-  Send,
-  Sparkles,
+  KeyRound,
+  Link2,
+  Lock,
+  User,
 } from 'lucide-react';
 import type { JournalClaimItem, StudentProfile } from '../shared/types';
 import { formatDateTime } from '../lib/api';
-import { loadStudentJournalClaims, submitJournalClaim } from '../lib/serverStore';
+import { loadStudentJournalClaims } from '../lib/serverStore';
 import { BullLoader } from './BrandUI';
+
+const PERMANENT_JOURNAL_URL = 'https://wealthonjournal.in/';
 
 interface ClaimJournalPageProps {
   student: StudentProfile;
@@ -21,55 +29,58 @@ interface ClaimJournalPageProps {
 export function ClaimJournalPage({ student, onNotify }: ClaimJournalPageProps) {
   const [claims, setClaims] = useState<JournalClaimItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [note, setNote] = useState('');
-  const [submitting, setSubmitting] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [copiedField, setCopiedField] = useState<'id' | 'password' | null>(null);
 
-  const loadClaims = useCallback(async (opts?: { silent?: boolean }) => {
-    if (!opts?.silent) setLoading(true);
-    try {
-      const list = await loadStudentJournalClaims();
-      setClaims(list);
-    } catch (err) {
-      if (!opts?.silent) {
-        onNotify('error', err instanceof Error ? err.message : 'Unable to load claim status.');
+  const loadClaims = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!opts?.silent) setLoading(true);
+      try {
+        const list = await loadStudentJournalClaims();
+        setClaims(list);
+      } catch (err) {
+        if (!opts?.silent) {
+          onNotify('error', err instanceof Error ? err.message : 'Unable to load journal access.');
+        }
+      } finally {
+        setLoading(false);
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [onNotify]);
+    },
+    [onNotify]
+  );
 
   useEffect(() => {
     void loadClaims();
   }, [loadClaims]);
 
-  // Refresh claim status periodically so admin confirmation tick reflects live
+  // Poll every 10s so admin approval & saved credentials appear live
   useEffect(() => {
     const id = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void loadClaims({ silent: true });
       }
-    }, 15_000);
+    }, 10_000);
     return () => window.clearInterval(id);
   }, [loadClaims]);
 
-  const hasPendingClaim = claims.some((c) => !c.isConfirmed);
+  const latestClaim = claims[0] ?? null;
+  const credentialsReady = Boolean(
+    latestClaim &&
+      latestClaim.isConfirmed &&
+      latestClaim.journalId.trim() &&
+      latestClaim.journalPassword.trim()
+  );
+  const journalUrl = latestClaim?.journalLink || PERMANENT_JOURNAL_URL;
 
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (hasPendingClaim) {
-      onNotify('info', 'You already have a claim waiting for admin confirmation.');
-      return;
-    }
-    setSubmitting(true);
+  async function handleCopy(field: 'id' | 'password', value: string) {
+    if (!value) return;
     try {
-      const res = await submitJournalClaim(note);
-      setClaims(res.claims);
-      setNote('');
-      onNotify('success', res.message || 'Your 2-month trading journal claim has been submitted.');
-    } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'Unable to submit claim.');
-    } finally {
-      setSubmitting(false);
+      await navigator.clipboard.writeText(value);
+      setCopiedField(field);
+      onNotify('success', field === 'id' ? 'Trading Journal ID copied.' : 'Password copied.');
+      window.setTimeout(() => setCopiedField(null), 1800);
+    } catch {
+      onNotify('info', 'Copy not supported in this browser. Please select and copy manually.');
     }
   }
 
@@ -83,11 +94,11 @@ export function ClaimJournalPage({ student, onNotify }: ClaimJournalPageProps) {
             <span>Premium Plan Exclusive Benefit</span>
           </div>
           <h1 className="text-xl sm:text-3xl font-bold tracking-tight">
-            Claim Trading Journal (2 Months Free)
+            Trading Journal Access (2 Months Free)
           </h1>
           <p className="text-sm sm:text-base text-[#EDE9FE] leading-relaxed">
-            As a Premium member, you get 2 months of complimentary Trading Journal access. Submit
-            the pre-filled form below and our admin team will confirm and activate it for you.
+            Your Trading Journal login ID and Password are issued directly by the Admin team after
+            approval. Once saved, they will appear below and the portal link will unlock.
           </p>
         </div>
         <div className="hidden sm:flex w-16 h-16 rounded-2xl bg-white/15 border border-white/20 items-center justify-center shrink-0">
@@ -95,182 +106,245 @@ export function ClaimJournalPage({ student, onNotify }: ClaimJournalPageProps) {
         </div>
       </section>
 
-      {/* Pre-filled Claim Form */}
-      <section className="bg-white rounded-2xl border border-[#E5E0F2] p-5 sm:p-6 space-y-5">
-        <div>
-          <h2 className="text-base sm:text-lg font-bold text-[#19122B]">
-            Your Claim Details
-          </h2>
-          <p className="text-xs sm:text-sm text-[#5B5273] mt-0.5">
-            Your basic account details are filled in automatically. Verify them and tap Submit.
-          </p>
-        </div>
-
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-semibold text-[#5B5273] mb-1">
-                Full Name
-              </label>
-              <input
-                type="text"
-                readOnly
-                value={student.name}
-                className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E0F2] bg-[#F8F7FC] text-sm font-semibold text-[#19122B]"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-[#5B5273] mb-1">
-                Email ID
-              </label>
-              <input
-                type="email"
-                readOnly
-                value={student.email}
-                className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E0F2] bg-[#F8F7FC] text-sm font-medium text-[#19122B]"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-[#5B5273] mb-1">
-                Mobile Number
-              </label>
-              <input
-                type="text"
-                readOnly
-                value={student.mobile || 'Not provided'}
-                className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E0F2] bg-[#F8F7FC] text-sm font-mono text-[#19122B]"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-[#5B5273] mb-1">
-                Plan &amp; Benefit
-              </label>
-              <input
-                type="text"
-                readOnly
-                value="Premium · 2 Months Free Trading Journal"
-                className="w-full px-3.5 py-2.5 rounded-lg border border-[#DDD6FE] bg-[#F5F2FF] text-sm font-semibold text-[#4C1D95]"
-              />
-            </div>
-          </div>
-
+      {/* Main 3-Column Credentials Panel: ID | PASSWORD | LINK */}
+      <section className="bg-white rounded-2xl border border-[#E5E0F2] overflow-hidden">
+        <div className="px-5 py-4 sm:px-6 border-b border-[#EFEBF7] flex flex-wrap items-center justify-between gap-3 bg-[#FAF9FE]">
           <div>
-            <label
-              htmlFor="journal-claim-note"
-              className="block text-xs font-semibold text-[#5B5273] mb-1"
-            >
-              Optional Note
-            </label>
-            <textarea
-              id="journal-claim-note"
-              rows={3}
-              maxLength={500}
-              disabled={hasPendingClaim || submitting}
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              placeholder="Add any extra note or preferred activation date (optional)…"
-              className="w-full px-3.5 py-2.5 rounded-lg border border-[#DCD5EC] text-sm text-[#19122B] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 focus:border-[#5B21B6] disabled:bg-[#F8F7FC] disabled:text-[#7C7394]"
-            />
-          </div>
-
-          {hasPendingClaim && (
-            <div className="rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-3 flex items-start gap-2.5 text-xs sm:text-sm text-[#92400E]">
-              <Clock className="w-4 h-4 shrink-0 mt-0.5 text-[#D97706]" />
-              <span>
-                Your claim is submitted and currently waiting for admin confirmation. Once the admin
-                ticks and confirms it, your status below will update automatically.
-              </span>
-            </div>
-          )}
-
-          <div className="flex items-center justify-end">
-            <button
-              type="submit"
-              disabled={submitting || hasPendingClaim}
-              className="inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] disabled:opacity-55 text-white text-sm font-semibold transition-colors w-full sm:w-auto"
-            >
-              {submitting ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Send className="w-4 h-4" />
-              )}
-              <span>
-                {hasPendingClaim ? 'Claim Submitted' : 'Submit Claim'}
-              </span>
-            </button>
-          </div>
-        </form>
-      </section>
-
-      {/* Submission History */}
-      <section className="space-y-3">
-        <h2 className="text-base font-bold text-[#19122B]">Your Claim Status</h2>
-
-        {loading ? (
-          <div className="bg-white rounded-2xl border border-[#E5E0F2] p-10 flex items-center justify-center">
-            <BullLoader size="md" label="Loading your claims…" />
-          </div>
-        ) : claims.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-[#E5E0F2] p-10 text-center space-y-2">
-            <Sparkles className="w-7 h-7 text-[#C4B5FD] mx-auto" />
-            <p className="text-sm font-semibold text-[#19122B]">No claim submitted yet</p>
-            <p className="text-xs text-[#7C7394]">
-              Use the form above to claim your complimentary 2-month Trading Journal.
+            <h2 className="text-base sm:text-lg font-bold text-[#19122B]">
+              Trading Journal Login Details
+            </h2>
+            <p className="text-xs text-[#5B5273] mt-0.5">
+              Only the Admin team fills in your ID and Password after approving your account.
             </p>
           </div>
-        ) : (
-          <div className="space-y-3">
-            {claims.map((claim) => (
-              <article
-                key={claim.id}
-                className={`rounded-2xl border p-5 space-y-2.5 ${
-                  claim.isConfirmed
-                    ? 'bg-[#F0FDF4] border-[#BBF7D0]'
-                    : 'bg-white border-[#FDE68A]'
-                }`}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Gift
-                      className={`w-4 h-4 shrink-0 ${
-                        claim.isConfirmed ? 'text-[#15803D]' : 'text-[#D97706]'
-                      }`}
-                    />
-                    <h3 className="text-sm sm:text-base font-bold text-[#19122B]">
-                      {claim.months} Months Free Trading Journal
-                    </h3>
-                  </div>
 
-                  {claim.isConfirmed ? (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#15803D] text-white text-[11px] font-bold">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>Confirmed by Admin</span>
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#FEF3C7] text-[#92400E] border border-[#FCD34D] text-[11px] font-bold">
-                      <Clock className="w-3.5 h-3.5" />
-                      <span>Pending Admin Confirmation</span>
-                    </span>
-                  )}
+          {loading ? null : credentialsReady ? (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#DCFCE7] text-[#15803D] border border-[#86EFAC] text-xs font-bold">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Approved &amp; Active</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FEF3C7] text-[#92400E] border border-[#FCD34D] text-xs font-bold">
+              <Clock className="w-3.5 h-3.5" />
+              <span>Pending Admin Setup</span>
+            </span>
+          )}
+        </div>
+
+        {loading ? (
+          <div className="p-10 flex items-center justify-center">
+            <BullLoader size="md" label="Checking your journal credentials…" />
+          </div>
+        ) : (
+          <div className="p-5 sm:p-6">
+            {/* Desktop 3-column table / Mobile stacked cards */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {/* Column 1: ID */}
+              <div className="rounded-xl border border-[#E5E0F2] bg-[#FAF9FE] p-4 flex flex-col justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#5B5273]">
+                  <User className="w-3.5 h-3.5 text-[#5B21B6]" />
+                  <span>ID</span>
                 </div>
 
-                {claim.note && (
-                  <p className="text-sm text-[#3F3752] leading-relaxed whitespace-pre-line">
-                    {claim.note}
-                  </p>
+                {credentialsReady && latestClaim ? (
+                  <div className="flex items-center justify-between gap-2 bg-white border border-[#DCD5EC] rounded-lg px-3 py-2.5">
+                    <span className="font-mono text-sm font-bold text-[#19122B] break-all select-all">
+                      {latestClaim.journalId}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy('id', latestClaim.journalId)}
+                      className="p-1.5 rounded-md text-[#4C1D95] hover:bg-[#EDE9FE] transition-colors shrink-0"
+                      title="Copy ID"
+                      aria-label="Copy ID"
+                    >
+                      {copiedField === 'id' ? (
+                        <Check className="w-4 h-4 text-[#15803D]" />
+                      ) : (
+                        <Copy className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 bg-white/80 border border-dashed border-[#D8D0EC] rounded-lg px-3 py-2.5">
+                    <span className="font-mono text-base tracking-[0.25em] text-[#9A90B3] select-none">
+                      ••••••••
+                    </span>
+                    <Lock className="w-3.5 h-3.5 text-[#B4ABC9] shrink-0" />
+                  </div>
                 )}
 
-                <p className="text-xs text-[#5B5273]">
-                  Submitted {formatDateTime(claim.createdAt)}
-                  {claim.isConfirmed && claim.confirmedAt
-                    ? ` · Confirmed ${formatDateTime(claim.confirmedAt)}`
-                    : ''}
+                <p className="text-[11px] text-[#7C7394]">
+                  {credentialsReady ? 'Ready to sign in.' : 'Will appear after admin approval.'}
                 </p>
-              </article>
-            ))}
+              </div>
+
+              {/* Column 2: PASSWORD */}
+              <div className="rounded-xl border border-[#E5E0F2] bg-[#FAF9FE] p-4 flex flex-col justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#5B5273]">
+                  <KeyRound className="w-3.5 h-3.5 text-[#5B21B6]" />
+                  <span>Password</span>
+                </div>
+
+                {credentialsReady && latestClaim ? (
+                  <div className="flex items-center justify-between gap-1.5 bg-white border border-[#DCD5EC] rounded-lg px-3 py-2.5">
+                    <span className="font-mono text-sm font-bold text-[#19122B] break-all select-all flex-1 min-w-0">
+                      {showPassword ? latestClaim.journalPassword : '••••••••'}
+                    </span>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((v) => !v)}
+                        className="p-1.5 rounded-md text-[#5B5273] hover:bg-[#EDE9FE] hover:text-[#4C1D95] transition-colors"
+                        title={showPassword ? 'Hide password' : 'Show password'}
+                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy('password', latestClaim.journalPassword)}
+                        className="p-1.5 rounded-md text-[#4C1D95] hover:bg-[#EDE9FE] transition-colors"
+                        title="Copy password"
+                        aria-label="Copy password"
+                      >
+                        {copiedField === 'password' ? (
+                          <Check className="w-4 h-4 text-[#15803D]" />
+                        ) : (
+                          <Copy className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 bg-white/80 border border-dashed border-[#D8D0EC] rounded-lg px-3 py-2.5">
+                    <span className="font-mono text-base tracking-[0.25em] text-[#9A90B3] select-none">
+                      ••••••••
+                    </span>
+                    <Lock className="w-3.5 h-3.5 text-[#B4ABC9] shrink-0" />
+                  </div>
+                )}
+
+                <p className="text-[11px] text-[#7C7394]">
+                  {credentialsReady ? 'Tap eye icon to reveal.' : 'Provided by Admin only.'}
+                </p>
+              </div>
+
+              {/* Column 3: LINK (Permanent URL — clickable ONLY after Admin saves ID & Password) */}
+              <div className="rounded-xl border border-[#E5E0F2] bg-[#FAF9FE] p-4 flex flex-col justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-[#5B5273]">
+                  <Link2 className="w-3.5 h-3.5 text-[#5B21B6]" />
+                  <span>Link</span>
+                </div>
+
+                {credentialsReady ? (
+                  <a
+                    href={journalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="flex items-center justify-between gap-2 bg-[#4C1D95] hover:bg-[#3B0764] text-white rounded-lg px-3 py-2.5 text-xs sm:text-sm font-semibold transition-colors shadow-sm"
+                  >
+                    <span className="truncate">{journalUrl.replace(/^https?:\/\//, '').replace(/\/$/, '')}</span>
+                    <ExternalLink className="w-4 h-4 shrink-0" />
+                  </a>
+                ) : (
+                  <div
+                    aria-disabled="true"
+                    className="flex items-center justify-between gap-2 bg-[#EFEBF7] border border-dashed border-[#CFC6E4] text-[#7C7394] rounded-lg px-3 py-2.5 text-xs sm:text-sm font-medium cursor-not-allowed select-none"
+                  >
+                    <span className="truncate">{journalUrl.replace(/^https?:\/\//, '').replace(/\/$/, '')}</span>
+                    <Lock className="w-4 h-4 shrink-0 text-[#9A90B3]" />
+                  </div>
+                )}
+
+                <p className="text-[11px] text-[#7C7394]">
+                  {credentialsReady
+                    ? 'Link enabled — use the 3 quick login steps below.'
+                    : 'Link unlocks after Admin saves your ID & Password.'}
+                </p>
+              </div>
+            </div>
+
+            {/* 3-Step Quick Login Panel when credentials are unlocked */}
+            {credentialsReady && latestClaim && (
+              <div className="mt-5 rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs sm:text-sm font-bold text-[#14532D]">
+                    3-Step Quick Login
+                  </p>
+                  <p className="text-[11px] text-[#166534]">
+                    Copy your ID &amp; Password below, then open the Trading Journal login page.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy('id', latestClaim.journalId)}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-white border border-[#86EFAC] hover:bg-[#DCFCE7] text-[#14532D] text-xs sm:text-sm font-semibold transition-colors cursor-pointer"
+                  >
+                    {copiedField === 'id' ? (
+                      <Check className="w-4 h-4 text-[#15803D]" />
+                    ) : (
+                      <Copy className="w-4 h-4 text-[#15803D]" />
+                    )}
+                    <span>{copiedField === 'id' ? '1. ID Copied' : '1. Copy ID'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy('password', latestClaim.journalPassword)}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-white border border-[#86EFAC] hover:bg-[#DCFCE7] text-[#14532D] text-xs sm:text-sm font-semibold transition-colors cursor-pointer"
+                  >
+                    {copiedField === 'password' ? (
+                      <Check className="w-4 h-4 text-[#15803D]" />
+                    ) : (
+                      <Copy className="w-4 h-4 text-[#15803D]" />
+                    )}
+                    <span>{copiedField === 'password' ? '2. Password Copied' : '2. Copy Password'}</span>
+                  </button>
+
+                  <a
+                    href={journalUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#15803D] hover:bg-[#166534] text-white text-xs sm:text-sm font-semibold transition-colors shadow-sm"
+                  >
+                    <span>3. Open Journal Login</span>
+                    <ExternalLink className="w-4 h-4 shrink-0" />
+                  </a>
+                </div>
+              </div>
+            )}
+
+            {/* Automatic Account Status Strip (no student registration needed) */}
+            <div className="mt-6 pt-5 border-t border-[#EFEBF7] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="text-xs sm:text-sm text-[#5B5273] space-y-1">
+                <p>
+                  <span className="font-semibold text-[#19122B]">Account:</span> {student.name} ({student.email})
+                </p>
+                {credentialsReady && latestClaim?.confirmedAt ? (
+                  <p className="text-xs text-[#15803D]">
+                    Approved &amp; unlocked {formatDateTime(latestClaim.confirmedAt)}
+                  </p>
+                ) : (
+                  <p className="text-xs text-[#7C7394]">
+                    Your Premium account is listed automatically for Admin setup. No registration is needed — your ID and Password will appear here as soon as Admin saves them.
+                  </p>
+                )}
+              </div>
+
+              {!credentialsReady && (
+                <div className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] text-xs font-semibold shrink-0">
+                  <Clock className="w-4 h-4 text-[#D97706]" />
+                  <span>Waiting for Admin to add ID &amp; Password…</span>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </section>

@@ -19,12 +19,22 @@ import {
   STUDENT_SESSION_TTL_MS,
   verifyPassword,
 } from './src/server/auth.js';
-import { checkpointDatabase, db, EBOOKS_DIR, getAcademySettings, initDatabase, UPLOADS_DIR } from './src/server/db.js';
+import {
+  CHAT_AUDIO_DIR,
+  checkpointDatabase,
+  db,
+  EBOOKS_DIR,
+  getAcademySettings,
+  initDatabase,
+  UPLOADS_DIR,
+} from './src/server/db.js';
 import {
   buildAdminStudentPreviewDashboard,
   buildStudentDashboard,
   canStudentAccessEbook,
+  ensureJournalClaimRowsForAllPremiumStudents,
   exportDatabaseBackup,
+  getAdminChatThreads,
   getAdminCourses,
   getAdminModules,
   getAdminStats,
@@ -36,21 +46,41 @@ import {
   getAllTicketsAdmin,
   getAllUpgradeRequestsAdmin,
   getAllJournalClaimsAdmin,
+  getChatMessageFileRow,
+  getChatMessagesForStudent,
   getEbookFileRow,
+  getEbookViewSummariesAdmin,
   getEbooksForStudent,
   getJournalClaimsForStudent,
   getNoticesForStudent,
+  getQuickLinkClickSummariesAdmin,
   getQuickLinksForStudent,
   getTicketsForStudent,
+  getTotalUnreadChatCountForAdmin,
+  getUnreadChatCountForStudent,
   getUpgradeRequestsForStudent,
   mapStudentProfile,
+  recordEbookView,
   restoreDatabaseBackup,
   setEbookAllowedStudents,
   setStudentCourses,
+  TRADING_JOURNAL_URL,
 } from './src/server/progress.js';
 import { defaultYouTubeThumbnail, isSafeMediaUrl, parseVideoSource } from './src/server/youtube.js';
+import {
+  deletePushSubscription,
+  ensureVapidConfig,
+  getPushSubscriptionCount,
+  getVapidPublicKey,
+  savePushSubscription,
+  sendPushToAllAdmins,
+  sendPushToAllApprovedStudents,
+  sendPushToStudents,
+  sendPushToUser,
+} from './src/server/push.js';
 
 initDatabase();
+ensureVapidConfig();
 
 const app = express();
 const PORT = 3000;
@@ -62,7 +92,12 @@ app.disable('etag');
 app.set('trust proxy', 1);
 const defaultJsonParser = express.json({ limit: '4mb' });
 app.use((req: Request, res: Response, next: NextFunction) => {
-  if (req.path === '/api/admin/restore' || req.path === '/api/admin/ebooks/upload') {
+  if (
+    req.path === '/api/admin/restore' ||
+    req.path === '/api/admin/ebooks/upload' ||
+    req.path === '/api/student/chat/audio' ||
+    /^\/api\/admin\/chat\/threads\/\d+\/audio$/.test(req.path)
+  ) {
     next();
     return;
   }
@@ -871,7 +906,16 @@ app.get('/api/student/journal-claims', requireStudent, (req: AuthenticatedReques
     res.status(403).json({ error: 'This benefit is available for Premium Plan students only.' });
     return;
   }
-  res.json({ claims: getJournalClaimsForStudent(studentId) });
+  const claims = getJournalClaimsForStudent(studentId).map((c) => {
+    const ready = Boolean(c.isConfirmed && c.journalId.trim() && c.journalPassword.trim());
+    return {
+      ...c,
+      journalId: ready ? c.journalId : '',
+      journalPassword: ready ? c.journalPassword : '',
+      journalLink: TRADING_JOURNAL_URL,
+    };
+  });
+  res.json({ claims });
 });
 
 app.post('/api/student/journal-claims', requireStudent, (req: AuthenticatedRequest, res: Response) => {
@@ -1262,6 +1306,9 @@ app.post('/api/admin/students', requireAdmin, (req: AuthenticatedRequest, res: R
   if (assignedCourseIds.length > 0) {
     setStudentCourses(studentId, assignedCourseIds);
   }
+  if (planTier === 'premium') {
+    ensureJournalClaimRowsForAllPremiumStudents();
+  }
   checkpointDatabase();
 
   const detail = getAdminStudentDetail(studentId);
@@ -1323,6 +1370,9 @@ app.put('/api/admin/students/:id', requireAdmin, (req: AuthenticatedRequest, res
   if (Array.isArray(req.body?.assignedCourseIds)) {
     setStudentCourses(id, req.body.assignedCourseIds);
   }
+  if (planTier === 'premium') {
+    ensureJournalClaimRowsForAllPremiumStudents();
+  }
   checkpointDatabase();
   res.json({ student: getAdminStudentDetail(id) });
 });
@@ -1381,6 +1431,7 @@ app.patch('/api/admin/students/:id/status', requireAdmin, (req: AuthenticatedReq
     setStudentCourses(id, courseIds);
   }
 
+  ensureJournalClaimRowsForAllPremiumStudents();
   checkpointDatabase();
   res.json({ student: getAdminStudentDetail(id), courses: getAdminCourses() });
 });
@@ -1575,6 +1626,9 @@ app.patch('/api/admin/upgrade-requests/:id', requireAdmin, (req: AuthenticatedRe
     db.exec('ROLLBACK;');
     throw err;
   }
+  if (upgradeStudent) {
+    ensureJournalClaimRowsForAllPremiumStudents();
+  }
   checkpointDatabase();
 
   res.json({ requests: getAllUpgradeRequestsAdmin(), upgraded: upgradeStudent });
@@ -1607,32 +1661,65 @@ app.patch('/api/admin/journal-claims/:id', requireAdmin, (req: AuthenticatedRequ
     return;
   }
   const existing = db
-    .prepare('SELECT id, is_confirmed FROM journal_claims WHERE id = ?')
-    .get(id) as { id: number; is_confirmed: number } | undefined;
+    .prepare('SELECT id, student_id, is_confirmed, confirmed_at, journal_id, journal_password FROM journal_claims WHERE id = ?')
+    .get(id) as
+    | {
+        id: number;
+        student_id: number;
+        is_confirmed: number;
+        confirmed_at: string | null;
+        journal_id: string;
+        journal_password: string;
+      }
+    | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Journal claim not found.' });
     return;
   }
+
+  const nextJournalId =
+    typeof req.body?.journalId === 'string'
+      ? req.body.journalId.trim().slice(0, 120)
+      : (existing.journal_id || '');
+  const nextJournalPassword =
+    typeof req.body?.journalPassword === 'string'
+      ? req.body.journalPassword.trim().slice(0, 120)
+      : (existing.journal_password || '');
 
   const nextConfirmed =
     typeof req.body?.isConfirmed === 'boolean'
       ? req.body.isConfirmed
       : existing.is_confirmed === 0;
   const now = new Date().toISOString();
+  const nextConfirmedAt = nextConfirmed ? (existing.confirmed_at || now) : null;
 
   db.prepare(
     `UPDATE journal_claims
-     SET is_confirmed = ?, confirmed_at = ?, updated_at = ?
+     SET journal_id = ?, journal_password = ?, is_confirmed = ?, confirmed_at = ?, updated_at = ?
      WHERE id = ?`
-  ).run(nextConfirmed ? 1 : 0, nextConfirmed ? now : null, now, id);
+  ).run(nextJournalId, nextJournalPassword, nextConfirmed ? 1 : 0, nextConfirmedAt, now, id);
   checkpointDatabase();
+
+  let message = 'Trading Journal claim updated.';
+  if (nextConfirmed && nextJournalId && nextJournalPassword) {
+    message = 'Trading Journal ID & Password saved and enabled for the student.';
+    void sendPushToUser('student', existing.student_id, {
+      title: 'Trading Journal Ready!',
+      body: 'Your Trading Journal ID and password are now active. Open Claim Journal to log in.',
+      url: '/',
+      tab: 'claim-journal',
+      tag: `wealthon-journal-${existing.student_id}`,
+    }).catch(() => {});
+  } else if (nextConfirmed) {
+    message = 'Trading Journal claim marked as confirmed.';
+  } else {
+    message = 'Trading Journal claim updated (pending confirmation).';
+  }
 
   res.json({
     claims: getAllJournalClaimsAdmin(),
     isConfirmed: nextConfirmed,
-    message: nextConfirmed
-      ? 'Trading Journal claim marked as confirmed.'
-      : 'Trading Journal claim unmarked (pending confirmation).',
+    message,
   });
 });
 
@@ -1642,10 +1729,29 @@ app.delete('/api/admin/journal-claims/:id', requireAdmin, (req: AuthenticatedReq
     res.status(400).json({ error: 'Invalid claim ID.' });
     return;
   }
-  const result = db.prepare('DELETE FROM journal_claims WHERE id = ?').run(id);
-  if (result.changes === 0) {
+  const existing = db
+    .prepare(
+      `SELECT jc.id, jc.student_id, s.plan_tier, s.approval_status
+       FROM journal_claims jc
+       LEFT JOIN students s ON s.id = jc.student_id
+       WHERE jc.id = ?`
+    )
+    .get(id) as
+    | { id: number; student_id: number; plan_tier?: string; approval_status?: string }
+    | undefined;
+  if (!existing) {
     res.status(404).json({ error: 'Journal claim not found.' });
     return;
+  }
+  if (existing.plan_tier === 'premium' && existing.approval_status === 'approved') {
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE journal_claims
+       SET journal_id = '', journal_password = '', is_confirmed = 0, confirmed_at = NULL, updated_at = ?
+       WHERE id = ?`
+    ).run(now, id);
+  } else {
+    db.prepare('DELETE FROM journal_claims WHERE id = ?').run(id);
   }
   checkpointDatabase();
   res.json({ ok: true, claims: getAllJournalClaimsAdmin() });
@@ -1675,6 +1781,14 @@ app.post('/api/admin/notices', requireAdmin, (req: AuthenticatedRequest, res: Re
     'INSERT INTO notices (title, message, is_important, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
   ).run(title, message, isImportant ? 1 : 0, now, now);
   checkpointDatabase();
+
+  void sendPushToAllApprovedStudents({
+    title: isImportant ? `Important Notice: ${title}` : `New Notice: ${title}`,
+    body: message.slice(0, 140),
+    url: '/',
+    tab: 'notices',
+    tag: 'wealthon-notice',
+  }).catch(() => {});
 
   res.status(201).json({ notices: getAllNoticesAdmin(), message: 'Notice published to all students.' });
 });
@@ -1748,6 +1862,606 @@ app.get('/api/student/quick-links', requireStudent, (_req: AuthenticatedRequest,
   res.json({ links: getQuickLinksForStudent() });
 });
 
+// Quick Link click tracking (returns no analytics to students)
+app.post('/api/student/quick-links/:id/click', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  const linkId = parsePositiveInt(req.params.id);
+  if (!linkId) {
+    res.status(400).json({ error: 'Invalid quick link ID.' });
+    return;
+  }
+  const linkExists = db
+    .prepare('SELECT id FROM quick_links WHERE id = ? AND is_published = 1')
+    .get(linkId) as { id: number } | undefined;
+  if (!linkExists) {
+    res.status(404).json({ error: 'Quick link not found.' });
+    return;
+  }
+  db.prepare(
+    'INSERT INTO quick_link_clicks (quick_link_id, student_id, clicked_at) VALUES (?, ?, ?)'
+  ).run(linkId, studentId, new Date().toISOString());
+  checkpointDatabase();
+  res.json({ ok: true });
+});
+
+// ==========================================
+// PRIVATE 1-TO-1 CHAT (All Plans <-> Admin "Technical Support")
+// ==========================================
+const MAX_CHAT_AUDIO_BYTES = 10 * 1024 * 1024; // 10 MB
+const UUID_AUDIO_REGEX = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.(webm|mp4|ogg|mp3|wav|m4a|aac)$/i;
+
+const AUDIO_MIME_TO_EXT: Record<string, { ext: string; canonicalMime: string }> = {
+  'audio/webm': { ext: 'webm', canonicalMime: 'audio/webm' },
+  'audio/mp4': { ext: 'mp4', canonicalMime: 'audio/mp4' },
+  'audio/x-m4a': { ext: 'm4a', canonicalMime: 'audio/mp4' },
+  'audio/m4a': { ext: 'm4a', canonicalMime: 'audio/mp4' },
+  'audio/ogg': { ext: 'ogg', canonicalMime: 'audio/ogg' },
+  'audio/mpeg': { ext: 'mp3', canonicalMime: 'audio/mpeg' },
+  'audio/mp3': { ext: 'mp3', canonicalMime: 'audio/mpeg' },
+  'audio/wav': { ext: 'wav', canonicalMime: 'audio/wav' },
+  'audio/x-wav': { ext: 'wav', canonicalMime: 'audio/wav' },
+  'audio/aac': { ext: 'aac', canonicalMime: 'audio/aac' },
+};
+
+function resolveSafeChatAudioPath(fileName: string): string | null {
+  const safeBase = path.basename(String(fileName || ''));
+  if (!UUID_AUDIO_REGEX.test(safeBase)) return null;
+  const resolved = path.resolve(CHAT_AUDIO_DIR, safeBase);
+  if (!resolved.startsWith(CHAT_AUDIO_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function safeDeleteChatAudioIfUnused(fileName: string): void {
+  if (!fileName) return;
+  const stillUsed = db
+    .prepare('SELECT COUNT(*) AS count FROM chat_messages WHERE audio_file_name = ?')
+    .get(fileName) as { count: number };
+  if (stillUsed.count > 0) return;
+  const resolved = resolveSafeChatAudioPath(fileName);
+  if (!resolved) return;
+  try {
+    if (fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+  } catch {
+    // Non-fatal cleanup error
+  }
+}
+
+function detectAudioMagic(buffer: Buffer): { ext: string; canonicalMime: string } | null {
+  if (buffer.length < 12) return null;
+  // WebM / Matroska EBML header
+  if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
+    return { ext: 'webm', canonicalMime: 'audio/webm' };
+  }
+  // OggS
+  if (buffer.subarray(0, 4).toString('ascii') === 'OggS') {
+    return { ext: 'ogg', canonicalMime: 'audio/ogg' };
+  }
+  // MP4 / M4A ftyp box at offset 4
+  if (buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
+    return { ext: 'mp4', canonicalMime: 'audio/mp4' };
+  }
+  // WAV RIFF...WAVE
+  if (
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    return { ext: 'wav', canonicalMime: 'audio/wav' };
+  }
+  // MP3 ID3 or MPEG frame sync
+  if (buffer.subarray(0, 3).toString('ascii') === 'ID3') {
+    return { ext: 'mp3', canonicalMime: 'audio/mpeg' };
+  }
+  if (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0) {
+    // ADTS AAC or MP3 sync bits
+    if (buffer[1] === 0xf1 || buffer[1] === 0xf9) {
+      return { ext: 'aac', canonicalMime: 'audio/aac' };
+    }
+    return { ext: 'mp3', canonicalMime: 'audio/mpeg' };
+  }
+  return null;
+}
+
+function saveChatAudioBuffer(
+  buffer: unknown,
+  mimeHeader: string | undefined
+): { fileName: string; mimeType: string } | { error: string } {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    return { error: 'Please record a valid voice message.' };
+  }
+  if (buffer.length > MAX_CHAT_AUDIO_BYTES) {
+    return { error: 'Voice message must be 10 MB or smaller.' };
+  }
+
+  const baseMime = String(mimeHeader || '').split(';')[0].trim().toLowerCase();
+  const magic = detectAudioMagic(buffer);
+  const declared = AUDIO_MIME_TO_EXT[baseMime];
+  if (!magic && !declared) {
+    return { error: 'Unsupported audio format. Please record using your microphone.' };
+  }
+  if (!magic) {
+    return { error: 'Voice message data could not be verified as a valid audio file.' };
+  }
+
+  const chosenExt = declared && declared.ext === magic.ext ? declared.ext : magic.ext;
+  const canonicalMime = magic.canonicalMime;
+  const fileName = `${crypto.randomUUID()}.${chosenExt}`;
+  const target = resolveSafeChatAudioPath(fileName);
+  if (!target) {
+    return { error: 'Unable to save voice message securely.' };
+  }
+  fs.writeFileSync(target, buffer);
+  return { fileName, mimeType: canonicalMime };
+}
+
+function streamChatAudioResponse(req: Request, res: Response, filePath: string, mimeType: string): void {
+  const safeMime = AUDIO_MIME_TO_EXT[mimeType.toLowerCase()]?.canonicalMime || 'audio/webm';
+  const stat = fs.statSync(filePath);
+  res.setHeader('Content-Type', safeMime);
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  const rangeHeader = req.headers.range;
+  if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+    const match = rangeHeader.match(/^bytes=(\d*)-(\d*)$/);
+    if (match) {
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(stat.size - 1, Number(match[2])) : stat.size - 1;
+      if (Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start <= end && end < stat.size) {
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        const stream = fs.createReadStream(filePath, { start, end });
+        stream.on('error', () => {
+          if (!res.headersSent) res.status(404).end();
+          else res.end();
+        });
+        stream.pipe(res);
+        return;
+      }
+    }
+  }
+
+  res.setHeader('Content-Length', String(stat.size));
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(404).json({ error: 'Voice message not found.' });
+    else res.end();
+  });
+  stream.pipe(res);
+}
+
+function getLatestAdminChatMessageIdForStudent(studentId: number): number {
+  const row = db
+    .prepare("SELECT MAX(id) AS max_id FROM chat_messages WHERE student_id = ? AND sender_role = 'admin'")
+    .get(studentId) as { max_id: number | null };
+  return Number(row?.max_id) || 0;
+}
+
+function getLatestStudentChatMessageIdForAdmin(): number {
+  const row = db
+    .prepare("SELECT MAX(id) AS max_id FROM chat_messages WHERE sender_role = 'student'")
+    .get() as { max_id: number | null };
+  return Number(row?.max_id) || 0;
+}
+
+// Student Chat Routes (Basic & Premium — strictly isolated to their own thread with Admin "Technical Support")
+app.get('/api/student/chat', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  if (req.query.markRead === '1') {
+    db.prepare(
+      "UPDATE chat_messages SET is_read_by_student = 1 WHERE student_id = ? AND sender_role = 'admin' AND is_read_by_student = 0"
+    ).run(studentId);
+  }
+  res.json({
+    messages: getChatMessagesForStudent(studentId),
+    unreadCount: getUnreadChatCountForStudent(studentId),
+    latestAdminMessageId: getLatestAdminChatMessageIdForStudent(studentId),
+  });
+});
+
+app.get('/api/student/chat/unread', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  res.json({
+    unreadCount: getUnreadChatCountForStudent(studentId),
+    latestAdminMessageId: getLatestAdminChatMessageIdForStudent(studentId),
+  });
+});
+
+app.post('/api/student/chat/messages', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+  if (body.length < 1 || body.length > 2000) {
+    res.status(400).json({ error: 'Message must be between 1 and 2000 characters.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO chat_messages
+      (student_id, sender_role, message_type, body, audio_file_name, audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at)
+     VALUES (?, 'student', 'text', ?, '', '', 0, 0, 1, ?)`
+  ).run(studentId, body, now);
+  checkpointDatabase();
+
+  const senderRow = db.prepare('SELECT name FROM students WHERE id = ?').get(studentId) as
+    | { name: string }
+    | undefined;
+  void sendPushToAllAdmins({
+    title: senderRow?.name || 'Student Message',
+    body: body.slice(0, 140),
+    url: '/',
+    tab: 'chat',
+    tag: `wealthon-chat-student-${studentId}`,
+  }).catch(() => {});
+
+  res.status(201).json({
+    messages: getChatMessagesForStudent(studentId),
+    unreadCount: getUnreadChatCountForStudent(studentId),
+    latestAdminMessageId: getLatestAdminChatMessageIdForStudent(studentId),
+  });
+});
+
+app.post(
+  '/api/student/chat/audio',
+  requireStudent,
+  express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '10mb' }),
+  (req: AuthenticatedRequest, res: Response) => {
+    const studentId = req.sessionUser!.userId;
+    const saved = saveChatAudioBuffer(req.body, req.headers['content-type']);
+    if ('error' in saved) {
+      res.status(400).json({ error: saved.error });
+      return;
+    }
+    const rawDuration = Number(req.headers['x-audio-duration']);
+    const durationSeconds = Number.isFinite(rawDuration)
+      ? Math.max(0, Math.min(600, Math.round(rawDuration * 10) / 10))
+      : 0;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO chat_messages
+        (student_id, sender_role, message_type, body, audio_file_name, audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at)
+       VALUES (?, 'student', 'voice', '', ?, ?, ?, 0, 1, ?)`
+    ).run(studentId, saved.fileName, saved.mimeType, durationSeconds, now);
+    checkpointDatabase();
+
+    const senderRow = db.prepare('SELECT name FROM students WHERE id = ?').get(studentId) as
+      | { name: string }
+      | undefined;
+    void sendPushToAllAdmins({
+      title: senderRow?.name || 'Student Message',
+      body: 'Sent a voice message',
+      url: '/',
+      tab: 'chat',
+      tag: `wealthon-chat-student-${studentId}`,
+    }).catch(() => {});
+
+    res.status(201).json({
+      messages: getChatMessagesForStudent(studentId),
+      unreadCount: getUnreadChatCountForStudent(studentId),
+      latestAdminMessageId: getLatestAdminChatMessageIdForStudent(studentId),
+    });
+  }
+);
+
+app.post('/api/student/chat/mark-read', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  db.prepare(
+    "UPDATE chat_messages SET is_read_by_student = 1 WHERE student_id = ? AND sender_role = 'admin' AND is_read_by_student = 0"
+  ).run(studentId);
+  res.json({
+    unreadCount: 0,
+    latestAdminMessageId: getLatestAdminChatMessageIdForStudent(studentId),
+  });
+});
+
+app.get('/api/student/chat/audio/:id', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = req.sessionUser!.userId;
+  const messageId = parsePositiveInt(req.params.id);
+  if (!messageId) {
+    res.status(400).json({ error: 'Invalid message ID.' });
+    return;
+  }
+  const row = getChatMessageFileRow(messageId);
+  if (!row || row.message_type !== 'voice' || !row.audio_file_name) {
+    res.status(404).json({ error: 'Voice message not found.' });
+    return;
+  }
+  if (row.student_id !== studentId) {
+    res.status(403).json({ error: 'You do not have permission to access this voice message.' });
+    return;
+  }
+  const resolved = resolveSafeChatAudioPath(row.audio_file_name);
+  if (!resolved || !fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'Voice message audio file is unavailable.' });
+    return;
+  }
+  streamChatAudioResponse(req, res, resolved, row.audio_mime_type || 'audio/webm');
+});
+
+// Admin Chat Routes (Separate per-student threads, Premium always pinned at TOP)
+app.get('/api/admin/chat/threads', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({
+    threads: getAdminChatThreads(),
+    totalUnread: getTotalUnreadChatCountForAdmin(),
+    latestStudentMessageId: getLatestStudentChatMessageIdForAdmin(),
+  });
+});
+
+app.get('/api/admin/chat/threads/:studentId', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = parsePositiveInt(req.params.studentId);
+  if (!studentId) {
+    res.status(400).json({ error: 'Invalid student ID.' });
+    return;
+  }
+  const student = db.prepare('SELECT id FROM students WHERE id = ?').get(studentId) as { id: number } | undefined;
+  if (!student) {
+    res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+  if (req.query.markRead === '1') {
+    db.prepare(
+      "UPDATE chat_messages SET is_read_by_admin = 1 WHERE student_id = ? AND sender_role = 'student' AND is_read_by_admin = 0"
+    ).run(studentId);
+  }
+  res.json({
+    messages: getChatMessagesForStudent(studentId),
+    totalUnread: getTotalUnreadChatCountForAdmin(),
+    latestStudentMessageId: getLatestStudentChatMessageIdForAdmin(),
+  });
+});
+
+app.post('/api/admin/chat/threads/:studentId/messages', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = parsePositiveInt(req.params.studentId);
+  if (!studentId) {
+    res.status(400).json({ error: 'Invalid student ID.' });
+    return;
+  }
+  const student = db.prepare('SELECT id FROM students WHERE id = ?').get(studentId) as { id: number } | undefined;
+  if (!student) {
+    res.status(404).json({ error: 'Student not found.' });
+    return;
+  }
+  const body = typeof req.body?.body === 'string' ? req.body.body.trim() : '';
+  if (body.length < 1 || body.length > 2000) {
+    res.status(400).json({ error: 'Message must be between 1 and 2000 characters.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO chat_messages
+      (student_id, sender_role, message_type, body, audio_file_name, audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at)
+     VALUES (?, 'admin', 'text', ?, '', '', 0, 1, 0, ?)`
+  ).run(studentId, body, now);
+  db.prepare(
+    "UPDATE chat_messages SET is_read_by_admin = 1 WHERE student_id = ? AND sender_role = 'student' AND is_read_by_admin = 0"
+  ).run(studentId);
+  checkpointDatabase();
+
+  void sendPushToUser('student', studentId, {
+    title: 'Technical Support',
+    body: body.slice(0, 140),
+    url: '/',
+    tab: 'chat',
+    tag: 'wealthon-chat-support',
+  }).catch(() => {});
+
+  res.status(201).json({
+    messages: getChatMessagesForStudent(studentId),
+    threads: getAdminChatThreads(),
+    totalUnread: getTotalUnreadChatCountForAdmin(),
+  });
+});
+
+app.post(
+  '/api/admin/chat/threads/:studentId/audio',
+  requireAdmin,
+  express.raw({ type: ['audio/*', 'application/octet-stream'], limit: '10mb' }),
+  (req: AuthenticatedRequest, res: Response) => {
+    const studentId = parsePositiveInt(req.params.studentId);
+    if (!studentId) {
+      res.status(400).json({ error: 'Invalid student ID.' });
+      return;
+    }
+    const student = db.prepare('SELECT id FROM students WHERE id = ?').get(studentId) as { id: number } | undefined;
+    if (!student) {
+      res.status(404).json({ error: 'Student not found.' });
+      return;
+    }
+    const saved = saveChatAudioBuffer(req.body, req.headers['content-type']);
+    if ('error' in saved) {
+      res.status(400).json({ error: saved.error });
+      return;
+    }
+    const rawDuration = Number(req.headers['x-audio-duration']);
+    const durationSeconds = Number.isFinite(rawDuration)
+      ? Math.max(0, Math.min(600, Math.round(rawDuration * 10) / 10))
+      : 0;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO chat_messages
+        (student_id, sender_role, message_type, body, audio_file_name, audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at)
+       VALUES (?, 'admin', 'voice', '', ?, ?, ?, 1, 0, ?)`
+    ).run(studentId, saved.fileName, saved.mimeType, durationSeconds, now);
+    db.prepare(
+      "UPDATE chat_messages SET is_read_by_admin = 1 WHERE student_id = ? AND sender_role = 'student' AND is_read_by_admin = 0"
+    ).run(studentId);
+    checkpointDatabase();
+
+    void sendPushToUser('student', studentId, {
+      title: 'Technical Support',
+      body: 'Sent a voice message',
+      url: '/',
+      tab: 'chat',
+      tag: 'wealthon-chat-support',
+    }).catch(() => {});
+
+    res.status(201).json({
+      messages: getChatMessagesForStudent(studentId),
+      threads: getAdminChatThreads(),
+      totalUnread: getTotalUnreadChatCountForAdmin(),
+    });
+  }
+);
+
+// Web Push Notification Routes (Public key + Student/Admin subscription management)
+app.get('/api/push/public-key', (_req: Request, res: Response) => {
+  res.json({ publicKey: getVapidPublicKey() });
+});
+
+app.get('/api/student/push/status', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const count = getPushSubscriptionCount('student', req.sessionUser!.userId);
+  res.json({ subscribed: count > 0, subscriptionCount: count });
+});
+
+app.post('/api/student/push/subscribe', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const result = savePushSubscription(
+    'student',
+    req.sessionUser!.userId,
+    req.body?.subscription,
+    String(req.headers['user-agent'] || '')
+  );
+  if ('error' in result) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  res.json({ ok: true, subscribed: true });
+});
+
+app.delete('/api/student/push/subscribe', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  deletePushSubscription(
+    'student',
+    req.sessionUser!.userId,
+    typeof req.body?.endpoint === 'string' ? req.body.endpoint : ''
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/student/push/test', requireStudent, async (req: AuthenticatedRequest, res: Response) => {
+  const count = await sendPushToUser('student', req.sessionUser!.userId, {
+    title: 'WealthOn Alerts Active',
+    body: 'You will receive phone alerts even when the portal is closed.',
+    url: '/',
+    tab: 'chat',
+    tag: 'wealthon-test',
+  });
+  res.json({
+    ok: count > 0,
+    sent: count,
+    message:
+      count > 0
+        ? 'Test notification sent to your device!'
+        : 'No active push subscription found on this device. Please tap Enable Alerts first.',
+  });
+});
+
+app.get('/api/admin/push/status', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const count = getPushSubscriptionCount('admin', req.sessionUser!.userId);
+  res.json({ subscribed: count > 0, subscriptionCount: count });
+});
+
+app.post('/api/admin/push/subscribe', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const result = savePushSubscription(
+    'admin',
+    req.sessionUser!.userId,
+    req.body?.subscription,
+    String(req.headers['user-agent'] || '')
+  );
+  if ('error' in result) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  res.json({ ok: true, subscribed: true });
+});
+
+app.delete('/api/admin/push/subscribe', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  deletePushSubscription(
+    'admin',
+    req.sessionUser!.userId,
+    typeof req.body?.endpoint === 'string' ? req.body.endpoint : ''
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/push/test', requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+  const count = await sendPushToUser('admin', req.sessionUser!.userId, {
+    title: 'WealthOn Admin Alerts Active',
+    body: 'You will receive phone alerts whenever a student sends a message.',
+    url: '/',
+    tab: 'chat',
+    tag: 'wealthon-admin-test',
+  });
+  res.json({
+    ok: count > 0,
+    sent: count,
+    message:
+      count > 0
+        ? 'Test notification sent to your device!'
+        : 'No active push subscription found on this device. Please tap Enable Alerts first.',
+  });
+});
+
+app.post('/api/admin/chat/threads/:studentId/mark-read', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const studentId = parsePositiveInt(req.params.studentId);
+  if (!studentId) {
+    res.status(400).json({ error: 'Invalid student ID.' });
+    return;
+  }
+  db.prepare(
+    "UPDATE chat_messages SET is_read_by_admin = 1 WHERE student_id = ? AND sender_role = 'student' AND is_read_by_admin = 0"
+  ).run(studentId);
+  res.json({
+    threads: getAdminChatThreads(),
+    totalUnread: getTotalUnreadChatCountForAdmin(),
+  });
+});
+
+app.delete('/api/admin/chat/messages/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const messageId = parsePositiveInt(req.params.id);
+  if (!messageId) {
+    res.status(400).json({ error: 'Invalid message ID.' });
+    return;
+  }
+  const existing = getChatMessageFileRow(messageId);
+  if (!existing) {
+    res.status(404).json({ error: 'Message not found.' });
+    return;
+  }
+  db.prepare('DELETE FROM chat_messages WHERE id = ?').run(messageId);
+  if (existing.audio_file_name) {
+    safeDeleteChatAudioIfUnused(existing.audio_file_name);
+  }
+  checkpointDatabase();
+  res.json({
+    ok: true,
+    messages: getChatMessagesForStudent(existing.student_id),
+    threads: getAdminChatThreads(),
+    totalUnread: getTotalUnreadChatCountForAdmin(),
+  });
+});
+
+app.get('/api/admin/chat/audio/:id', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const messageId = parsePositiveInt(req.params.id);
+  if (!messageId) {
+    res.status(400).json({ error: 'Invalid message ID.' });
+    return;
+  }
+  const row = getChatMessageFileRow(messageId);
+  if (!row || row.message_type !== 'voice' || !row.audio_file_name) {
+    res.status(404).json({ error: 'Voice message not found.' });
+    return;
+  }
+  const resolved = resolveSafeChatAudioPath(row.audio_file_name);
+  if (!resolved || !fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'Voice message audio file is unavailable.' });
+    return;
+  }
+  streamChatAudioResponse(req, res, resolved, row.audio_mime_type || 'audio/webm');
+});
+
 // ==========================================
 // E-BOOK STUDY (Private PDF Storage & View-Only Streaming)
 // ==========================================
@@ -1778,9 +2492,27 @@ function safeDeleteEbookFileIfUnused(fileName: string): void {
   }
 }
 
-function streamEbookPdfResponse(res: Response, filePath: string): void {
+function sanitizePdfDownloadName(raw: string): string {
+  const base = path.basename(raw || 'ebook.pdf').replace(/["\r\n\\/:*?<>|]+/g, ' ').trim();
+  const safe = base.replace(/\s+/g, ' ').slice(0, 120) || 'ebook.pdf';
+  return safe.toLowerCase().endsWith('.pdf') ? safe : `${safe}.pdf`;
+}
+
+function streamEbookPdfResponse(
+  res: Response,
+  filePath: string,
+  downloadFileName?: string
+): void {
   res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', 'inline');
+  if (downloadFileName) {
+    const safeName = sanitizePdfDownloadName(downloadFileName);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeName.replace(/"/g, '')}"; filename*=UTF-8''${encodeURIComponent(safeName)}`
+    );
+  } else {
+    res.setHeader('Content-Disposition', 'inline');
+  }
   res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
@@ -1802,7 +2534,7 @@ app.get('/api/student/ebooks', requireStudent, (req: AuthenticatedRequest, res: 
   res.json({ ebooks: getEbooksForStudent(req.sessionUser!.userId) });
 });
 
-// Student E-Book PDF stream (enforces per-student visibility on every request)
+// Student E-Book PDF stream & download (enforces per-student visibility & logs view/download for Admin)
 app.get('/api/student/ebooks/:id/file', requireStudent, (req: AuthenticatedRequest, res: Response) => {
   const studentId = req.sessionUser!.userId;
   const ebookId = parsePositiveInt(req.params.id);
@@ -1824,12 +2556,27 @@ app.get('/api/student/ebooks/:id/file', requireStudent, (req: AuthenticatedReque
     res.status(404).json({ error: 'E-book PDF file is currently unavailable.' });
     return;
   }
-  streamEbookPdfResponse(res, resolved);
+  const isDownload = req.query.download === '1';
+  try {
+    recordEbookView(ebookId, studentId, isDownload ? 'download' : 'view');
+  } catch {
+    // Non-fatal analytics write error — still serve the PDF
+  }
+  streamEbookPdfResponse(
+    res,
+    resolved,
+    isDownload ? (row.original_name || `${row.title}.pdf`) : undefined
+  );
 });
 
 // Admin E-Books list
 app.get('/api/admin/ebooks', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
   res.json({ ebooks: getAllEbooksAdmin() });
+});
+
+// Admin-only E-Book view/download analytics
+app.get('/api/admin/ebooks/views', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ summaries: getEbookViewSummariesAdmin() });
 });
 
 // Admin E-Book raw binary PDF upload
@@ -1885,7 +2632,12 @@ app.get('/api/admin/ebooks/:id/file', requireAdmin, (req: AuthenticatedRequest, 
     res.status(404).json({ error: 'E-book PDF file not found on server.' });
     return;
   }
-  streamEbookPdfResponse(res, resolved);
+  const isDownload = req.query.download === '1';
+  streamEbookPdfResponse(
+    res,
+    resolved,
+    isDownload ? (row.original_name || `${row.title}.pdf`) : undefined
+  );
 });
 
 // Admin create E-Book
@@ -1953,6 +2705,26 @@ app.post('/api/admin/ebooks', requireAdmin, (req: AuthenticatedRequest, res: Res
     setEbookAllowedStudents(ebookId, allowedStudentIds);
   }
   checkpointDatabase();
+
+  if (isPublished) {
+    const ebookPayload = {
+      title: `New E-Book: ${title}`,
+      body: `Open E-Book Study to read "${title}" (${category}).`,
+      url: '/',
+      tab: 'ebooks',
+      tag: `wealthon-ebook-${ebookId}`,
+    };
+    if (visibilityMode === 'all') {
+      void sendPushToAllApprovedStudents(ebookPayload).catch(() => {});
+    } else if (allowedStudentIds.length > 0) {
+      const cleanIds = allowedStudentIds
+        .map((v: unknown) => parsePositiveInt(String(v)))
+        .filter((v: number | null): v is number => v !== null);
+      if (cleanIds.length > 0) {
+        void sendPushToStudents(cleanIds, ebookPayload).catch(() => {});
+      }
+    }
+  }
 
   res.status(201).json({
     id: ebookId,
@@ -2092,6 +2864,27 @@ app.patch('/api/admin/ebooks/:id/visibility', requireAdmin, (req: AuthenticatedR
   }
 
   checkpointDatabase();
+
+  if (isPublished) {
+    const ebookPayload = {
+      title: `New E-Book: ${existing.title}`,
+      body: `Open E-Book Study to read "${existing.title}" (${existing.category}).`,
+      url: '/',
+      tab: 'ebooks',
+      tag: `wealthon-ebook-${id}`,
+    };
+    if (visibilityMode === 'all') {
+      void sendPushToAllApprovedStudents(ebookPayload).catch(() => {});
+    } else if (allowedStudentIds.length > 0) {
+      const cleanIds = allowedStudentIds
+        .map((v: unknown) => parsePositiveInt(String(v)))
+        .filter((v: number | null): v is number => v !== null);
+      if (cleanIds.length > 0) {
+        void sendPushToStudents(cleanIds, ebookPayload).catch(() => {});
+      }
+    }
+  }
+
   res.json({
     ebooks: getAllEbooksAdmin(),
     message: isPublished
@@ -2121,9 +2914,13 @@ app.delete('/api/admin/ebooks/:id', requireAdmin, (req: AuthenticatedRequest, re
   res.json({ ebooks: getAllEbooksAdmin(), message: 'E-book deleted permanently.' });
 });
 
-// Quick Links Management (Admin CRUD)
+// Quick Links Management (Admin CRUD & Click Analytics)
 app.get('/api/admin/quick-links', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
   res.json({ links: getAllQuickLinksAdmin() });
+});
+
+app.get('/api/admin/quick-links/clicks', requireAdmin, (_req: AuthenticatedRequest, res: Response) => {
+  res.json({ summaries: getQuickLinkClickSummariesAdmin() });
 });
 
 app.post('/api/admin/quick-links', requireAdmin, (req: AuthenticatedRequest, res: Response) => {

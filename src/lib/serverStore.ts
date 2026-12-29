@@ -2,18 +2,22 @@ import type {
   AcademyInfo,
   ActiveDeviceSession,
   AdminAccountRecord,
+  AdminChatThread,
   AdminCourse,
   AdminLesson,
   AdminModule,
   AdminStats,
   AdminStudentDetail,
   AdminStudentRow,
+  ChatMessageItem,
   EbookItem,
+  EbookViewSummary,
   JournalClaimItem,
   LessonProgressView,
   NoticeItem,
   NoticeSeenEntry,
   PlanTier,
+  QuickLinkClickSummary,
   QuickLinkItem,
   StudentCourseSummary,
   StudentDashboardSummary,
@@ -295,10 +299,92 @@ function normalizeJournalClaim(raw: Record<string, unknown>): JournalClaimItem {
     planTier: raw.planTier === 'premium' ? 'premium' : 'basic',
     months: Number(raw.months) || 2,
     note: str(raw.note),
+    journalId: str(raw.journalId),
+    journalPassword: str(raw.journalPassword),
+    journalLink: str(raw.journalLink) || 'https://wealthonjournal.in/',
     isConfirmed: Boolean(raw.isConfirmed),
     confirmedAt: strOrNull(raw.confirmedAt),
     createdAt: str(raw.createdAt),
     updatedAt: str(raw.updatedAt),
+  };
+}
+
+function normalizeChatMessage(raw: Record<string, unknown>): ChatMessageItem {
+  return {
+    id: str(raw.id),
+    studentId: str(raw.studentId),
+    senderRole: raw.senderRole === 'admin' ? 'admin' : 'student',
+    senderLabel:
+      str(raw.senderLabel) || (raw.senderRole === 'admin' ? 'Technical Support' : 'Student'),
+    messageType: raw.messageType === 'voice' ? 'voice' : 'text',
+    body: str(raw.body),
+    audioDurationSeconds: Number(raw.audioDurationSeconds) || 0,
+    audioMimeType: str(raw.audioMimeType),
+    isReadByAdmin: Boolean(raw.isReadByAdmin),
+    isReadByStudent: Boolean(raw.isReadByStudent),
+    createdAt: str(raw.createdAt),
+  };
+}
+
+function normalizeAdminChatThread(raw: Record<string, unknown>): AdminChatThread {
+  return {
+    studentId: str(raw.studentId),
+    studentName: str(raw.studentName),
+    studentEmail: str(raw.studentEmail),
+    studentMobile: str(raw.studentMobile),
+    planTier: raw.planTier === 'premium' ? 'premium' : 'basic',
+    joinedAt: str(raw.joinedAt),
+    overallProgressPercentage: Number(raw.overallProgressPercentage) || 0,
+    isOnlineNow: Boolean(raw.isOnlineNow),
+    lastMessageType:
+      raw.lastMessageType === 'voice' || raw.lastMessageType === 'text'
+        ? raw.lastMessageType
+        : null,
+    lastMessagePreview: str(raw.lastMessagePreview),
+    lastMessageSenderRole:
+      raw.lastMessageSenderRole === 'admin' || raw.lastMessageSenderRole === 'student'
+        ? raw.lastMessageSenderRole
+        : null,
+    lastMessageAt: strOrNull(raw.lastMessageAt),
+    unreadByAdminCount: Number(raw.unreadByAdminCount) || 0,
+    totalMessages: Number(raw.totalMessages) || 0,
+  };
+}
+
+function normalizeQuickLinkClickSummary(raw: Record<string, unknown>): QuickLinkClickSummary {
+  const clickersRaw = Array.isArray(raw.clickers) ? raw.clickers : [];
+  const recentRaw = Array.isArray(raw.recentClicks) ? raw.recentClicks : [];
+  return {
+    quickLinkId: str(raw.quickLinkId),
+    title: str(raw.title),
+    badge: str(raw.badge),
+    url: str(raw.url),
+    totalClicks: Number(raw.totalClicks) || 0,
+    uniqueStudents: Number(raw.uniqueStudents) || 0,
+    lastClickedAt: strOrNull(raw.lastClickedAt),
+    clickers: clickersRaw.map((entry) => {
+      const c = entry as Record<string, unknown>;
+      return {
+        studentId: str(c.studentId),
+        studentName: str(c.studentName),
+        studentEmail: str(c.studentEmail),
+        studentMobile: str(c.studentMobile),
+        planTier: c.planTier === 'premium' ? 'premium' : 'basic',
+        clickCount: Number(c.clickCount) || 0,
+        lastClickedAt: str(c.lastClickedAt),
+      };
+    }),
+    recentClicks: recentRaw.map((entry) => {
+      const e = entry as Record<string, unknown>;
+      return {
+        id: str(e.id),
+        studentId: str(e.studentId),
+        studentName: str(e.studentName),
+        studentEmail: str(e.studentEmail),
+        planTier: e.planTier === 'premium' ? 'premium' : 'basic',
+        clickedAt: str(e.clickedAt),
+      };
+    }),
   };
 }
 
@@ -322,6 +408,45 @@ function normalizeEbook(raw: Record<string, unknown>): EbookItem {
     allowedStudentNames: Array.isArray(raw.allowedStudentNames)
       ? raw.allowedStudentNames.map((name) => String(name))
       : undefined,
+  };
+}
+
+function normalizeEbookViewSummary(raw: Record<string, unknown>): EbookViewSummary {
+  const viewersRaw = Array.isArray(raw.viewers) ? raw.viewers : [];
+  const eventsRaw = Array.isArray(raw.recentEvents) ? raw.recentEvents : [];
+  return {
+    ebookId: str(raw.ebookId),
+    title: str(raw.title),
+    category: str(raw.category) || 'General',
+    totalViews: Number(raw.totalViews) || 0,
+    totalDownloads: Number(raw.totalDownloads) || 0,
+    uniqueStudents: Number(raw.uniqueStudents) || 0,
+    lastViewedAt: strOrNull(raw.lastViewedAt),
+    viewers: viewersRaw.map((entry) => {
+      const v = entry as Record<string, unknown>;
+      return {
+        studentId: str(v.studentId),
+        studentName: str(v.studentName),
+        studentEmail: str(v.studentEmail),
+        studentMobile: str(v.studentMobile),
+        planTier: v.planTier === 'premium' ? 'premium' : 'basic',
+        viewCount: Number(v.viewCount) || 0,
+        downloadCount: Number(v.downloadCount) || 0,
+        lastViewedAt: str(v.lastViewedAt),
+      };
+    }),
+    recentEvents: eventsRaw.map((entry) => {
+      const ev = entry as Record<string, unknown>;
+      return {
+        id: str(ev.id),
+        studentId: str(ev.studentId),
+        studentName: str(ev.studentName),
+        studentEmail: str(ev.studentEmail),
+        planTier: ev.planTier === 'premium' ? 'premium' : 'basic',
+        action: ev.action === 'download' ? 'download' : 'view',
+        viewedAt: str(ev.viewedAt),
+      };
+    }),
   };
 }
 
@@ -794,6 +919,128 @@ export async function loadStudentEbooks(): Promise<EbookItem[]> {
   return (res.ebooks || []).map(normalizeEbook);
 }
 
+export function recordStudentQuickLinkClick(linkId: string): void {
+  const numericId = Number(linkId);
+  if (!Number.isInteger(numericId) || numericId <= 0) return;
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'WealthOnPortal',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  fetch(`/api/student/quick-links/${numericId}/click`, {
+    method: 'POST',
+    credentials: 'include',
+    keepalive: true,
+    cache: 'no-store',
+    headers,
+  }).catch(() => {
+    // Silent fire-and-forget tracking
+  });
+}
+
+// Student Private 1-to-1 Chat API
+export async function loadStudentChat(markRead = false): Promise<{
+  messages: ChatMessageItem[];
+  unreadCount: number;
+  latestAdminMessageId: number;
+}> {
+  const res = await apiRequest<{
+    messages: Array<Record<string, unknown>>;
+    unreadCount: number;
+    latestAdminMessageId?: number;
+  }>(`/api/student/chat${markRead ? '?markRead=1' : ''}`);
+  return {
+    messages: (res.messages || []).map(normalizeChatMessage),
+    unreadCount: Number(res.unreadCount) || 0,
+    latestAdminMessageId: Number(res.latestAdminMessageId) || 0,
+  };
+}
+
+export async function loadStudentChatUnread(): Promise<{
+  unreadCount: number;
+  latestAdminMessageId: number;
+}> {
+  const res = await apiRequest<{ unreadCount: number; latestAdminMessageId?: number }>(
+    '/api/student/chat/unread'
+  );
+  return {
+    unreadCount: Number(res.unreadCount) || 0,
+    latestAdminMessageId: Number(res.latestAdminMessageId) || 0,
+  };
+}
+
+export async function sendStudentChatText(body: string): Promise<{
+  messages: ChatMessageItem[];
+  unreadCount: number;
+  latestAdminMessageId: number;
+}> {
+  const res = await apiRequest<{
+    messages: Array<Record<string, unknown>>;
+    unreadCount: number;
+    latestAdminMessageId?: number;
+  }>('/api/student/chat/messages', {
+    method: 'POST',
+    json: { body: body.trim() },
+  });
+  return {
+    messages: (res.messages || []).map(normalizeChatMessage),
+    unreadCount: Number(res.unreadCount) || 0,
+    latestAdminMessageId: Number(res.latestAdminMessageId) || 0,
+  };
+}
+
+export async function sendStudentChatVoice(
+  blob: Blob,
+  durationSeconds: number
+): Promise<{
+  messages: ChatMessageItem[];
+  unreadCount: number;
+  latestAdminMessageId: number;
+}> {
+  const token = getAuthToken();
+  const baseMime = (blob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+  const headers: Record<string, string> = {
+    'Content-Type': baseMime,
+    'X-Requested-With': 'WealthOnPortal',
+    'X-Audio-Duration': String(Math.max(0, Math.round(durationSeconds * 10) / 10)),
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const res = await fetch('/api/student/chat/audio', {
+    method: 'POST',
+    credentials: 'include',
+    cache: 'no-store',
+    headers,
+    body: blob,
+  });
+  let data: unknown = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const errObj = data && typeof data === 'object' ? (data as { error?: string }) : {};
+    throw new ApiError(errObj.error || `Voice upload failed (${res.status})`, res.status);
+  }
+  const parsed = data as {
+    messages?: Array<Record<string, unknown>>;
+    unreadCount?: number;
+    latestAdminMessageId?: number;
+  };
+  return {
+    messages: (parsed.messages || []).map(normalizeChatMessage),
+    unreadCount: Number(parsed.unreadCount) || 0,
+    latestAdminMessageId: Number(parsed.latestAdminMessageId) || 0,
+  };
+}
+
+export async function markStudentChatRead(): Promise<void> {
+  await apiRequest('/api/student/chat/mark-read', { method: 'POST' });
+}
+
 // ================================
 // ADMIN API
 // ================================
@@ -806,10 +1053,12 @@ export async function loadAdminPortalSnapshot(): Promise<{
   modules: AdminModule[];
   notices: NoticeItem[];
   quickLinks: QuickLinkItem[];
+  quickLinkClickSummaries: QuickLinkClickSummary[];
   tickets: SupportTicketItem[];
   upgradeRequests: UpgradeRequestItem[];
   journalClaims: JournalClaimItem[];
   ebooks: EbookItem[];
+  ebookViewSummaries: EbookViewSummary[];
 }> {
   const [
     overview,
@@ -818,10 +1067,12 @@ export async function loadAdminPortalSnapshot(): Promise<{
     courseRes,
     noticesRes,
     quickLinksRes,
+    quickLinkClicksRes,
     ticketsRes,
     upgradeRes,
     claimsRes,
     ebooksRes,
+    ebookViewsRes,
   ] = await Promise.all([
     apiRequest<{ stats: AdminStats; academy: AcademyInfo }>('/api/admin/overview'),
     apiRequest<{ students: Array<Record<string, unknown>> }>('/api/admin/students'),
@@ -829,10 +1080,12 @@ export async function loadAdminPortalSnapshot(): Promise<{
     apiRequest<{ modules: Array<Record<string, unknown>> }>('/api/admin/course'),
     apiRequest<{ notices: Array<Record<string, unknown>> }>('/api/admin/notices'),
     apiRequest<{ links: Array<Record<string, unknown>> }>('/api/admin/quick-links'),
+    apiRequest<{ summaries: Array<Record<string, unknown>> }>('/api/admin/quick-links/clicks'),
     apiRequest<{ tickets: Array<Record<string, unknown>> }>('/api/admin/tickets'),
     apiRequest<{ requests: Array<Record<string, unknown>> }>('/api/admin/upgrade-requests'),
     apiRequest<{ claims: Array<Record<string, unknown>> }>('/api/admin/journal-claims'),
     apiRequest<{ ebooks: Array<Record<string, unknown>> }>('/api/admin/ebooks'),
+    apiRequest<{ summaries: Array<Record<string, unknown>> }>('/api/admin/ebooks/views'),
   ]);
 
   return {
@@ -843,10 +1096,213 @@ export async function loadAdminPortalSnapshot(): Promise<{
     modules: (courseRes.modules || []).map(normalizeAdminModule),
     notices: (noticesRes.notices || []).map(normalizeNotice),
     quickLinks: (quickLinksRes.links || []).map(normalizeQuickLink),
+    quickLinkClickSummaries: (quickLinkClicksRes.summaries || []).map(normalizeQuickLinkClickSummary),
     tickets: (ticketsRes.tickets || []).map(normalizeTicket),
     upgradeRequests: (upgradeRes.requests || []).map(normalizeUpgradeRequest),
     journalClaims: (claimsRes.claims || []).map(normalizeJournalClaim),
     ebooks: (ebooksRes.ebooks || []).map(normalizeEbook),
+    ebookViewSummaries: (ebookViewsRes.summaries || []).map(normalizeEbookViewSummary),
+  };
+}
+
+export async function loadAdminEbookViews(): Promise<EbookViewSummary[]> {
+  const res = await apiRequest<{ summaries: Array<Record<string, unknown>> }>(
+    '/api/admin/ebooks/views'
+  );
+  return (res.summaries || []).map(normalizeEbookViewSummary);
+}
+
+export async function downloadEbookPdf(
+  ebookId: string,
+  fallbackName: string,
+  isAdmin = false
+): Promise<void> {
+  const basePath = isAdmin
+    ? `/api/admin/ebooks/${encodeURIComponent(ebookId)}/file?download=1`
+    : `/api/student/ebooks/${encodeURIComponent(ebookId)}/file?download=1`;
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'WealthOnPortal',
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch(basePath, {
+    method: 'GET',
+    credentials: 'include',
+    cache: 'no-store',
+    headers,
+  });
+  if (!res.ok) {
+    let message = 'Unable to download this e-book right now.';
+    try {
+      const errJson = (await res.json()) as { error?: string };
+      if (errJson?.error) message = errJson.error;
+    } catch {
+      // Keep fallback message
+    }
+    throw new ApiError(message, res.status);
+  }
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const cleanName = (fallbackName || 'ebook.pdf').trim();
+  const finalName = cleanName.toLowerCase().endsWith('.pdf') ? cleanName : `${cleanName}.pdf`;
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = finalName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+}
+
+export async function loadAdminQuickLinkClicks(): Promise<QuickLinkClickSummary[]> {
+  const res = await apiRequest<{ summaries: Array<Record<string, unknown>> }>(
+    '/api/admin/quick-links/clicks'
+  );
+  return (res.summaries || []).map(normalizeQuickLinkClickSummary);
+}
+
+// Admin Private 1-to-1 Chat API
+export async function loadAdminChatThreads(): Promise<{
+  threads: AdminChatThread[];
+  totalUnread: number;
+  latestStudentMessageId: number;
+}> {
+  const res = await apiRequest<{
+    threads: Array<Record<string, unknown>>;
+    totalUnread: number;
+    latestStudentMessageId?: number;
+  }>('/api/admin/chat/threads');
+  return {
+    threads: (res.threads || []).map(normalizeAdminChatThread),
+    totalUnread: Number(res.totalUnread) || 0,
+    latestStudentMessageId: Number(res.latestStudentMessageId) || 0,
+  };
+}
+
+export async function loadAdminChatMessages(
+  studentId: string,
+  markRead = false
+): Promise<{
+  messages: ChatMessageItem[];
+  totalUnread: number;
+  latestStudentMessageId: number;
+}> {
+  const res = await apiRequest<{
+    messages: Array<Record<string, unknown>>;
+    totalUnread: number;
+    latestStudentMessageId?: number;
+  }>(`/api/admin/chat/threads/${Number(studentId)}${markRead ? '?markRead=1' : ''}`);
+  return {
+    messages: (res.messages || []).map(normalizeChatMessage),
+    totalUnread: Number(res.totalUnread) || 0,
+    latestStudentMessageId: Number(res.latestStudentMessageId) || 0,
+  };
+}
+
+export async function sendAdminChatText(
+  studentId: string,
+  body: string
+): Promise<{
+  messages: ChatMessageItem[];
+  threads: AdminChatThread[];
+  totalUnread: number;
+}> {
+  const res = await apiRequest<{
+    messages: Array<Record<string, unknown>>;
+    threads: Array<Record<string, unknown>>;
+    totalUnread: number;
+  }>(`/api/admin/chat/threads/${Number(studentId)}/messages`, {
+    method: 'POST',
+    json: { body: body.trim() },
+  });
+  return {
+    messages: (res.messages || []).map(normalizeChatMessage),
+    threads: (res.threads || []).map(normalizeAdminChatThread),
+    totalUnread: Number(res.totalUnread) || 0,
+  };
+}
+
+export async function sendAdminChatVoice(
+  studentId: string,
+  blob: Blob,
+  durationSeconds: number
+): Promise<{
+  messages: ChatMessageItem[];
+  threads: AdminChatThread[];
+  totalUnread: number;
+}> {
+  const token = getAuthToken();
+  const baseMime = (blob.type || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+  const headers: Record<string, string> = {
+    'Content-Type': baseMime,
+    'X-Requested-With': 'WealthOnPortal',
+    'X-Audio-Duration': String(Math.max(0, Math.round(durationSeconds * 10) / 10)),
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const res = await fetch(`/api/admin/chat/threads/${Number(studentId)}/audio`, {
+    method: 'POST',
+    credentials: 'include',
+    cache: 'no-store',
+    headers,
+    body: blob,
+  });
+  let data: unknown = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const errObj = data && typeof data === 'object' ? (data as { error?: string }) : {};
+    throw new ApiError(errObj.error || `Voice upload failed (${res.status})`, res.status);
+  }
+  const parsed = data as {
+    messages?: Array<Record<string, unknown>>;
+    threads?: Array<Record<string, unknown>>;
+    totalUnread?: number;
+  };
+  return {
+    messages: (parsed.messages || []).map(normalizeChatMessage),
+    threads: (parsed.threads || []).map(normalizeAdminChatThread),
+    totalUnread: Number(parsed.totalUnread) || 0,
+  };
+}
+
+export async function markAdminChatRead(studentId: string): Promise<{
+  threads: AdminChatThread[];
+  totalUnread: number;
+}> {
+  const res = await apiRequest<{
+    threads: Array<Record<string, unknown>>;
+    totalUnread: number;
+  }>(`/api/admin/chat/threads/${Number(studentId)}/mark-read`, {
+    method: 'POST',
+  });
+  return {
+    threads: (res.threads || []).map(normalizeAdminChatThread),
+    totalUnread: Number(res.totalUnread) || 0,
+  };
+}
+
+export async function deleteAdminChatMessage(messageId: string): Promise<{
+  messages: ChatMessageItem[];
+  threads: AdminChatThread[];
+  totalUnread: number;
+}> {
+  const res = await apiRequest<{
+    messages: Array<Record<string, unknown>>;
+    threads: Array<Record<string, unknown>>;
+    totalUnread: number;
+  }>(`/api/admin/chat/messages/${Number(messageId)}`, {
+    method: 'DELETE',
+  });
+  return {
+    messages: (res.messages || []).map(normalizeChatMessage),
+    threads: (res.threads || []).map(normalizeAdminChatThread),
+    totalUnread: Number(res.totalUnread) || 0,
   };
 }
 
@@ -1193,21 +1649,32 @@ export async function deleteUpgradeRequest(requestId: string): Promise<UpgradeRe
   return (res.requests || []).map(normalizeUpgradeRequest);
 }
 
-export async function updateJournalClaimConfirmed(
+export async function saveJournalClaimCredentials(
   claimId: string,
-  isConfirmed: boolean
+  payload: {
+    journalId?: string;
+    journalPassword?: string;
+    isConfirmed?: boolean;
+  }
 ): Promise<{ claims: JournalClaimItem[]; message: string }> {
   const res = await apiRequest<{
     claims: Array<Record<string, unknown>>;
     message: string;
   }>(`/api/admin/journal-claims/${Number(claimId)}`, {
     method: 'PATCH',
-    json: { isConfirmed },
+    json: payload,
   });
   return {
     claims: (res.claims || []).map(normalizeJournalClaim),
     message: res.message,
   };
+}
+
+export async function updateJournalClaimConfirmed(
+  claimId: string,
+  isConfirmed: boolean
+): Promise<{ claims: JournalClaimItem[]; message: string }> {
+  return saveJournalClaimCredentials(claimId, { isConfirmed });
 }
 
 export async function deleteJournalClaim(claimId: string): Promise<JournalClaimItem[]> {

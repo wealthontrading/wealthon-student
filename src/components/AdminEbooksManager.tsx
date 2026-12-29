@@ -2,12 +2,16 @@ import React, { useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
+  Clock,
+  Crown,
+  Download,
   Eye,
   FileText,
   Globe,
   Loader2,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -17,10 +21,16 @@ import {
 } from 'lucide-react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { AdminStudentRow, EbookItem, EbookVisibilityMode } from '../shared/types';
-import { formatDate } from '../lib/api';
+import type {
+  AdminStudentRow,
+  EbookItem,
+  EbookViewSummary,
+  EbookVisibilityMode,
+} from '../shared/types';
+import { formatDate, formatDateTime } from '../lib/api';
 import {
   deleteAdminEbook,
+  downloadEbookPdf,
   saveAdminEbook,
   updateAdminEbookVisibility,
   uploadAdminEbookPdf,
@@ -33,6 +43,8 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 interface AdminEbooksManagerProps {
   ebooks: EbookItem[];
   students: AdminStudentRow[];
+  viewSummaries?: EbookViewSummary[];
+  onRefreshViews?: () => void;
   onEbooksChange: (ebooks: EbookItem[]) => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
@@ -70,6 +82,8 @@ interface PendingDraftForm {
 export function AdminEbooksManager({
   ebooks,
   students,
+  viewSummaries = [],
+  onRefreshViews,
   onEbooksChange,
   onNotify,
 }: AdminEbooksManagerProps) {
@@ -101,9 +115,23 @@ export function AdminEbooksManager({
   const [studentSearch, setStudentSearch] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Preview & delete modals
+  // Preview, Who Viewed & delete modals
   const [previewEbook, setPreviewEbook] = useState<EbookItem | null>(null);
+  const [viewModalEbookId, setViewModalEbookId] = useState<string | null>(null);
+  const [viewModalTab, setViewModalTab] = useState<'students' | 'log'>('students');
+  const [viewerSearch, setViewerSearch] = useState('');
   const [deleteTarget, setDeleteTarget] = useState<EbookItem | null>(null);
+
+  const viewsByEbookId = useMemo(() => {
+    const map = new Map<string, EbookViewSummary>();
+    for (const s of viewSummaries) {
+      map.set(s.ebookId, s);
+    }
+    return map;
+  }, [viewSummaries]);
+
+  const activeViewSummary = viewModalEbookId ? viewsByEbookId.get(viewModalEbookId) ?? null : null;
+  const activeViewEbook = viewModalEbookId ? ebooks.find((b) => b.id === viewModalEbookId) ?? null : null;
 
   const existingCategories = useMemo(() => {
     const set = new Set<string>(DEFAULT_CATEGORIES);
@@ -346,17 +374,33 @@ export function AdminEbooksManager({
           <h1 className="text-xl sm:text-2xl font-bold text-[#19122B]">E-Book Study</h1>
           <p className="text-sm text-[#5B5273] mt-1">
             Upload study PDFs by topic. Before publishing, confirm whether all students or only
-            selected students can view the e-book (view-only, no downloads).
+            selected students can read and download the e-book. Track who viewed or downloaded each
+            book below (Admin only).
           </p>
         </div>
-        <button
-          type="button"
-          onClick={openAddModal}
-          className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] px-4 py-2.5 text-sm font-semibold text-white cursor-pointer transition shadow-sm"
-        >
-          <Plus className="h-4 w-4" />
-          <span>Add E-Book</span>
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {onRefreshViews && (
+            <button
+              type="button"
+              onClick={() => {
+                onRefreshViews();
+                onNotify('info', 'E-book viewer stats refreshed.');
+              }}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] px-3 py-2.5 text-xs font-semibold text-[#4C1D95] cursor-pointer transition"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span>Refresh Views</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] px-4 py-2.5 text-sm font-semibold text-white cursor-pointer transition shadow-sm"
+          >
+            <Plus className="h-4 w-4" />
+            <span>Add E-Book</span>
+          </button>
+        </div>
       </div>
 
       {/* Stats */}
@@ -447,6 +491,10 @@ export function AdminEbooksManager({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {filteredEbooks.map((book) => {
             const assignedNames = book.allowedStudentNames || [];
+            const viewStats = viewsByEbookId.get(book.id);
+            const totalViews = viewStats?.totalViews ?? 0;
+            const totalDownloads = viewStats?.totalDownloads ?? 0;
+            const uniqueViewers = viewStats?.uniqueStudents ?? 0;
             return (
               <div
                 key={book.id}
@@ -516,12 +564,44 @@ export function AdminEbooksManager({
                     )}
                   </div>
 
-                  <div className="flex items-center justify-between text-[11px] text-[#7C7394]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7C7394]">
                     <span>
                       {book.pageCount > 0 ? `${book.pageCount} pages · ` : ''}
                       {formatFileSize(book.fileSizeBytes)}
                     </span>
                     <span>Added {formatDate(book.createdAt)}</span>
+                  </div>
+
+                  {/* Admin-only View & Download Tracking Strip */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#FAF9FE] border border-[#E5E0F2] px-3 py-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[#5B5273]">
+                      <span className="inline-flex items-center gap-1 font-semibold text-[#4C1D95]">
+                        <Eye className="h-3.5 w-3.5" />
+                        <span className="font-mono tabular-nums">{totalViews}</span>
+                        <span>{totalViews === 1 ? 'view' : 'views'}</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 font-semibold text-[#047857]">
+                        <Download className="h-3.5 w-3.5" />
+                        <span className="font-mono tabular-nums">{totalDownloads}</span>
+                        <span>{totalDownloads === 1 ? 'download' : 'downloads'}</span>
+                      </span>
+                      <span className="text-[11px] text-[#7C7394]">
+                        {uniqueViewers} {uniqueViewers === 1 ? 'student' : 'students'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setViewModalEbookId(book.id);
+                        setViewModalTab('students');
+                        setViewerSearch('');
+                        onRefreshViews?.();
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-white border border-[#DDD6FE] hover:bg-[#EDE9FE] px-2.5 py-1 text-[11px] font-semibold text-[#4C1D95] cursor-pointer transition"
+                    >
+                      <Users className="h-3 w-3" />
+                      <span>Who Viewed</span>
+                    </button>
                   </div>
                 </div>
 
@@ -644,7 +724,7 @@ export function AdminEbooksManager({
                           : 'Click to upload study PDF (max 25 MB)'}
                       </span>
                       <span className="text-[11px] text-[#7C7394]">
-                        Stored privately — students can read only inside our web portal
+                        Stored securely — allowed students can read online and download PDF
                       </span>
                     </>
                   )}
@@ -936,13 +1016,210 @@ export function AdminEbooksManager({
         </div>
       )}
 
-      {/* Admin Preview in the exact portrait view-only reader */}
+      {/* Admin-only Who Viewed / Downloaded Modal */}
+      {viewModalEbookId && activeViewEbook && (
+        <div
+          className="fixed inset-0 z-[65] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+          onClick={() => setViewModalEbookId(null)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl bg-white border border-[#E5E0F2] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-[#E5E0F2] flex items-start justify-between gap-3 bg-[#FAF9FE]">
+              <div className="min-w-0">
+                <h2 className="text-base font-bold text-[#19122B] truncate">
+                  Who Viewed: {activeViewEbook.title}
+                </h2>
+                <p className="text-xs text-[#5B5273] mt-0.5">
+                  {activeViewSummary?.totalViews ?? 0} total views ·{' '}
+                  {activeViewSummary?.totalDownloads ?? 0} downloads ·{' '}
+                  {activeViewSummary?.uniqueStudents ?? 0} unique students
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setViewModalEbookId(null)}
+                className="p-1.5 rounded-lg text-[#7C7394] hover:bg-[#EDE9FE] cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="px-5 pt-3.5 pb-2 border-b border-[#F0ECF9] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="inline-flex items-center gap-1 p-1 bg-[#F2EFFA] rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setViewModalTab('students')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition cursor-pointer ${
+                    viewModalTab === 'students'
+                      ? 'bg-white text-[#4C1D95] shadow-sm'
+                      : 'text-[#5B5273]'
+                  }`}
+                >
+                  Students ({activeViewSummary?.uniqueStudents ?? 0})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewModalTab('log')}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition cursor-pointer ${
+                    viewModalTab === 'log'
+                      ? 'bg-white text-[#4C1D95] shadow-sm'
+                      : 'text-[#5B5273]'
+                  }`}
+                >
+                  Recent Log ({activeViewSummary?.recentEvents.length ?? 0})
+                </button>
+              </div>
+
+              <div className="relative flex-1 sm:max-w-[230px]">
+                <Search className="h-3.5 w-3.5 text-[#7C7394] absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="search"
+                  value={viewerSearch}
+                  onChange={(e) => setViewerSearch(e.target.value)}
+                  placeholder="Search student..."
+                  className="w-full rounded-xl border border-[#E5E0F2] bg-[#FAF9FC] pl-8 pr-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#7C3AED]/25"
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5">
+              {(() => {
+                const q = viewerSearch.trim().toLowerCase();
+                if (viewModalTab === 'students') {
+                  const list = (activeViewSummary?.viewers ?? []).filter(
+                    (v) =>
+                      !q ||
+                      v.studentName.toLowerCase().includes(q) ||
+                      v.studentEmail.toLowerCase().includes(q) ||
+                      v.studentMobile.toLowerCase().includes(q)
+                  );
+                  if (list.length === 0) {
+                    return (
+                      <div className="py-12 text-center space-y-1.5">
+                        <Eye className="h-7 w-7 text-[#C4B5FD] mx-auto" />
+                        <p className="text-sm font-semibold text-[#19122B]">
+                          No student views yet
+                        </p>
+                        <p className="text-xs text-[#7C7394]">
+                          Student names, view counts, and downloads will appear here automatically.
+                        </p>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="divide-y divide-[#EFEBF7] rounded-xl border border-[#E5E0F2] overflow-hidden">
+                      {list.map((viewer) => (
+                        <div
+                          key={viewer.studentId}
+                          className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-[#FAF9FE]"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-sm font-semibold text-[#19122B]">
+                                {viewer.studentName}
+                              </span>
+                              <span
+                                className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                  viewer.planTier === 'premium'
+                                    ? 'bg-[#FEF3C7] text-[#92400E]'
+                                    : 'bg-[#F3F4F6] text-[#4B5563]'
+                                }`}
+                              >
+                                {viewer.planTier === 'premium' && <Crown className="h-2.5 w-2.5" />}
+                                {viewer.planTier}
+                              </span>
+                            </div>
+                            <p className="text-xs text-[#7C7394] truncate">{viewer.studentEmail}</p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-3 text-xs shrink-0">
+                            <span className="inline-flex items-center gap-1 font-semibold text-[#4C1D95] font-mono tabular-nums">
+                              <Eye className="h-3.5 w-3.5" />
+                              {viewer.viewCount}
+                            </span>
+                            <span className="inline-flex items-center gap-1 font-semibold text-[#047857] font-mono tabular-nums">
+                              <Download className="h-3.5 w-3.5" />
+                              {viewer.downloadCount}
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-[11px] text-[#7C7394]">
+                              <Clock className="h-3 w-3" />
+                              {formatDateTime(viewer.lastViewedAt)}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                }
+
+                const events = (activeViewSummary?.recentEvents ?? []).filter(
+                  (ev) =>
+                    !q ||
+                    ev.studentName.toLowerCase().includes(q) ||
+                    ev.studentEmail.toLowerCase().includes(q)
+                );
+                if (events.length === 0) {
+                  return (
+                    <div className="py-12 text-center text-xs text-[#7C7394]">
+                      No activity recorded yet.
+                    </div>
+                  );
+                }
+                return (
+                  <div className="divide-y divide-[#EFEBF7] rounded-xl border border-[#E5E0F2] overflow-hidden">
+                    {events.map((ev) => (
+                      <div
+                        key={ev.id}
+                        className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-semibold text-[#19122B]">{ev.studentName}</span>
+                          <span className="text-[#7C7394] ml-1.5">{ev.studentEmail}</span>
+                        </div>
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <span
+                            className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase ${
+                              ev.action === 'download'
+                                ? 'bg-[#ECFDF5] text-[#047857]'
+                                : 'bg-[#F3EDFF] text-[#6D28D9]'
+                            }`}
+                          >
+                            {ev.action === 'download' ? 'Downloaded' : 'Viewed'}
+                          </span>
+                          <span className="text-[11px] font-mono text-[#7C7394]">
+                            {formatDateTime(ev.viewedAt)}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Preview in the clean portrait PDF reader */}
       {previewEbook && (
         <EbookPortraitReader
           title={previewEbook.title}
           category={previewEbook.category}
           fileUrl={`/api/admin/ebooks/${encodeURIComponent(previewEbook.id)}/file`}
-          viewerLabel="Admin Preview"
+          onDownload={() =>
+            downloadEbookPdf(
+              previewEbook.id,
+              previewEbook.originalName || `${previewEbook.title}.pdf`,
+              true
+            ).catch((err) => {
+              onNotify('error', err instanceof Error ? err.message : 'Unable to download PDF.');
+            })
+          }
           onClose={() => setPreviewEbook(null)}
         />
       )}

@@ -1124,6 +1124,8 @@ export function getAllUpgradeRequestsAdmin() {
   return rows.map(mapUpgradeRequestRow);
 }
 
+export const TRADING_JOURNAL_URL = 'https://wealthonjournal.in/';
+
 interface DbJournalClaimRow {
   id: number;
   student_id: number;
@@ -1133,6 +1135,8 @@ interface DbJournalClaimRow {
   plan_tier: string;
   months: number;
   note: string;
+  journal_id?: string;
+  journal_password?: string;
   is_confirmed: number;
   confirmed_at: string | null;
   created_at: string;
@@ -1149,6 +1153,9 @@ export function mapJournalClaimRow(r: DbJournalClaimRow) {
     planTier: r.plan_tier === 'basic' ? 'basic' : 'premium',
     months: Number(r.months) || 2,
     note: r.note || '',
+    journalId: r.journal_id || '',
+    journalPassword: r.journal_password || '',
+    journalLink: TRADING_JOURNAL_URL,
     isConfirmed: r.is_confirmed === 1,
     confirmedAt: r.confirmed_at ?? null,
     createdAt: r.created_at,
@@ -1156,26 +1163,74 @@ export function mapJournalClaimRow(r: DbJournalClaimRow) {
   };
 }
 
+export function ensureJournalClaimRowsForAllPremiumStudents(): void {
+  const missingPremium = db
+    .prepare(
+      `SELECT s.id, s.name, s.email, s.mobile, s.created_at
+       FROM students s
+       WHERE s.approval_status = 'approved'
+         AND s.plan_tier = 'premium'
+         AND NOT EXISTS (
+           SELECT 1 FROM journal_claims jc WHERE jc.student_id = s.id
+         )`
+    )
+    .all() as unknown as Array<{
+    id: number;
+    name: string;
+    email: string;
+    mobile: string;
+    created_at: string;
+  }>;
+
+  if (missingPremium.length === 0) return;
+
+  const now = new Date().toISOString();
+  const insertStmt = db.prepare(
+    `INSERT INTO journal_claims
+      (student_id, student_name, student_email, student_mobile, plan_tier, months, note, journal_id, journal_password, is_confirmed, confirmed_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'premium', 2, '', '', '', 0, NULL, ?, ?)`
+  );
+  for (const s of missingPremium) {
+    insertStmt.run(s.id, s.name, s.email, s.mobile || '', s.created_at || now, now);
+  }
+}
+
 export function getJournalClaimsForStudent(studentId: number) {
+  const student = db
+    .prepare('SELECT id, name, email, mobile, plan_tier, approval_status FROM students WHERE id = ?')
+    .get(studentId) as
+    | { id: number; name: string; email: string; mobile: string; plan_tier: string; approval_status: string }
+    | undefined;
+  if (student && student.plan_tier === 'premium' && student.approval_status === 'approved') {
+    ensureJournalClaimRowsForAllPremiumStudents();
+  }
   const rows = db
     .prepare(
       `SELECT id, student_id, student_name, student_email, student_mobile, plan_tier,
-              months, note, is_confirmed, confirmed_at, created_at, updated_at
+              months, note, journal_id, journal_password, is_confirmed, confirmed_at, created_at, updated_at
        FROM journal_claims
        WHERE student_id = ?
-       ORDER BY created_at DESC, id DESC`
+       ORDER BY is_confirmed DESC, updated_at DESC, id DESC`
     )
     .all(studentId) as unknown as DbJournalClaimRow[];
   return rows.map(mapJournalClaimRow);
 }
 
 export function getAllJournalClaimsAdmin() {
+  ensureJournalClaimRowsForAllPremiumStudents();
+  // Keep student contact info synced for existing auto-provisioned rows
   const rows = db
     .prepare(
-      `SELECT id, student_id, student_name, student_email, student_mobile, plan_tier,
-              months, note, is_confirmed, confirmed_at, created_at, updated_at
-       FROM journal_claims
-       ORDER BY is_confirmed ASC, created_at DESC, id DESC`
+      `SELECT jc.id, jc.student_id,
+              COALESCE(s.name, jc.student_name) AS student_name,
+              COALESCE(s.email, jc.student_email) AS student_email,
+              COALESCE(s.mobile, jc.student_mobile) AS student_mobile,
+              COALESCE(s.plan_tier, jc.plan_tier) AS plan_tier,
+              jc.months, jc.note, jc.journal_id, jc.journal_password, jc.is_confirmed, jc.confirmed_at, jc.created_at, jc.updated_at
+       FROM journal_claims jc
+       LEFT JOIN students s ON s.id = jc.student_id
+       ORDER BY (CASE WHEN jc.is_confirmed = 1 AND TRIM(jc.journal_id) <> '' AND TRIM(jc.journal_password) <> '' THEN 1 ELSE 0 END) ASC,
+                jc.created_at DESC, jc.id DESC`
     )
     .all() as unknown as DbJournalClaimRow[];
   return rows.map(mapJournalClaimRow);
@@ -1460,10 +1515,31 @@ export interface DatabaseBackupPayload {
       plan_tier: string;
       months: number;
       note: string;
+      journal_id?: string;
+      journal_password?: string;
       is_confirmed: number;
       confirmed_at: string | null;
       created_at: string;
       updated_at: string;
+    }>;
+    chat_messages?: Array<{
+      id: number;
+      student_id: number;
+      sender_role: string;
+      message_type: string;
+      body: string;
+      audio_file_name: string;
+      audio_mime_type: string;
+      audio_duration_seconds: number;
+      is_read_by_admin: number;
+      is_read_by_student: number;
+      created_at: string;
+    }>;
+    quick_link_clicks?: Array<{
+      id: number;
+      quick_link_id: number;
+      student_id: number;
+      clicked_at: string;
     }>;
     ebooks?: Array<{
       id: number;
@@ -1484,6 +1560,13 @@ export interface DatabaseBackupPayload {
       ebook_id: number;
       student_id: number;
       granted_at: string;
+    }>;
+    ebook_views?: Array<{
+      id: number;
+      ebook_id: number;
+      student_id: number;
+      action: 'view' | 'download';
+      viewed_at: string;
     }>;
   };
 }
@@ -1571,10 +1654,23 @@ export function exportDatabaseBackup(): DatabaseBackupPayload {
       journal_claims: db
         .prepare(
           `SELECT id, student_id, student_name, student_email, student_mobile, plan_tier,
-                  months, note, is_confirmed, confirmed_at, created_at, updated_at
+                  months, note, journal_id, journal_password, is_confirmed, confirmed_at, created_at, updated_at
            FROM journal_claims ORDER BY id ASC`
         )
         .all() as unknown as NonNullable<DatabaseBackupPayload['data']['journal_claims']>,
+      chat_messages: db
+        .prepare(
+          `SELECT id, student_id, sender_role, message_type, body, audio_file_name,
+                  audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at
+           FROM chat_messages ORDER BY id ASC`
+        )
+        .all() as unknown as NonNullable<DatabaseBackupPayload['data']['chat_messages']>,
+      quick_link_clicks: db
+        .prepare(
+          `SELECT id, quick_link_id, student_id, clicked_at
+           FROM quick_link_clicks ORDER BY id ASC`
+        )
+        .all() as unknown as NonNullable<DatabaseBackupPayload['data']['quick_link_clicks']>,
       ebooks: db
         .prepare(
           `SELECT id, title, category, description, file_name, original_name, file_size_bytes,
@@ -1588,6 +1684,12 @@ export function exportDatabaseBackup(): DatabaseBackupPayload {
            FROM ebook_students ORDER BY ebook_id ASC, student_id ASC`
         )
         .all() as unknown as NonNullable<DatabaseBackupPayload['data']['ebook_students']>,
+      ebook_views: db
+        .prepare(
+          `SELECT id, ebook_id, student_id, action, viewed_at
+           FROM ebook_views ORDER BY id ASC`
+        )
+        .all() as unknown as NonNullable<DatabaseBackupPayload['data']['ebook_views']>,
     },
   };
 }
@@ -1991,8 +2093,8 @@ export function restoreDatabaseBackup(payload: unknown): {
       const insClaim = db.prepare(
         `INSERT INTO journal_claims
           (id, student_id, student_name, student_email, student_mobile, plan_tier,
-           months, note, is_confirmed, confirmed_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           months, note, journal_id, journal_password, is_confirmed, confirmed_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       for (const r of data.journal_claims as Array<Record<string, unknown>>) {
         const id = Number(r.id);
@@ -2007,6 +2109,8 @@ export function restoreDatabaseBackup(payload: unknown): {
           r.plan_tier === 'basic' ? 'basic' : 'premium',
           Number.isFinite(Number(r.months)) ? Math.max(1, Math.round(Number(r.months))) : 2,
           typeof r.note === 'string' ? r.note : '',
+          typeof r.journal_id === 'string' ? r.journal_id : '',
+          typeof r.journal_password === 'string' ? r.journal_password : '',
           r.is_confirmed ? 1 : 0,
           typeof r.confirmed_at === 'string' ? r.confirmed_at : null,
           typeof r.created_at === 'string' ? r.created_at : now,
@@ -2015,6 +2119,52 @@ export function restoreDatabaseBackup(payload: unknown): {
       }
     } else {
       db.exec('DELETE FROM journal_claims WHERE student_id NOT IN (SELECT id FROM students);');
+    }
+
+    if (Array.isArray(data.chat_messages)) {
+      db.exec('DELETE FROM chat_messages;');
+      const insChat = db.prepare(
+        `INSERT INTO chat_messages
+          (id, student_id, sender_role, message_type, body, audio_file_name,
+           audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const r of data.chat_messages as Array<Record<string, unknown>>) {
+        const id = Number(r.id);
+        const sid = Number(r.student_id);
+        if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(sid)) continue;
+        insChat.run(
+          id,
+          sid,
+          r.sender_role === 'admin' ? 'admin' : 'student',
+          r.message_type === 'voice' ? 'voice' : 'text',
+          typeof r.body === 'string' ? r.body : '',
+          typeof r.audio_file_name === 'string' ? r.audio_file_name : '',
+          typeof r.audio_mime_type === 'string' ? r.audio_mime_type : '',
+          Number.isFinite(Number(r.audio_duration_seconds)) ? Math.max(0, Number(r.audio_duration_seconds)) : 0,
+          r.is_read_by_admin ? 1 : 0,
+          r.is_read_by_student ? 1 : 0,
+          typeof r.created_at === 'string' ? r.created_at : now
+        );
+      }
+    } else {
+      db.exec('DELETE FROM chat_messages WHERE student_id NOT IN (SELECT id FROM students);');
+    }
+
+    if (Array.isArray(data.quick_link_clicks)) {
+      db.exec('DELETE FROM quick_link_clicks;');
+      const insClick = db.prepare(
+        'INSERT INTO quick_link_clicks (id, quick_link_id, student_id, clicked_at) VALUES (?, ?, ?, ?)'
+      );
+      for (const r of data.quick_link_clicks as Array<Record<string, unknown>>) {
+        const id = Number(r.id);
+        const qlid = Number(r.quick_link_id);
+        const sid = Number(r.student_id);
+        if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(qlid) || !Number.isInteger(sid)) continue;
+        insClick.run(id, qlid, sid, typeof r.clicked_at === 'string' ? r.clicked_at : now);
+      }
+    } else {
+      db.exec('DELETE FROM quick_link_clicks WHERE student_id NOT IN (SELECT id FROM students) OR quick_link_id NOT IN (SELECT id FROM quick_links);');
     }
 
     if (Array.isArray(data.ebooks)) {
@@ -2066,6 +2216,30 @@ export function restoreDatabaseBackup(payload: unknown): {
       }
     } else {
       db.exec('DELETE FROM ebook_students WHERE student_id NOT IN (SELECT id FROM students);');
+    }
+
+    if (Array.isArray(data.ebook_views)) {
+      db.exec('DELETE FROM ebook_views;');
+      const insEv = db.prepare(
+        'INSERT INTO ebook_views (id, ebook_id, student_id, action, viewed_at) VALUES (?, ?, ?, ?, ?)'
+      );
+      for (const r of data.ebook_views as Array<Record<string, unknown>>) {
+        const id = Number(r.id);
+        const eid = Number(r.ebook_id);
+        const sid = Number(r.student_id);
+        if (!Number.isInteger(eid) || !Number.isInteger(sid)) continue;
+        const action = r.action === 'download' ? 'download' : 'view';
+        if (Number.isInteger(id) && id > 0) {
+          insEv.run(id, eid, sid, action, typeof r.viewed_at === 'string' ? r.viewed_at : now);
+        } else {
+          db.prepare(
+            'INSERT INTO ebook_views (ebook_id, student_id, action, viewed_at) VALUES (?, ?, ?, ?)'
+          ).run(eid, sid, action, typeof r.viewed_at === 'string' ? r.viewed_at : now);
+        }
+      }
+      db.exec('DELETE FROM ebook_views WHERE student_id NOT IN (SELECT id FROM students) OR ebook_id NOT IN (SELECT id FROM ebooks);');
+    } else {
+      db.exec('DELETE FROM ebook_views WHERE student_id NOT IN (SELECT id FROM students) OR ebook_id NOT IN (SELECT id FROM ebooks);');
     }
 
     if (!Array.isArray(data.support_tickets)) {
@@ -2233,4 +2407,483 @@ export function setEbookAllowedStudents(ebookId: number, rawStudentIds: unknown[
   for (const s of existingStudents) {
     insertStmt.run(ebookId, s.id, now);
   }
+}
+
+export function recordEbookView(
+  ebookId: number,
+  studentId: number,
+  action: 'view' | 'download'
+): void {
+  const now = new Date().toISOString();
+  // Deduplicate rapid double-fetches for 'view' within 10 seconds
+  if (action === 'view') {
+    const recent = db
+      .prepare(
+        `SELECT viewed_at FROM ebook_views
+         WHERE ebook_id = ? AND student_id = ? AND action = 'view'
+         ORDER BY id DESC LIMIT 1`
+      )
+      .get(ebookId, studentId) as { viewed_at: string } | undefined;
+    if (recent && recent.viewed_at) {
+      const diffMs = Date.now() - Date.parse(recent.viewed_at);
+      if (Number.isFinite(diffMs) && diffMs >= 0 && diffMs < 10_000) {
+        return;
+      }
+    }
+  }
+  db.prepare(
+    'INSERT INTO ebook_views (ebook_id, student_id, action, viewed_at) VALUES (?, ?, ?, ?)'
+  ).run(ebookId, studentId, action, now);
+}
+
+export function getEbookViewSummariesAdmin() {
+  const ebooks = db
+    .prepare('SELECT id, title, category FROM ebooks ORDER BY sort_order ASC, id DESC')
+    .all() as unknown as Array<{ id: number; title: string; category: string }>;
+
+  const rows = db
+    .prepare(
+      `SELECT ev.id, ev.ebook_id, ev.student_id, ev.action, ev.viewed_at,
+              s.name AS student_name, s.email AS student_email, s.mobile AS student_mobile, s.plan_tier
+       FROM ebook_views ev
+       INNER JOIN students s ON s.id = ev.student_id
+       ORDER BY ev.viewed_at DESC, ev.id DESC`
+    )
+    .all() as unknown as Array<{
+    id: number;
+    ebook_id: number;
+    student_id: number;
+    action: 'view' | 'download';
+    viewed_at: string;
+    student_name: string;
+    student_email: string;
+    student_mobile: string;
+    plan_tier: 'basic' | 'premium';
+  }>;
+
+  const grouped = new Map<
+    number,
+    {
+      totalViews: number;
+      totalDownloads: number;
+      lastViewedAt: string | null;
+      byStudent: Map<
+        number,
+        {
+          studentId: string;
+          studentName: string;
+          studentEmail: string;
+          studentMobile: string;
+          planTier: 'basic' | 'premium';
+          viewCount: number;
+          downloadCount: number;
+          lastViewedAt: string;
+        }
+      >;
+      recentEvents: Array<{
+        id: string;
+        studentId: string;
+        studentName: string;
+        studentEmail: string;
+        planTier: 'basic' | 'premium';
+        action: 'view' | 'download';
+        viewedAt: string;
+      }>;
+    }
+  >();
+
+  for (const r of rows) {
+    let bucket = grouped.get(r.ebook_id);
+    if (!bucket) {
+      bucket = {
+        totalViews: 0,
+        totalDownloads: 0,
+        lastViewedAt: null,
+        byStudent: new Map(),
+        recentEvents: [],
+      };
+      grouped.set(r.ebook_id, bucket);
+    }
+    if (r.action === 'download') {
+      bucket.totalDownloads += 1;
+    } else {
+      bucket.totalViews += 1;
+    }
+    if (!bucket.lastViewedAt) bucket.lastViewedAt = r.viewed_at;
+
+    let studentAgg = bucket.byStudent.get(r.student_id);
+    if (!studentAgg) {
+      studentAgg = {
+        studentId: String(r.student_id),
+        studentName: r.student_name,
+        studentEmail: r.student_email,
+        studentMobile: r.student_mobile || '',
+        planTier: r.plan_tier === 'premium' ? 'premium' : 'basic',
+        viewCount: 0,
+        downloadCount: 0,
+        lastViewedAt: r.viewed_at,
+      };
+      bucket.byStudent.set(r.student_id, studentAgg);
+    }
+    if (r.action === 'download') {
+      studentAgg.downloadCount += 1;
+    } else {
+      studentAgg.viewCount += 1;
+    }
+    if (r.viewed_at > studentAgg.lastViewedAt) {
+      studentAgg.lastViewedAt = r.viewed_at;
+    }
+
+    if (bucket.recentEvents.length < 150) {
+      bucket.recentEvents.push({
+        id: String(r.id),
+        studentId: String(r.student_id),
+        studentName: r.student_name,
+        studentEmail: r.student_email,
+        planTier: r.plan_tier === 'premium' ? 'premium' : 'basic',
+        action: r.action === 'download' ? 'download' : 'view',
+        viewedAt: r.viewed_at,
+      });
+    }
+  }
+
+  return ebooks.map((book) => {
+    const b = grouped.get(book.id);
+    const viewers = b
+      ? Array.from(b.byStudent.values()).sort((a, c) =>
+          c.lastViewedAt.localeCompare(a.lastViewedAt)
+        )
+      : [];
+    return {
+      ebookId: String(book.id),
+      title: book.title,
+      category: book.category || 'General',
+      totalViews: b?.totalViews ?? 0,
+      totalDownloads: b?.totalDownloads ?? 0,
+      uniqueStudents: viewers.length,
+      lastViewedAt: b?.lastViewedAt ?? null,
+      viewers,
+      recentEvents: b?.recentEvents ?? [],
+    };
+  });
+}
+
+// ==========================================
+// PRIVATE 1-TO-1 CHAT HELPERS (Student <-> Admin "Technical Support")
+// ==========================================
+
+export interface DbChatMessageRow {
+  id: number;
+  student_id: number;
+  sender_role: 'student' | 'admin';
+  message_type: 'text' | 'voice';
+  body: string;
+  audio_file_name: string;
+  audio_mime_type: string;
+  audio_duration_seconds: number;
+  is_read_by_admin: number;
+  is_read_by_student: number;
+  created_at: string;
+}
+
+export function mapChatMessageRow(r: DbChatMessageRow, studentDisplayName?: string) {
+  return {
+    id: r.id,
+    studentId: r.student_id,
+    senderRole: r.sender_role === 'admin' ? 'admin' : 'student',
+    senderLabel: r.sender_role === 'admin' ? 'Technical Support' : (studentDisplayName || 'Student'),
+    messageType: r.message_type === 'voice' ? 'voice' : 'text',
+    body: r.body || '',
+    audioDurationSeconds: Number(r.audio_duration_seconds) || 0,
+    audioMimeType: r.audio_mime_type || '',
+    isReadByAdmin: r.is_read_by_admin === 1,
+    isReadByStudent: r.is_read_by_student === 1,
+    createdAt: r.created_at,
+  };
+}
+
+export function getChatMessagesForStudent(studentId: number) {
+  const student = db
+    .prepare('SELECT name FROM students WHERE id = ?')
+    .get(studentId) as { name: string } | undefined;
+  const rows = db
+    .prepare(
+      `SELECT id, student_id, sender_role, message_type, body, audio_file_name,
+              audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at
+       FROM chat_messages
+       WHERE student_id = ?
+       ORDER BY created_at ASC, id ASC`
+    )
+    .all(studentId) as unknown as DbChatMessageRow[];
+  return rows.map((r) => mapChatMessageRow(r, student?.name));
+}
+
+export function getChatMessageFileRow(messageId: number): DbChatMessageRow | undefined {
+  return db
+    .prepare(
+      `SELECT id, student_id, sender_role, message_type, body, audio_file_name,
+              audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at
+       FROM chat_messages
+       WHERE id = ?`
+    )
+    .get(messageId) as DbChatMessageRow | undefined;
+}
+
+export function getUnreadChatCountForStudent(studentId: number): number {
+  const row = db
+    .prepare(
+      "SELECT COUNT(*) AS count FROM chat_messages WHERE student_id = ? AND sender_role = 'admin' AND is_read_by_student = 0"
+    )
+    .get(studentId) as { count: number };
+  return Number(row?.count) || 0;
+}
+
+export function getTotalUnreadChatCountForAdmin(): number {
+  const row = db
+    .prepare(
+      "SELECT COUNT(*) AS count FROM chat_messages WHERE sender_role = 'student' AND is_read_by_admin = 0"
+    )
+    .get() as { count: number };
+  return Number(row?.count) || 0;
+}
+
+export function getAdminChatThreads() {
+  const studentsList = getAdminStudentsList('', 'approved');
+  const onlineByStudent = new Map<number, { progress: number; isOnline: boolean }>();
+  for (const s of studentsList) {
+    onlineByStudent.set(Number(s.id), {
+      progress: Number(s.overallProgressPercentage) || 0,
+      isOnline: Boolean(s.isOnlineNow),
+    });
+  }
+
+  const allApprovedStudents = db
+    .prepare(
+      `SELECT id, name, email, mobile, plan_tier, created_at
+       FROM students
+       WHERE approval_status = 'approved'
+       ORDER BY CASE WHEN plan_tier = 'premium' THEN 0 ELSE 1 END ASC, name ASC`
+    )
+    .all() as unknown as Array<{
+    id: number;
+    name: string;
+    email: string;
+    mobile: string;
+    plan_tier: 'basic' | 'premium';
+    created_at: string;
+  }>;
+
+  const statsRows = db
+    .prepare(
+      `SELECT student_id,
+              COUNT(*) AS total_messages,
+              SUM(CASE WHEN sender_role = 'student' AND is_read_by_admin = 0 THEN 1 ELSE 0 END) AS unread_count,
+              MAX(id) AS last_msg_id
+       FROM chat_messages
+       GROUP BY student_id`
+    )
+    .all() as unknown as Array<{
+    student_id: number;
+    total_messages: number;
+    unread_count: number;
+    last_msg_id: number;
+  }>;
+
+  const statsMap = new Map<number, { total: number; unread: number; lastId: number }>();
+  const lastIds: number[] = [];
+  for (const r of statsRows) {
+    statsMap.set(r.student_id, {
+      total: Number(r.total_messages) || 0,
+      unread: Number(r.unread_count) || 0,
+      lastId: Number(r.last_msg_id) || 0,
+    });
+    if (r.last_msg_id) lastIds.push(Number(r.last_msg_id));
+  }
+
+  const lastMsgMap = new Map<number, DbChatMessageRow>();
+  if (lastIds.length > 0) {
+    const lastRows = db
+      .prepare(
+        `SELECT id, student_id, sender_role, message_type, body, audio_file_name,
+                audio_mime_type, audio_duration_seconds, is_read_by_admin, is_read_by_student, created_at
+         FROM chat_messages
+         WHERE id IN (${lastIds.map(() => '?').join(',')})`
+      )
+      .all(...lastIds) as unknown as DbChatMessageRow[];
+    for (const lm of lastRows) {
+      lastMsgMap.set(lm.student_id, lm);
+    }
+  }
+
+  const threads = allApprovedStudents.map((s) => {
+    const st = statsMap.get(s.id);
+    const lm = lastMsgMap.get(s.id);
+    const meta = onlineByStudent.get(s.id);
+    let preview = '';
+    if (lm) {
+      preview =
+        lm.message_type === 'voice'
+          ? 'Voice message'
+          : (lm.body || '').slice(0, 120);
+    }
+    return {
+      studentId: s.id,
+      studentName: s.name,
+      studentEmail: s.email,
+      studentMobile: s.mobile || '',
+      planTier: s.plan_tier === 'premium' ? 'premium' : 'basic',
+      joinedAt: s.created_at,
+      overallProgressPercentage: meta?.progress ?? 0,
+      isOnlineNow: meta?.isOnline ?? false,
+      lastMessageType: lm ? lm.message_type : null,
+      lastMessagePreview: preview,
+      lastMessageSenderRole: lm ? lm.sender_role : null,
+      lastMessageAt: lm ? lm.created_at : null,
+      unreadByAdminCount: st?.unread ?? 0,
+      totalMessages: st?.total ?? 0,
+    };
+  });
+
+  // Always keep Premium Plan students at the TOP, then unread first, then most recent message, then name
+  threads.sort((a, b) => {
+    if (a.planTier !== b.planTier) {
+      return a.planTier === 'premium' ? -1 : 1;
+    }
+    if ((a.unreadByAdminCount > 0) !== (b.unreadByAdminCount > 0)) {
+      return a.unreadByAdminCount > 0 ? -1 : 1;
+    }
+    if (a.lastMessageAt && b.lastMessageAt) {
+      return b.lastMessageAt.localeCompare(a.lastMessageAt);
+    }
+    if (a.lastMessageAt) return -1;
+    if (b.lastMessageAt) return 1;
+    return a.studentName.localeCompare(b.studentName);
+  });
+
+  return threads;
+}
+
+// ==========================================
+// QUICK LINK CLICK ANALYTICS (Admin-Only)
+// ==========================================
+
+export function getQuickLinkClickSummariesAdmin() {
+  const links = db
+    .prepare(
+      `SELECT id, title, badge, url, sort_order
+       FROM quick_links
+       ORDER BY sort_order ASC, id ASC`
+    )
+    .all() as unknown as Array<{
+    id: number;
+    title: string;
+    badge: string;
+    url: string;
+    sort_order: number;
+  }>;
+
+  const groupedRows = db
+    .prepare(
+      `SELECT c.quick_link_id,
+              s.id AS student_id,
+              s.name AS student_name,
+              s.email AS student_email,
+              s.mobile AS student_mobile,
+              s.plan_tier AS plan_tier,
+              COUNT(*) AS click_count,
+              MAX(c.clicked_at) AS last_clicked_at
+       FROM quick_link_clicks c
+       INNER JOIN students s ON s.id = c.student_id
+       GROUP BY c.quick_link_id, s.id
+       ORDER BY click_count DESC, last_clicked_at DESC`
+    )
+    .all() as unknown as Array<{
+    quick_link_id: number;
+    student_id: number;
+    student_name: string;
+    student_email: string;
+    student_mobile: string;
+    plan_tier: 'basic' | 'premium';
+    click_count: number;
+    last_clicked_at: string;
+  }>;
+
+  const recentRows = db
+    .prepare(
+      `SELECT c.id,
+              c.quick_link_id,
+              s.id AS student_id,
+              s.name AS student_name,
+              s.email AS student_email,
+              s.plan_tier AS plan_tier,
+              c.clicked_at
+       FROM quick_link_clicks c
+       INNER JOIN students s ON s.id = c.student_id
+       ORDER BY c.clicked_at DESC, c.id DESC
+       LIMIT 500`
+    )
+    .all() as unknown as Array<{
+    id: number;
+    quick_link_id: number;
+    student_id: number;
+    student_name: string;
+    student_email: string;
+    plan_tier: 'basic' | 'premium';
+    clicked_at: string;
+  }>;
+
+  const clickersByLink = new Map<number, typeof groupedRows>();
+  for (const r of groupedRows) {
+    const arr = clickersByLink.get(r.quick_link_id) ?? [];
+    arr.push(r);
+    clickersByLink.set(r.quick_link_id, arr);
+  }
+
+  const recentByLink = new Map<number, typeof recentRows>();
+  for (const r of recentRows) {
+    const arr = recentByLink.get(r.quick_link_id) ?? [];
+    if (arr.length < 50) {
+      arr.push(r);
+      recentByLink.set(r.quick_link_id, arr);
+    }
+  }
+
+  return links.map((link) => {
+    const clickers = clickersByLink.get(link.id) ?? [];
+    const recent = recentByLink.get(link.id) ?? [];
+    const totalClicks = clickers.reduce((sum, c) => sum + (Number(c.click_count) || 0), 0);
+    const lastClickedAt = clickers.reduce<string | null>((latest, c) => {
+      if (!latest || (c.last_clicked_at && c.last_clicked_at > latest)) {
+        return c.last_clicked_at;
+      }
+      return latest;
+    }, null);
+
+    return {
+      quickLinkId: link.id,
+      title: link.title,
+      badge: link.badge || '',
+      url: link.url,
+      totalClicks,
+      uniqueStudents: clickers.length,
+      lastClickedAt,
+      clickers: clickers.map((c) => ({
+        studentId: c.student_id,
+        studentName: c.student_name,
+        studentEmail: c.student_email,
+        studentMobile: c.student_mobile || '',
+        planTier: c.plan_tier === 'premium' ? 'premium' : 'basic',
+        clickCount: Number(c.click_count) || 0,
+        lastClickedAt: c.last_clicked_at,
+      })),
+      recentClicks: recent.map((e) => ({
+        id: e.id,
+        studentId: e.student_id,
+        studentName: e.student_name,
+        studentEmail: e.student_email,
+        planTier: e.plan_tier === 'premium' ? 'premium' : 'basic',
+        clickedAt: e.clicked_at,
+      })),
+    };
+  });
 }

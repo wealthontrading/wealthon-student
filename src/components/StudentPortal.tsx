@@ -19,6 +19,7 @@ import {
   Lock,
   LogOut,
   Menu,
+  MessageCircle,
   Play,
   Search,
   Send,
@@ -39,15 +40,19 @@ import type {
 import { formatDate, formatDateTime, formatDuration } from '../lib/api';
 import {
   changeStudentPassword,
+  downloadEbookPdf,
   getCurrentSession,
   loadFullStudentDashboard,
   loadQuickLinks,
+  loadStudentChatUnread,
   loadStudentEbooks,
   loadStudentNotices,
   loadStudentTickets,
   markNoticesRead,
+  recordStudentQuickLinkClick,
   updateStudentOwnProfile,
 } from '../lib/serverStore';
+import { installChatAudioUnlockListeners, playChatNotificationSound } from '../lib/chatAudio';
 import { AcademyLogo, BullLoader, ProgressBar, SafeThumbnail } from './BrandUI';
 import { YouTubeLessonPlayer } from './YouTubeLessonPlayer';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -56,6 +61,9 @@ import { ClaimJournalPage } from './ClaimJournalPage';
 import { StudentTicketsPage } from './StudentTicketsPage';
 import { StudentEbookStudyPage } from './StudentEbookStudyPage';
 import { EbookPortraitReader } from './EbookPortraitReader';
+import { StudentChatPage } from './StudentChatPage';
+import { PushNotificationButton } from './PushNotificationButton';
+import { installPushServiceWorkerListener } from '../lib/pushNotifications';
 
 type StudentTab =
   | 'dashboard'
@@ -64,6 +72,7 @@ type StudentTab =
   | 'quick-links'
   | 'notices'
   | 'tickets'
+  | 'chat'
   | 'upgrade'
   | 'journal'
   | 'claim-journal'
@@ -117,6 +126,11 @@ export function StudentPortal({
   const [ebooks, setEbooks] = useState<EbookItem[]>([]);
   const [loadingEbooks, setLoadingEbooks] = useState(true);
   const [readingEbook, setReadingEbook] = useState<EbookItem | null>(null);
+
+  // Private 1-to-1 Chat unread state (Basic & Premium)
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const lastSeenAdminChatMsgIdRef = useRef<number>(0);
+  const chatPollInitRef = useRef<boolean>(false);
 
   // Profile state
   const [profileName, setProfileName] = useState(initialStudent.name);
@@ -481,6 +495,63 @@ export function StudentPortal({
     void refreshEbooks({ silent: tab !== 'ebooks' });
   }, [refreshEbooks, tab]);
 
+  // Install audio unlock & Web Push notification click listener once
+  useEffect(() => {
+    installChatAudioUnlockListeners();
+    const cleanup = installPushServiceWorkerListener((nextTab) => {
+      if (
+        nextTab === 'dashboard' ||
+        nextTab === 'course' ||
+        nextTab === 'ebooks' ||
+        nextTab === 'quick-links' ||
+        nextTab === 'notices' ||
+        nextTab === 'chat' ||
+        nextTab === 'claim-journal' ||
+        nextTab === 'profile'
+      ) {
+        const currentTier = dashboard?.student.planTier ?? initialStudent.planTier;
+        if (nextTab === 'claim-journal' && currentTier !== 'premium') return;
+        setTab(nextTab as StudentTab);
+      }
+    });
+    return cleanup;
+  }, [dashboard?.student.planTier, initialStudent.planTier]);
+
+  // Fast 4s chat unread polling (lightweight, never interrupts video or PDF reading)
+  useEffect(() => {
+    if (isAdminPreview) return;
+    let cancelled = false;
+    const pollChatUnread = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const res = await loadStudentChatUnread();
+        if (cancelled) return;
+        setUnreadChatCount(tabRef.current === 'chat' ? 0 : res.unreadCount);
+        if (
+          chatPollInitRef.current &&
+          res.latestAdminMessageId > lastSeenAdminChatMsgIdRef.current &&
+          tabRef.current !== 'chat'
+        ) {
+          playChatNotificationSound();
+          onNotify('info', 'New message from Technical Support!');
+        }
+        lastSeenAdminChatMsgIdRef.current = Math.max(
+          lastSeenAdminChatMsgIdRef.current,
+          res.latestAdminMessageId
+        );
+        chatPollInitRef.current = true;
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+    void pollChatUnread();
+    const id = window.setInterval(() => void pollChatUnread(), 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [isAdminPreview, onNotify]);
+
   // Refresh dashboard, notices, e-books, and ticket replies live across devices — keep video & PDF reading uninterrupted
   useEffect(() => {
     const syncNow = () => {
@@ -744,6 +815,13 @@ export function StudentPortal({
       badgeCount: unreadNoticeCount > 0 ? unreadNoticeCount : undefined,
     },
     {
+      id: 'chat',
+      label: 'Technical Support',
+      shortLabel: 'Chat',
+      icon: MessageCircle,
+      badgeCount: unreadChatCount > 0 ? unreadChatCount : undefined,
+    },
+    {
       id: 'tickets',
       label: 'Raise Ticket',
       shortLabel: 'Ticket',
@@ -782,7 +860,8 @@ export function StudentPortal({
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
-            const hasUnreadNotice = item.id === 'notices' && item.badgeCount !== undefined;
+            const hasUnreadNotice =
+              (item.id === 'notices' || item.id === 'chat') && item.badgeCount !== undefined;
             return (
               <button
                 key={item.id}
@@ -905,7 +984,8 @@ export function StudentPortal({
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = tab === item.id;
-                const hasUnreadNotice = item.id === 'notices' && item.badgeCount !== undefined;
+                const hasUnreadNotice =
+                  (item.id === 'notices' || item.id === 'chat') && item.badgeCount !== undefined;
                 return (
                   <button
                     key={item.id}
@@ -1833,6 +1913,10 @@ export function StudentPortal({
                     </p>
                   </div>
 
+                  {!isAdminPreview && (
+                    <PushNotificationButton role="student" variant="card" onNotify={onNotify} />
+                  )}
+
                   {loadingNotices ? (
                     <div className="bg-white rounded-2xl border border-[#E5E0F2] p-12 flex items-center justify-center">
                       <BullLoader size="md" label="Loading notices…" />
@@ -2016,6 +2100,12 @@ export function StudentPortal({
                     </form>
                   </section>
 
+                  {!isAdminPreview && (
+                    <div className="lg:col-span-2">
+                      <PushNotificationButton role="student" variant="card" onNotify={onNotify} />
+                    </div>
+                  )}
+
                   {isPremium && (
                     <section className="lg:col-span-2 bg-[#F5F2FF] rounded-2xl border border-[#DDD6FE] p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div>
@@ -2080,6 +2170,11 @@ export function StudentPortal({
                           href={link.url}
                           target="_blank"
                           rel="noopener noreferrer"
+                          onClick={() => {
+                            if (!isAdminPreview) {
+                              recordStudentQuickLinkClick(link.id);
+                            }
+                          }}
                           className="group bg-white rounded-2xl border border-[#E5E0F2] hover:border-[#7C3AED] hover:shadow-lg overflow-hidden flex flex-col transition-all duration-150"
                         >
                           <div className="relative aspect-video bg-[#19122B] overflow-hidden">
@@ -2155,6 +2250,16 @@ export function StudentPortal({
                   ebooks={ebooks}
                   loading={loadingEbooks}
                   onOpenEbook={(book) => setReadingEbook(book)}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {/* ========= PRIVATE 1-TO-1 TECHNICAL SUPPORT CHAT (Basic & Premium) ========= */}
+              {tab === 'chat' && !isAdminPreview && (
+                <StudentChatPage
+                  student={dashboard.student}
+                  onUnreadChange={setUnreadChatCount}
+                  onNotify={onNotify}
                 />
               )}
 
@@ -2169,13 +2274,25 @@ export function StudentPortal({
           ) : null}
         </main>
 
-        {/* Full-screen View-Only Portrait PDF Reader — hides all portal options while reading */}
+        {/* Full-screen Portrait PDF Reader — hides all portal options while reading */}
         {readingEbook && (
           <EbookPortraitReader
             title={readingEbook.title}
             category={readingEbook.category}
-            fileUrl={`/api/student/ebooks/${encodeURIComponent(readingEbook.id)}/file`}
-            viewerLabel={dashboard?.student ? `${dashboard.student.name} · ${dashboard.student.email}` : initialStudent.name}
+            fileUrl={
+              isAdminPreview
+                ? `/api/admin/ebooks/${encodeURIComponent(readingEbook.id)}/file`
+                : `/api/student/ebooks/${encodeURIComponent(readingEbook.id)}/file`
+            }
+            onDownload={() =>
+              downloadEbookPdf(
+                readingEbook.id,
+                readingEbook.originalName || `${readingEbook.title}.pdf`,
+                isAdminPreview
+              ).catch((err) => {
+                onNotify('error', err instanceof Error ? err.message : 'Unable to download PDF.');
+              })
+            }
             onClose={() => setReadingEbook(null)}
           />
         )}

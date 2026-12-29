@@ -1,12 +1,14 @@
 import React, { useMemo, useState } from 'react';
-import { BookOpen, FileText, Lock, Search, Sparkles } from 'lucide-react';
+import { BookOpen, Download, FileText, Loader2, Search, Sparkles } from 'lucide-react';
 import type { EbookItem } from '../shared/types';
+import { downloadEbookPdf } from '../lib/serverStore';
 import { BullLoader } from './BrandUI';
 
 interface StudentEbookStudyPageProps {
   ebooks: EbookItem[];
   loading: boolean;
   onOpenEbook: (ebook: EbookItem) => void;
+  onNotify?: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
 function formatFileSize(bytes: number): string {
@@ -21,9 +23,24 @@ export function StudentEbookStudyPage({
   ebooks,
   loading,
   onOpenEbook,
+  onNotify,
 }: StudentEbookStudyPageProps) {
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState('');
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+
+  async function handleDownload(book: EbookItem) {
+    if (downloadingId) return;
+    setDownloadingId(book.id);
+    try {
+      await downloadEbookPdf(book.id, book.originalName || `${book.title}.pdf`, false);
+      onNotify?.('success', `Downloading "${book.title}".`);
+    } catch (err) {
+      onNotify?.('error', err instanceof Error ? err.message : 'Unable to download this e-book.');
+    } finally {
+      setDownloadingId(null);
+    }
+  }
 
   const categories = useMemo(() => {
     const unique = new Set<string>();
@@ -75,8 +92,8 @@ export function StudentEbookStudyPage({
             </p>
           </div>
           <div className="shrink-0 flex items-center gap-2 rounded-xl bg-white/10 border border-white/15 px-3.5 py-2.5 text-xs text-[#F5F3FF]">
-            <Lock className="h-4 w-4 text-[#DDD6FE]" />
-            <span>View-only inside web portal</span>
+            <Download className="h-4 w-4 text-[#DDD6FE]" />
+            <span>Read online or download PDF</span>
           </div>
         </div>
       </section>
@@ -193,14 +210,29 @@ export function StudentEbookStudyPage({
                         </span>
                         <span className="font-mono">{formatFileSize(book.fileSizeBytes)}</span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => onOpenEbook(book)}
-                        className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] active:scale-[0.99] px-4 py-2.5 text-sm font-semibold text-white transition cursor-pointer shadow-sm"
-                      >
-                        <BookOpen className="h-4 w-4" />
-                        <span>Read E-Book</span>
-                      </button>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onOpenEbook(book)}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#7C3AED] hover:bg-[#6D28D9] active:scale-[0.99] px-3 py-2.5 text-xs sm:text-sm font-semibold text-white transition cursor-pointer shadow-sm"
+                        >
+                          <BookOpen className="h-4 w-4" />
+                          <span>Read</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={downloadingId === book.id}
+                          onClick={() => void handleDownload(book)}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] disabled:opacity-60 px-3 py-2.5 text-xs sm:text-sm font-semibold text-[#4C1D95] transition cursor-pointer"
+                        >
+                          {downloadingId === book.id ? (
+                            <Loader2 className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <Download className="h-4 w-4" />
+                          )}
+                          <span>{downloadingId === book.id ? 'Saving…' : 'Download'}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </article>

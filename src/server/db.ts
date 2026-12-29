@@ -9,10 +9,12 @@ const DB_PATH = path.join(DATA_DIR, 'wealthon.sqlite');
 
 export const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads', 'thumbnails');
 export const EBOOKS_DIR = path.resolve(DATA_DIR, 'ebooks');
+export const CHAT_AUDIO_DIR = path.resolve(DATA_DIR, 'chat-audio');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(EBOOKS_DIR, { recursive: true });
+fs.mkdirSync(CHAT_AUDIO_DIR, { recursive: true });
 
 export const db = new DatabaseSync(DB_PATH);
 
@@ -237,6 +239,53 @@ export function initDatabase(): void {
       PRIMARY KEY (ebook_id, student_id)
     );
 
+    CREATE TABLE IF NOT EXISTS chat_messages (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      sender_role TEXT NOT NULL CHECK (sender_role IN ('student', 'admin')),
+      message_type TEXT NOT NULL DEFAULT 'text' CHECK (message_type IN ('text', 'voice')),
+      body TEXT NOT NULL DEFAULT '',
+      audio_file_name TEXT NOT NULL DEFAULT '',
+      audio_mime_type TEXT NOT NULL DEFAULT '',
+      audio_duration_seconds REAL NOT NULL DEFAULT 0,
+      is_read_by_admin INTEGER NOT NULL DEFAULT 0,
+      is_read_by_student INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS quick_link_clicks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      quick_link_id INTEGER NOT NULL REFERENCES quick_links(id) ON DELETE CASCADE,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      clicked_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS ebook_views (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ebook_id INTEGER NOT NULL REFERENCES ebooks(id) ON DELETE CASCADE,
+      student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      action TEXT NOT NULL DEFAULT 'view' CHECK (action IN ('view', 'download')),
+      viewed_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS server_secrets (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_type TEXT NOT NULL CHECK (user_type IN ('student', 'admin')),
+      user_id INTEGER NOT NULL,
+      endpoint TEXT NOT NULL UNIQUE,
+      p256dh TEXT NOT NULL,
+      auth TEXT NOT NULL,
+      user_agent TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_lessons_module ON lessons(module_id, sort_order);
     CREATE INDEX IF NOT EXISTS idx_progress_student ON lesson_progress(student_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_type, user_id);
@@ -248,9 +297,25 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_journal_claims_student ON journal_claims(student_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_ebooks_category ON ebooks(category, sort_order, id);
     CREATE INDEX IF NOT EXISTS idx_ebook_students_student ON ebook_students(student_id);
+    CREATE INDEX IF NOT EXISTS idx_ebook_views_ebook ON ebook_views(ebook_id, viewed_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_ebook_views_student ON ebook_views(student_id, ebook_id);
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_student ON chat_messages(student_id, created_at, id);
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_unread_admin ON chat_messages(sender_role, is_read_by_admin);
+    CREATE INDEX IF NOT EXISTS idx_quick_link_clicks_link ON quick_link_clicks(quick_link_id, clicked_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_quick_link_clicks_student ON quick_link_clicks(student_id, quick_link_id);
+    CREATE INDEX IF NOT EXISTS idx_push_subs_user ON push_subscriptions(user_type, user_id);
   `);
 
   const now = new Date().toISOString();
+
+  // Safe migration for journal_claims missing journal_id / journal_password columns
+  const claimCols = db.prepare('PRAGMA table_info(journal_claims)').all() as Array<{ name: string }>;
+  if (!claimCols.some((c) => c.name === 'journal_id')) {
+    db.exec("ALTER TABLE journal_claims ADD COLUMN journal_id TEXT NOT NULL DEFAULT ''");
+  }
+  if (!claimCols.some((c) => c.name === 'journal_password')) {
+    db.exec("ALTER TABLE journal_claims ADD COLUMN journal_password TEXT NOT NULL DEFAULT ''");
+  }
 
   // Safe migration for existing databases missing course_id on modules
   const moduleCols = db.prepare('PRAGMA table_info(modules)').all() as Array<{ name: string }>;

@@ -3,6 +3,8 @@ import {
   AlertCircle,
   ArrowLeft,
   BookOpen,
+  Download,
+  Loader2,
   Maximize2,
   Minus,
   Plus,
@@ -20,7 +22,8 @@ interface EbookPortraitReaderProps {
   title: string;
   category: string;
   fileUrl: string;
-  viewerLabel: string;
+  viewerLabel?: string;
+  onDownload?: () => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -28,7 +31,6 @@ interface PdfPageCanvasProps {
   pdfDoc: PDFDocumentProxy;
   pageNumber: number;
   targetWidth: number;
-  watermarkLabel: string;
   onPageVisible: (pageNumber: number) => void;
 }
 
@@ -36,7 +38,6 @@ function PdfPageCanvas({
   pdfDoc,
   pageNumber,
   targetWidth,
-  watermarkLabel,
   onPageVisible,
 }: PdfPageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -147,25 +148,8 @@ function PdfPageCanvas({
     >
       <canvas
         ref={canvasRef}
-        draggable={false}
-        onDragStart={(e) => e.preventDefault()}
-        className="block w-full h-auto pointer-events-none select-none"
+        className="block w-full h-auto"
       />
-
-      {/* Subtle view-only ownership watermark */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none select-none absolute inset-0 overflow-hidden flex flex-col items-center justify-around opacity-[0.06]"
-      >
-        {[0, 1, 2].map((idx) => (
-          <div
-            key={idx}
-            className="text-[#19122B] font-semibold tracking-wider text-xs sm:text-sm whitespace-nowrap -rotate-24"
-          >
-            {watermarkLabel} · WealthOn View Only
-          </div>
-        ))}
-      </div>
 
       {/* Subtle page number tag */}
       <div className="pointer-events-none absolute bottom-2 right-2.5 rounded-full bg-[#19122B]/70 px-2 py-0.5 text-[10px] font-mono text-white/90">
@@ -185,7 +169,7 @@ export function EbookPortraitReader({
   title,
   category,
   fileUrl,
-  viewerLabel,
+  onDownload,
   onClose,
 }: EbookPortraitReaderProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -198,6 +182,7 @@ export function EbookPortraitReader({
   const [zoom, setZoom] = useState(1);
   const [containerWidth, setContainerWidth] = useState(740);
   const [loading, setLoading] = useState(true);
+  const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
@@ -238,11 +223,6 @@ export function EbookPortraitReader({
       if (e.key === 'Escape') {
         e.preventDefault();
         window.history.back();
-        return;
-      }
-      // Block common save / print shortcuts while inside view-only reader
-      if ((e.ctrlKey || e.metaKey) && ['s', 'p', 'S', 'P'].includes(e.key)) {
-        e.preventDefault();
       }
     };
 
@@ -346,16 +326,24 @@ export function EbookPortraitReader({
 
   const targetRenderWidth = Math.round(containerWidth * zoom);
 
+  const handleDownloadClick = async () => {
+    if (!onDownload || downloading) return;
+    setDownloading(true);
+    try {
+      await onDownload();
+    } finally {
+      setDownloading(false);
+    }
+  };
+
   return (
     <div
-      className="fixed inset-0 z-[80] flex flex-col bg-[#110A1F] text-white select-none print:hidden"
-      onContextMenu={(e) => e.preventDefault()}
-      onDragStart={(e) => e.preventDefault()}
+      className="fixed inset-0 z-[80] flex flex-col bg-[#110A1F] text-white"
       role="dialog"
       aria-modal="true"
       aria-label={title}
     >
-      {/* Top reader bar — prominent Back button, title, page counter, zoom controls only (no download/print) */}
+      {/* Top reader bar — prominent Back button, title, page counter, Download PDF, and zoom controls */}
       <header className="shrink-0 bg-[#1B1130]/95 backdrop-blur-md border-b border-white/10 px-2.5 sm:px-5 h-14 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           <button
@@ -371,17 +359,33 @@ export function EbookPortraitReader({
             <p className="text-xs sm:text-sm font-semibold text-white truncate">{title}</p>
             <div className="flex items-center gap-2 text-[10px] sm:text-xs text-[#C4B5FD]">
               <span className="truncate max-w-[140px] sm:max-w-[220px]">{category}</span>
-              <span className="hidden sm:inline text-white/30">·</span>
-              <span className="hidden sm:inline text-white/70">View-Only Mode</span>
             </div>
           </div>
         </div>
 
         <div className="shrink-0 flex items-center gap-1.5 sm:gap-2">
           {totalPages > 0 && (
-            <span className="rounded-lg bg-white/10 px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-mono tabular-nums text-white/95">
+            <span className="inline-flex rounded-lg bg-white/10 px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-mono tabular-nums text-white/95">
               {currentPage} / {totalPages}
             </span>
+          )}
+
+          {onDownload && (
+            <button
+              type="button"
+              disabled={downloading}
+              onClick={() => void handleDownloadClick()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-[#10B981] hover:bg-[#059669] disabled:opacity-60 px-2.5 sm:px-3 py-2 text-xs font-semibold text-white transition cursor-pointer shadow-sm"
+              title="Download PDF"
+              aria-label="Download PDF"
+            >
+              {downloading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              <span className="hidden sm:inline">{downloading ? 'Saving…' : 'Download'}</span>
+            </button>
           )}
 
           <div className="flex items-center rounded-xl bg-white/10 p-0.5">
@@ -473,7 +477,6 @@ export function EbookPortraitReader({
                 pdfDoc={pdfDoc}
                 pageNumber={idx + 1}
                 targetWidth={targetRenderWidth}
-                watermarkLabel={viewerLabel}
                 onPageVisible={handlePageVisible}
               />
             ))}

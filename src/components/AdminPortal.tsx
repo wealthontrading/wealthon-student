@@ -19,6 +19,7 @@ import {
   LogOut,
   Mail,
   Menu,
+  MessageCircle,
   Pencil,
   Plus,
   Printer,
@@ -35,15 +36,18 @@ import {
 import type {
   AcademyInfo,
   AdminAccountRecord,
+  AdminChatThread,
   AdminCourse,
   AdminModule,
   AdminStats,
   AdminStudentDetail,
   AdminStudentRow,
   EbookItem,
+  EbookViewSummary,
   JournalClaimItem,
   NoticeItem,
   PlanTier,
+  QuickLinkClickSummary,
   QuickLinkItem,
   SupportTicketItem,
   UpgradeRequestItem,
@@ -55,7 +59,10 @@ import {
   deleteAdminStudent,
   exportDatabaseBackupJson,
   getAdminStudentDetail,
+  loadAdminChatThreads,
+  loadAdminEbookViews,
   loadAdminPortalSnapshot,
+  loadAdminQuickLinkClicks,
   resetAdminStudentPassword,
   restoreDatabaseBackupJson,
   saveAcademySettings,
@@ -63,6 +70,7 @@ import {
   updateAdminCredentials,
   updateAdminStudent,
 } from '../lib/serverStore';
+import { installChatAudioUnlockListeners, playChatNotificationSound } from '../lib/chatAudio';
 import { AcademyLogo, BullLoader, ConfirmModal, ProgressBar } from './BrandUI';
 import { AdminCourseManager } from './AdminCourseManager';
 import { AdminQuickLinksManager } from './AdminQuickLinksManager';
@@ -70,7 +78,10 @@ import { AdminTicketsManager } from './AdminTicketsManager';
 import { AdminUpgradeRequestsManager } from './AdminUpgradeRequestsManager';
 import { AdminJournalClaimsManager } from './AdminJournalClaimsManager';
 import { AdminEbooksManager } from './AdminEbooksManager';
+import { AdminChatManager } from './AdminChatManager';
 import { PWAInstallButton } from './PWAInstallButton';
+import { PushNotificationButton } from './PushNotificationButton';
+import { installPushServiceWorkerListener } from '../lib/pushNotifications';
 
 type AdminTab =
   | 'dashboard'
@@ -79,6 +90,7 @@ type AdminTab =
   | 'ebooks'
   | 'quick-links'
   | 'notices'
+  | 'chat'
   | 'tickets'
   | 'upgrade-requests'
   | 'journal-claims'
@@ -163,8 +175,15 @@ export function AdminPortal({
   const [deleteNoticeTarget, setDeleteNoticeTarget] = useState<NoticeItem | null>(null);
   const [expandedNoticeReadsId, setExpandedNoticeReadsId] = useState<Record<string, boolean>>({});
 
-  // Quick Links management state
+  // Quick Links management state & Admin-only click analytics
   const [quickLinks, setQuickLinks] = useState<QuickLinkItem[]>([]);
+  const [quickLinkClickSummaries, setQuickLinkClickSummaries] = useState<QuickLinkClickSummary[]>([]);
+
+  // Private 1-to-1 Student Chats state
+  const [chatThreads, setChatThreads] = useState<AdminChatThread[]>([]);
+  const [unreadChatTotal, setUnreadChatTotal] = useState(0);
+  const lastSeenStudentChatMsgIdRef = useRef<number>(0);
+  const chatPollInitRef = useRef<boolean>(false);
 
   // Account settings forms
   const [newAdminId, setNewAdminId] = useState(initialAdmin.adminId);
@@ -193,6 +212,7 @@ export function AdminPortal({
   const [upgradeRequests, setUpgradeRequests] = useState<UpgradeRequestItem[]>([]);
   const [journalClaims, setJournalClaims] = useState<JournalClaimItem[]>([]);
   const [ebooks, setEbooks] = useState<EbookItem[]>([]);
+  const [ebookViewSummaries, setEbookViewSummaries] = useState<EbookViewSummary[]>([]);
 
   const snapshotSeqRef = useRef(0);
   const tabRef = useRef<AdminTab>(tab);
@@ -342,10 +362,12 @@ export function AdminPortal({
       setModules(snap.modules);
       setNotices(snap.notices);
       setQuickLinks(snap.quickLinks);
+      setQuickLinkClickSummaries(snap.quickLinkClickSummaries);
       setTickets(snap.tickets);
       setUpgradeRequests(snap.upgradeRequests);
       setJournalClaims(snap.journalClaims);
       setEbooks(snap.ebooks);
+      setEbookViewSummaries(snap.ebookViewSummaries);
     } catch (err) {
       if (seq === snapshotSeqRef.current && !isSilent) {
         onNotify('error', err instanceof Error ? err.message : 'Unable to load academy records.');
@@ -384,6 +406,79 @@ export function AdminPortal({
       window.clearInterval(intervalId);
     };
   }, [refreshSnapshot]);
+
+  // Install audio unlock & push notification click listener for incoming student chats
+  useEffect(() => {
+    installChatAudioUnlockListeners();
+    const cleanup = installPushServiceWorkerListener((nextTab) => {
+      if (nextTab === 'chat') {
+        setTab('chat');
+      }
+    });
+    return cleanup;
+  }, []);
+
+  // Fast 4s poll for student chats so blinking unread badge & phone chime fire immediately
+  useEffect(() => {
+    let cancelled = false;
+    const pollChats = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const res = await loadAdminChatThreads();
+        if (cancelled) return;
+        setChatThreads(res.threads);
+        setUnreadChatTotal(res.totalUnread);
+        if (
+          chatPollInitRef.current &&
+          res.latestStudentMessageId > lastSeenStudentChatMsgIdRef.current
+        ) {
+          playChatNotificationSound();
+          if (tabRef.current !== 'chat') {
+            onNotify('info', 'New chat message received from a student!');
+          }
+        }
+        lastSeenStudentChatMsgIdRef.current = Math.max(
+          lastSeenStudentChatMsgIdRef.current,
+          res.latestStudentMessageId
+        );
+        chatPollInitRef.current = true;
+      } catch {
+        // Ignore transient network errors
+      }
+    };
+    void pollChats();
+    const id = window.setInterval(() => void pollChats(), 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [onNotify]);
+
+  const handleRefreshQuickLinkClicks = useCallback(async () => {
+    try {
+      const summaries = await loadAdminQuickLinkClicks();
+      setQuickLinkClickSummaries(summaries);
+    } catch {
+      // Ignore transient error
+    }
+  }, []);
+
+  const handleRefreshEbookViews = useCallback(async () => {
+    try {
+      const summaries = await loadAdminEbookViews();
+      setEbookViewSummaries(summaries);
+    } catch {
+      // Ignore transient error
+    }
+  }, []);
+
+  const handleChatThreadsChange = useCallback(
+    (nextThreads: AdminChatThread[], totalUnread: number) => {
+      setChatThreads(nextThreads);
+      setUnreadChatTotal(totalUnread);
+    },
+    []
+  );
 
   const openTicketsCount = tickets.filter((t) => t.status === 'open').length;
   const pendingUpgradeCount = upgradeRequests.filter(
@@ -782,6 +877,13 @@ export function AdminPortal({
       count: notices.length ? notices.length : undefined,
     },
     {
+      id: 'chat',
+      label: 'Student Chats',
+      icon: MessageCircle,
+      count: unreadChatTotal > 0 ? unreadChatTotal : undefined,
+      blink: unreadChatTotal > 0,
+    },
+    {
       id: 'tickets',
       label: 'Support Tickets',
       icon: LifeBuoy,
@@ -839,12 +941,20 @@ export function AdminPortal({
                       <span className="absolute -top-1 -right-1 flex h-2 w-2">
                         <span
                           className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-80 ${
-                            item.id === 'students' ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
+                            item.id === 'students'
+                              ? 'bg-[#10B981]'
+                              : item.id === 'chat'
+                                ? 'bg-[#F43F5E]'
+                                : 'bg-[#F59E0B]'
                           }`}
                         />
                         <span
                           className={`relative inline-flex rounded-full h-2 w-2 ${
-                            item.id === 'students' ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
+                            item.id === 'students'
+                              ? 'bg-[#10B981]'
+                              : item.id === 'chat'
+                                ? 'bg-[#E11D48]'
+                                : 'bg-[#F59E0B]'
                           }`}
                         />
                       </span>
@@ -857,7 +967,9 @@ export function AdminPortal({
                     className={`font-mono text-xs tabular-nums text-white px-1.5 py-0.5 rounded-md ${
                       item.blink && item.id === 'students'
                         ? 'bg-[#059669]'
-                        : item.blink
+                        : item.blink && item.id === 'chat'
+                          ? 'notice-blink bg-[#E11D48]'
+                          : item.blink
                           ? 'bg-[#D97706]'
                           : 'bg-[#7C3AED]'
                     }`}
@@ -932,12 +1044,20 @@ export function AdminPortal({
                           <span className="absolute -top-1 -right-1 flex h-2 w-2">
                             <span
                               className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-80 ${
-                                item.id === 'students' ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
+                                item.id === 'students'
+                                  ? 'bg-[#10B981]'
+                                  : item.id === 'chat'
+                                    ? 'bg-[#F43F5E]'
+                                    : 'bg-[#F59E0B]'
                               }`}
                             />
                             <span
                               className={`relative inline-flex rounded-full h-2 w-2 ${
-                                item.id === 'students' ? 'bg-[#10B981]' : 'bg-[#F59E0B]'
+                                item.id === 'students'
+                                  ? 'bg-[#10B981]'
+                                  : item.id === 'chat'
+                                    ? 'bg-[#E11D48]'
+                                    : 'bg-[#F59E0B]'
                               }`}
                             />
                           </span>
@@ -950,9 +1070,11 @@ export function AdminPortal({
                         className={`font-mono text-xs tabular-nums text-white px-1.5 py-0.5 rounded-md ${
                           item.blink && item.id === 'students'
                             ? 'bg-[#059669]'
-                            : item.blink
-                              ? 'bg-[#D97706]'
-                              : 'bg-[#7C3AED]'
+                            : item.blink && item.id === 'chat'
+                              ? 'notice-blink bg-[#E11D48]'
+                              : item.blink
+                                ? 'bg-[#D97706]'
+                                : 'bg-[#7C3AED]'
                         }`}
                       >
                         {item.count}
@@ -1523,7 +1645,18 @@ export function AdminPortal({
               {tab === 'quick-links' && (
                 <AdminQuickLinksManager
                   links={quickLinks}
+                  clickSummaries={quickLinkClickSummaries}
                   onLinksChange={setQuickLinks}
+                  onRefreshClicks={() => void handleRefreshQuickLinkClicks()}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {/* ========= C1A. PRIVATE STUDENT CHATS (Technical Support) ========= */}
+              {tab === 'chat' && (
+                <AdminChatManager
+                  threads={chatThreads}
+                  onThreadsChange={handleChatThreadsChange}
                   onNotify={onNotify}
                 />
               )}
@@ -1561,6 +1694,8 @@ export function AdminPortal({
                 <AdminEbooksManager
                   ebooks={ebooks}
                   students={allStudents}
+                  viewSummaries={ebookViewSummaries}
+                  onRefreshViews={() => void handleRefreshEbookViews()}
                   onEbooksChange={setEbooks}
                   onNotify={onNotify}
                 />
@@ -2062,6 +2197,10 @@ export function AdminPortal({
                       </button>
                     </form>
                   </section>
+
+                  <div className="lg:col-span-2">
+                    <PushNotificationButton role="admin" variant="card" onNotify={onNotify} />
+                  </div>
 
                   <section className="lg:col-span-2 bg-white rounded-2xl border border-[#E5E0F2] p-6 space-y-4">
                     <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">

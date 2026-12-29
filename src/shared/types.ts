@@ -22,6 +22,39 @@ export interface EbookItem {
   allowedStudentNames?: string[];
 }
 
+export interface EbookViewerSummary {
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  studentMobile: string;
+  planTier: PlanTier;
+  viewCount: number;
+  downloadCount: number;
+  lastViewedAt: string;
+}
+
+export interface EbookViewEvent {
+  id: string;
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  planTier: PlanTier;
+  action: 'view' | 'download';
+  viewedAt: string;
+}
+
+export interface EbookViewSummary {
+  ebookId: string;
+  title: string;
+  category: string;
+  totalViews: number;
+  totalDownloads: number;
+  uniqueStudents: number;
+  lastViewedAt: string | null;
+  viewers: EbookViewerSummary[];
+  recentEvents: EbookViewEvent[];
+}
+
 export interface UpgradeRequestItem {
   id: string;
   studentId: string;
@@ -46,10 +79,78 @@ export interface JournalClaimItem {
   planTier: PlanTier;
   months: number;
   note: string;
+  journalId: string;
+  journalPassword: string;
+  journalLink: string;
   isConfirmed: boolean;
   confirmedAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export type ChatSenderRole = 'student' | 'admin';
+export type ChatMessageType = 'text' | 'voice';
+
+export interface ChatMessageItem {
+  id: string;
+  studentId: string;
+  senderRole: ChatSenderRole;
+  senderLabel: string;
+  messageType: ChatMessageType;
+  body: string;
+  audioDurationSeconds: number;
+  audioMimeType: string;
+  isReadByAdmin: boolean;
+  isReadByStudent: boolean;
+  createdAt: string;
+}
+
+export interface AdminChatThread {
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  studentMobile: string;
+  planTier: PlanTier;
+  joinedAt: string;
+  overallProgressPercentage: number;
+  isOnlineNow: boolean;
+  lastMessageType: ChatMessageType | null;
+  lastMessagePreview: string;
+  lastMessageSenderRole: ChatSenderRole | null;
+  lastMessageAt: string | null;
+  unreadByAdminCount: number;
+  totalMessages: number;
+}
+
+export interface QuickLinkClickStudentSummary {
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  studentMobile: string;
+  planTier: PlanTier;
+  clickCount: number;
+  lastClickedAt: string;
+}
+
+export interface QuickLinkClickEvent {
+  id: string;
+  studentId: string;
+  studentName: string;
+  studentEmail: string;
+  planTier: PlanTier;
+  clickedAt: string;
+}
+
+export interface QuickLinkClickSummary {
+  quickLinkId: string;
+  title: string;
+  badge: string;
+  url: string;
+  totalClicks: number;
+  uniqueStudents: number;
+  lastClickedAt: string | null;
+  clickers: QuickLinkClickStudentSummary[];
+  recentClicks: QuickLinkClickEvent[];
 }
 
 export interface NoticeSeenEntry {
