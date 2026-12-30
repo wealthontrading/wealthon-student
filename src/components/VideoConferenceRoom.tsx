@@ -3,6 +3,9 @@ import {
   AlertCircle,
   Camera,
   CameraOff,
+  Check,
+  Copy,
+  ExternalLink,
   Loader2,
   Maximize2,
   Mic,
@@ -23,6 +26,8 @@ import {
   fetchVideoCallRoomConfig,
   formatSlotDateReadable,
   formatTime12Hour,
+  leaveVideoCallRoom,
+  pollVideoCallEvents,
   sendVideoCallSignal,
 } from '../lib/videoConferenceApi';
 
@@ -46,6 +51,15 @@ interface PeerMediaMeta {
   screenVideoTrackId: string | null;
   screenAudioTrackId: string | null;
   hasScreenAudio: boolean;
+}
+
+interface SignalEnvelope {
+  fromPeerId: string;
+  fromRole: string;
+  fromName: string;
+  type: string;
+  payload: unknown;
+  _seq?: number;
 }
 
 function makePeerId(role: string): string {
@@ -81,22 +95,31 @@ function hasDisplayMediaApi(): boolean {
   );
 }
 
+function isDisplayCapturePolicyError(err: unknown): boolean {
+  const name = (err as { name?: string })?.name || '';
+  const msg = (err as { message?: string })?.message || '';
+  return (
+    /display-capture|permissions policy|disallowed by permissions/i.test(msg) ||
+    (name === 'NotAllowedError' && isEmbeddedFrame())
+  );
+}
+
 function describeMediaError(err: unknown, kind: 'camera' | 'mic' | 'screen'): string {
   const name = (err as { name?: string })?.name || '';
   const msg = (err as { message?: string })?.message || '';
   const inIframe = isEmbeddedFrame();
 
   if (kind === 'screen') {
-    if (/display-capture/i.test(msg) || (name === 'NotAllowedError' && inIframe)) {
-      return 'Screen sharing is blocked inside this embedded preview window. Open the website directly in a new browser tab (Chrome, Edge, or Safari) to share your screen with audio.';
+    if (isDisplayCapturePolicyError(err)) {
+      return 'Screen sharing is blocked inside this preview frame. Tap "Open Full Tab" to open in Chrome, Edge, or Safari and share your screen with audio.';
     }
     if (name === 'NotAllowedError' || name === 'AbortError') {
-      return 'Screen share permission was cancelled or denied.';
+      return 'Screen share permission was cancelled or denied. Click Share again to choose a window or tab.';
     }
     if (name === 'NotSupportedError' || name === 'TypeError') {
       return isIOSBrowser()
-        ? 'Apple Safari on iPhone/iPad blocks web screen sharing. Use the Flip Camera button to show charts, or join from Mac/Windows/Android to share your screen.'
-        : 'Your browser does not support screen sharing on this page.';
+        ? 'Apple iPhone/iPad Safari does not support web screen sharing. Use the Flip Camera button to show charts, or join from laptop/Android to share screen.'
+        : 'Your browser does not support screen sharing on this page. Try latest Chrome, Edge, or macOS Safari.';
     }
     return `Could not start screen sharing${msg ? `: ${msg}` : '.'}`;
   }
@@ -104,7 +127,7 @@ function describeMediaError(err: unknown, kind: 'camera' | 'mic' | 'screen'): st
   const label = kind === 'mic' ? 'Microphone' : 'Camera';
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
     if (inIframe) {
-      return `${label} permission was blocked. Allow it in your browser bar or open the site in a new tab.`;
+      return `${label} permission was blocked by this preview window. Tap "Open Full Tab" to allow Camera & Microphone directly in your browser.`;
     }
     return isIOSBrowser()
       ? `${label} permission denied. On iPhone/iPad tap AA in Safari address bar → Website Settings → allow Camera & Microphone, then tap Retry.`
@@ -114,7 +137,7 @@ function describeMediaError(err: unknown, kind: 'camera' | 'mic' | 'screen'): st
     return `No ${label.toLowerCase()} device was found on this device.`;
   }
   if (name === 'NotReadableError' || name === 'TrackStartError') {
-    return `${label} is currently in use by another app. Close other video apps and try again.`;
+    return `${label} is currently in use by another app. Close other video apps and tap Retry.`;
   }
   return `Unable to access ${label.toLowerCase()}${msg ? `: ${msg}` : '.'}`;
 }
@@ -141,6 +164,7 @@ function VideoSurface({
     if (!el) return;
     el.setAttribute('webkit-playsinline', 'true');
     el.setAttribute('playsinline', 'true');
+    el.muted = muted;
     if (el.srcObject !== stream) {
       el.srcObject = stream;
     }
@@ -181,6 +205,8 @@ export function VideoConferenceRoom({
   const [permissionState, setPermissionState] = useState<'requesting' | 'granted' | 'partial' | 'denied'>('requesting');
   const [permissionMessage, setPermissionMessage] = useState<string | null>(null);
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
+  const [showOpenTabHint, setShowOpenTabHint] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   // Local media state
   const [localCamPreviewStream, setLocalCamPreviewStream] = useState<MediaStream | null>(null);
@@ -189,6 +215,7 @@ export function VideoConferenceRoom({
   const [camOn, setCamOn] = useState(true);
   const [hasLiveMic, setHasLiveMic] = useState(false);
   const [hasLiveCam, setHasLiveCam] = useState(false);
+  const [micLevel, setMicLevel] = useState(0); // 0..1 live microphone meter
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('user');
   const [isSharingScreen, setIsSharingScreen] = useState(false);
   const [screenHasAudio, setScreenHasAudio] = useState(false);
@@ -201,6 +228,7 @@ export function VideoConferenceRoom({
 
   // Remote media state
   const [connectionStatus, setConnectionStatus] = useState<'waiting' | 'connecting' | 'connected' | 'reconnecting'>('waiting');
+  const [showSlowConnectHelp, setShowSlowConnectHelp] = useState(false);
   const [remotePeerName, setRemotePeerName] = useState<string | null>(null);
   const [remotePeerRole, setRemotePeerRole] = useState<string | null>(null);
   const [remoteCamVideoStream, setRemoteCamVideoStream] = useState<MediaStream | null>(null);
@@ -210,28 +238,41 @@ export function VideoConferenceRoom({
   const [remoteMeta, setRemoteMeta] = useState<PeerMediaMeta | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
-  // Refs for WebRTC lifecycle (no stale closures!)
+  // Refs for WebRTC & dual-transport signaling (no stale closures!)
   const containerRef = useRef<HTMLDivElement | null>(null);
   const remoteMicAudioRef = useRef<HTMLAudioElement | null>(null);
   const remoteScreenAudioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const micMeterRafRef = useRef<number | null>(null);
+  const micMeterCtxRef = useRef<AudioContext | null>(null);
 
   const myPeerIdRef = useRef<string>(makePeerId(role));
   const remotePeerIdRef = useRef<string | null>(null);
   const remotePeerNameRef = useRef<string | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const esRef = useRef<EventSource | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const sseWatchdogRef = useRef<number | null>(null);
+  const sseConnectedRef = useRef(false);
+  const lastSeqRef = useRef(0);
+  const seenSeqsRef = useRef<Set<number>>(new Set());
 
   const localCamRef = useRef<MediaStream | null>(null);
   const localScreenRef = useRef<MediaStream | null>(null);
-  const camVideoSenderRef = useRef<RTCRtpSender | null>(null);
-  const camAudioSenderRef = useRef<RTCRtpSender | null>(null);
+  const camVideoTransceiverRef = useRef<RTCRtpTransceiver | null>(null);
+  const camAudioTransceiverRef = useRef<RTCRtpTransceiver | null>(null);
   const screenSendersRef = useRef<RTCRtpSender[]>([]);
 
-  // Track-level remote registry so Safari/Chrome track routing NEVER loses audio or confuses screen vs cam
+  // Track-level remote registry with stable stream track IDs (prevents audio dropouts & flicker!)
   const remoteTracksByIdRef = useRef<Map<string, MediaStreamTrack>>(new Map());
   const remoteStreamByTrackIdRef = useRef<Map<string, string>>(new Map());
   const remoteMetaRef = useRef<PeerMediaMeta | null>(null);
+  const activeRemoteTrackIdsRef = useRef({
+    camVideo: '' as string,
+    camAudio: '' as string,
+    scrVideo: '' as string,
+    scrAudio: '' as string,
+  });
 
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
   const makingOfferRef = useRef(false);
@@ -242,6 +283,7 @@ export function VideoConferenceRoom({
   const renegotiateRetriesRef = useRef(0);
 
   const roomAccessRef = useRef<VideoCallRoomAccess | null>(null);
+  const signalingTokenRef = useRef<string | undefined>(undefined);
   const micOnRef = useRef(true);
   const camOnRef = useRef(true);
   const isSharingRef = useRef(false);
@@ -250,46 +292,112 @@ export function VideoConferenceRoom({
   const facingModeRef = useRef<'user' | 'environment'>('user');
 
   const canDisplayMedia = hasDisplayMediaApi();
+  const inIframe = isEmbeddedFrame();
+  const isIOS = isIOSBrowser();
   const isMobile =
     typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent || '');
 
   useEffect(() => {
     roomAccessRef.current = roomAccess;
+    signalingTokenRef.current = roomAccess?.signalingToken;
   }, [roomAccess]);
 
   useEffect(() => {
     facingModeRef.current = facingMode;
   }, [facingMode]);
 
+  useEffect(() => {
+    if (connectionStatus === 'connecting' || connectionStatus === 'reconnecting') {
+      const t = window.setTimeout(() => setShowSlowConnectHelp(true), 8000);
+      return () => window.clearTimeout(t);
+    }
+    setShowSlowConnectHelp(false);
+  }, [connectionStatus]);
+
   const showError = useCallback(
-    (msg: string) => {
+    (msg: string, suggestFullTab = false) => {
       setInlineNotice(msg);
+      if (suggestFullTab) setShowOpenTabHint(true);
       onNotify?.('error', msg);
     },
     [onNotify]
   );
 
-  // Sync local preview stream with live video track
+  // Start lightweight local microphone level meter so user can see voice is live
+  const startMicLevelMeter = useCallback((stream: MediaStream | null) => {
+    if (micMeterRafRef.current !== null) {
+      cancelAnimationFrame(micMeterRafRef.current);
+      micMeterRafRef.current = null;
+    }
+    if (micMeterCtxRef.current) {
+      try {
+        void micMeterCtxRef.current.close();
+      } catch {
+        // ignore
+      }
+      micMeterCtxRef.current = null;
+    }
+
+    const audioTrack = stream?.getAudioTracks().find((t) => t.readyState === 'live');
+    if (!audioTrack) {
+      setMicLevel(0);
+      return;
+    }
+
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      micMeterCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(new MediaStream([audioTrack]));
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+
+      const tick = () => {
+        if (micMeterCtxRef.current !== ctx) return;
+        if (!micOnRef.current) {
+          setMicLevel(0);
+        } else {
+          analyser.getByteFrequencyData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i += 1) sum += data[i];
+          const avg = sum / data.length;
+          setMicLevel(Math.min(1, avg / 55));
+        }
+        micMeterRafRef.current = requestAnimationFrame(tick);
+      };
+      micMeterRafRef.current = requestAnimationFrame(tick);
+    } catch {
+      // ignore unsupported AudioContext
+    }
+  }, []);
+
+  // Sync local preview stream with live video track (stable track check)
   const refreshLocalPreview = useCallback(() => {
     const cam = localCamRef.current;
     const liveAudio = cam?.getAudioTracks().find((t) => t.readyState === 'live') || null;
     const liveVideo = cam?.getVideoTracks().find((t) => t.readyState === 'live') || null;
     setHasLiveMic(Boolean(liveAudio));
     setHasLiveCam(Boolean(liveVideo));
-    if (liveVideo) {
-      setLocalCamPreviewStream(new MediaStream([liveVideo]));
-    } else {
-      setLocalCamPreviewStream(null);
-    }
-  }, []);
+    setLocalCamPreviewStream((prev) => {
+      const prevId = prev?.getVideoTracks()[0]?.id || '';
+      const nextId = liveVideo?.id || '';
+      if (prevId === nextId) return prev;
+      return liveVideo ? new MediaStream([liveVideo]) : null;
+    });
+    startMicLevelMeter(cam);
+  }, [startMicLevelMeter]);
 
-  // Recompute remote cam/mic/screen streams reliably using track IDs + stream IDs + fallback
+  // Recompute remote cam/mic/screen streams reliably WITHOUT tearing down unchanged tracks!
   const syncRemoteStreams = useCallback(() => {
     const tracksMap = remoteTracksByIdRef.current;
     const streamOfTrack = remoteStreamByTrackIdRef.current;
     const meta = remoteMetaRef.current;
 
-    // Prune ended tracks
     for (const [id, t] of tracksMap.entries()) {
       if (t.readyState === 'ended') {
         tracksMap.delete(id);
@@ -298,119 +406,209 @@ export function VideoConferenceRoom({
     }
 
     const liveTracks = Array.from(tracksMap.values());
-    if (liveTracks.length === 0) {
-      setRemoteCamVideoStream(null);
-      setRemoteMicAudioStream(null);
-      setRemoteScreenVideoStream(null);
-      setRemoteScreenAudioStream(null);
-      return;
-    }
-
     let camVideo: MediaStreamTrack | null = null;
     let camAudio: MediaStreamTrack | null = null;
     let scrVideo: MediaStreamTrack | null = null;
     let scrAudio: MediaStreamTrack | null = null;
 
-    if (meta) {
-      if (meta.cameraVideoTrackId && tracksMap.has(meta.cameraVideoTrackId)) {
-        camVideo = tracksMap.get(meta.cameraVideoTrackId) || null;
-      }
-      if (meta.cameraAudioTrackId && tracksMap.has(meta.cameraAudioTrackId)) {
-        camAudio = tracksMap.get(meta.cameraAudioTrackId) || null;
-      }
-      if (meta.isSharingScreen && meta.screenVideoTrackId && tracksMap.has(meta.screenVideoTrackId)) {
-        scrVideo = tracksMap.get(meta.screenVideoTrackId) || null;
-      }
-      if (meta.isSharingScreen && meta.screenAudioTrackId && tracksMap.has(meta.screenAudioTrackId)) {
-        scrAudio = tracksMap.get(meta.screenAudioTrackId) || null;
+    if (liveTracks.length > 0) {
+      if (meta) {
+        if (meta.cameraVideoTrackId && tracksMap.has(meta.cameraVideoTrackId)) {
+          camVideo = tracksMap.get(meta.cameraVideoTrackId) || null;
+        }
+        if (meta.cameraAudioTrackId && tracksMap.has(meta.cameraAudioTrackId)) {
+          camAudio = tracksMap.get(meta.cameraAudioTrackId) || null;
+        }
+        if (meta.isSharingScreen) {
+          if (meta.screenVideoTrackId && tracksMap.has(meta.screenVideoTrackId)) {
+            scrVideo = tracksMap.get(meta.screenVideoTrackId) || null;
+          }
+          if (meta.screenAudioTrackId && tracksMap.has(meta.screenAudioTrackId)) {
+            scrAudio = tracksMap.get(meta.screenAudioTrackId) || null;
+          }
+        }
+
+        // Secondary match by stream ID
+        if (!camVideo && meta.cameraStreamId) {
+          camVideo =
+            liveTracks.find(
+              (t) => t.kind === 'video' && streamOfTrack.get(t.id) === meta.cameraStreamId
+            ) || null;
+        }
+        if (!camAudio && meta.cameraStreamId) {
+          camAudio =
+            liveTracks.find(
+              (t) => t.kind === 'audio' && streamOfTrack.get(t.id) === meta.cameraStreamId
+            ) || null;
+        }
+        if (!scrVideo && meta.isSharingScreen && meta.screenStreamId) {
+          scrVideo =
+            liveTracks.find(
+              (t) => t.kind === 'video' && streamOfTrack.get(t.id) === meta.screenStreamId
+            ) || null;
+        }
+        if (!scrAudio && meta.isSharingScreen && meta.screenStreamId) {
+          scrAudio =
+            liveTracks.find(
+              (t) => t.kind === 'audio' && streamOfTrack.get(t.id) === meta.screenStreamId
+            ) || null;
+        }
       }
 
-      // Secondary match by stream ID (in case browser re-assigned track IDs via transceiver)
-      if (!camVideo && meta.cameraStreamId) {
-        camVideo =
-          liveTracks.find(
-            (t) => t.kind === 'video' && streamOfTrack.get(t.id) === meta.cameraStreamId
-          ) || null;
+      const videoTracks = liveTracks.filter((t) => t.kind === 'video');
+      const audioTracks = liveTracks.filter((t) => t.kind === 'audio');
+
+      // Fallback for video tracks (even when peer has camera OFF or media-state hasn't arrived yet!)
+      if (!camVideo && videoTracks.length > 0) {
+        const candidate = videoTracks.find((t) => t.id !== scrVideo?.id);
+        if (
+          candidate &&
+          (!meta ||
+            meta.cameraVideoTrackId === candidate.id ||
+            (meta.cameraVideoTrackId === null && !meta.isSharingScreen))
+        ) {
+          camVideo = candidate;
+        }
       }
-      if (!camAudio && meta.cameraStreamId) {
-        camAudio =
-          liveTracks.find(
-            (t) => t.kind === 'audio' && streamOfTrack.get(t.id) === meta.cameraStreamId
-          ) || null;
+
+      // Detect screen video even when camera is OFF (videoTracks.length === 1) or metadata is slightly delayed!
+      if (!scrVideo) {
+        const remainingVideos = videoTracks.filter((t) => t.id !== camVideo?.id);
+        if (remainingVideos.length > 0 && (!meta || meta.isSharingScreen)) {
+          scrVideo = remainingVideos[remainingVideos.length - 1];
+        } else if (meta?.isSharingScreen && !camVideo && videoTracks.length > 0) {
+          scrVideo = videoTracks[videoTracks.length - 1];
+        }
       }
-      if (!scrVideo && meta.isSharingScreen && meta.screenStreamId) {
-        scrVideo =
-          liveTracks.find(
-            (t) => t.kind === 'video' && streamOfTrack.get(t.id) === meta.screenStreamId
-          ) || null;
+
+      // Fallback for mic audio: ALWAYS prioritize grabbing a live audio track so voice is NEVER dropped!
+      if (!camAudio && audioTracks.length > 0) {
+        camAudio = audioTracks.find((t) => t.id !== scrAudio?.id) || audioTracks[0];
       }
-      if (!scrAudio && meta.isSharingScreen && meta.screenStreamId) {
-        scrAudio =
-          liveTracks.find(
-            (t) => t.kind === 'audio' && streamOfTrack.get(t.id) === meta.screenStreamId
-          ) || null;
+
+      // Fallback for screen audio when sharing screen
+      if (!scrAudio && meta?.isSharingScreen && audioTracks.length >= 2) {
+        scrAudio = audioTracks.find((t) => t.id !== camAudio?.id) || null;
       }
     }
 
-    // Fallback assignment if metadata hasn't arrived yet (never promote a known screen track into camera/mic)
-    const videoTracks = liveTracks.filter((t) => t.kind === 'video');
-    const audioTracks = liveTracks.filter((t) => t.kind === 'audio');
-    const knownScreenVideoId = meta?.screenVideoTrackId || null;
-    const knownScreenAudioId = meta?.screenAudioTrackId || null;
-    const knownScreenStreamId = meta?.screenStreamId || null;
-    const isLikelyScreenTrack = (t: MediaStreamTrack) =>
-      t.id === knownScreenVideoId ||
-      t.id === knownScreenAudioId ||
-      (knownScreenStreamId !== null && streamOfTrack.get(t.id) === knownScreenStreamId);
+    const nextIds = {
+      camVideo: camVideo?.id || '',
+      camAudio: camAudio?.id || '',
+      scrVideo: scrVideo?.id || '',
+      scrAudio: scrAudio?.id || '',
+    };
+    const prevIds = activeRemoteTrackIdsRef.current;
 
-    if (!camVideo && videoTracks.length > 0 && (!meta || meta.cameraVideoTrackId !== null || meta.camOn)) {
-      camVideo =
-        videoTracks.find((t) => t.id !== scrVideo?.id && !isLikelyScreenTrack(t)) || null;
+    if (prevIds.camVideo !== nextIds.camVideo) {
+      prevIds.camVideo = nextIds.camVideo;
+      setRemoteCamVideoStream(camVideo ? new MediaStream([camVideo]) : null);
     }
-    if (!scrVideo && meta?.isSharingScreen && videoTracks.length >= 2) {
-      scrVideo = videoTracks.find((t) => t.id !== camVideo?.id) || null;
+    if (prevIds.camAudio !== nextIds.camAudio) {
+      prevIds.camAudio = nextIds.camAudio;
+      setRemoteMicAudioStream(camAudio ? new MediaStream([camAudio]) : null);
     }
-    if (!camAudio && audioTracks.length > 0 && (!meta || meta.cameraAudioTrackId !== null || meta.micOn)) {
-      camAudio =
-        audioTracks.find((t) => t.id !== scrAudio?.id && !isLikelyScreenTrack(t)) || null;
+    if (prevIds.scrVideo !== nextIds.scrVideo) {
+      prevIds.scrVideo = nextIds.scrVideo;
+      setRemoteScreenVideoStream(scrVideo ? new MediaStream([scrVideo]) : null);
     }
-
-    setRemoteCamVideoStream(camVideo ? new MediaStream([camVideo]) : null);
-    setRemoteMicAudioStream(camAudio ? new MediaStream([camAudio]) : null);
-    setRemoteScreenVideoStream(scrVideo ? new MediaStream([scrVideo]) : null);
-    setRemoteScreenAudioStream(scrAudio ? new MediaStream([scrAudio]) : null);
+    if (prevIds.scrAudio !== nextIds.scrAudio) {
+      prevIds.scrAudio = nextIds.scrAudio;
+      setRemoteScreenAudioStream(scrAudio ? new MediaStream([scrAudio]) : null);
+    }
   }, []);
 
-  // Attach persistent remote audio tracks so Video Off NEVER cuts off audio!
+  // Attach persistent remote audio tracks — NEVER clear srcObject on mute (fixes Safari audio loss!)
   useEffect(() => {
     const el = remoteMicAudioRef.current;
     if (!el) return;
-    if (remoteMicAudioStream && !speakerMuted) {
+    if (el.srcObject !== remoteMicAudioStream) {
       el.srcObject = remoteMicAudioStream;
-      el.muted = false;
+    }
+    el.muted = speakerMuted;
+    el.volume = speakerMuted ? 0 : 1;
+    if (remoteMicAudioStream && !speakerMuted) {
       const p = el.play();
       if (p && typeof p.catch === 'function') {
         p.catch(() => setAutoplayBlocked(true));
       }
-    } else {
-      el.srcObject = null;
     }
   }, [remoteMicAudioStream, speakerMuted]);
 
   useEffect(() => {
     const el = remoteScreenAudioRef.current;
     if (!el) return;
-    if (remoteScreenAudioStream && !speakerMuted) {
+    if (el.srcObject !== remoteScreenAudioStream) {
       el.srcObject = remoteScreenAudioStream;
-      el.muted = false;
+    }
+    el.muted = speakerMuted;
+    el.volume = speakerMuted ? 0 : 1;
+    if (remoteScreenAudioStream && !speakerMuted) {
       const p = el.play();
       if (p && typeof p.catch === 'function') {
         p.catch(() => setAutoplayBlocked(true));
       }
-    } else {
-      el.srcObject = null;
     }
   }, [remoteScreenAudioStream, speakerMuted]);
+
+  // Safari / iOS audio unlock inside direct user click
+  const unlockSafariAudio = useCallback(
+    (forceUnmute = false) => {
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          if (!audioCtxRef.current) audioCtxRef.current = new AudioCtx();
+          if (audioCtxRef.current.state === 'suspended') {
+            void audioCtxRef.current.resume();
+          }
+        }
+      } catch {
+        // ignore
+      }
+      const allowPlay = forceUnmute || !speakerMuted;
+      const audioEls = [remoteMicAudioRef.current, remoteScreenAudioRef.current];
+      for (const el of audioEls) {
+        if (!el) continue;
+        el.muted = !allowPlay;
+        el.volume = allowPlay ? 1 : 0;
+        if (el.srcObject && allowPlay) {
+          const p = el.play();
+          if (p && typeof p.catch === 'function') {
+            p.catch(() => setAutoplayBlocked(true));
+          }
+        }
+      }
+      if (allowPlay) setAutoplayBlocked(false);
+    },
+    [speakerMuted]
+  );
+
+  const sendSignalSafe = useCallback(
+    async (
+      type: 'offer' | 'answer' | 'ice-candidate' | 'media-state' | 'ready' | 'ping',
+      payload?: unknown,
+      targetPeerId?: string
+    ) => {
+      try {
+        await sendVideoCallSignal(
+          roomCode,
+          role,
+          {
+            fromPeerId: myPeerIdRef.current,
+            targetPeerId: targetPeerId ?? (remotePeerIdRef.current || undefined),
+            type,
+            payload,
+          },
+          signalingTokenRef.current
+        );
+      } catch {
+        // ignore transient network failure; polling & ICE restart will recover
+      }
+    },
+    [role, roomCode]
+  );
 
   const broadcastMediaState = useCallback(async () => {
     if (!callStartedRef.current) return;
@@ -441,83 +639,77 @@ export function VideoConferenceRoom({
       hasScreenAudio: Boolean(scrAudioTrack && screenAudioRef.current),
     };
 
-    try {
-      await sendVideoCallSignal(roomCode, role, {
-        fromPeerId: myPeerIdRef.current,
-        targetPeerId: remotePeerIdRef.current || undefined,
-        type: 'media-state',
-        payload,
-      });
-    } catch {
-      // ignore transient network failure
-    }
-  }, [role, roomCode]);
+    await sendSignalSafe('media-state', payload);
+  }, [sendSignalSafe]);
 
-  const sendOfferNow = useCallback(async () => {
-    const pc = pcRef.current;
-    const targetPeerId = remotePeerIdRef.current;
-    if (!pc || !targetPeerId || pc.signalingState === 'closed') {
-      renegotiationPendingRef.current = false;
-      renegotiateRetriesRef.current = 0;
-      return;
-    }
-    if (makingOfferRef.current || pc.signalingState !== 'stable') {
-      renegotiationPendingRef.current = true;
-      if (renegotiateRetriesRef.current < 8) {
-        renegotiateRetriesRef.current += 1;
-        if (renegotiateTimerRef.current !== null) {
-          window.clearTimeout(renegotiateTimerRef.current);
-        }
-        renegotiateTimerRef.current = window.setTimeout(() => {
-          renegotiateTimerRef.current = null;
-          void sendOfferNow();
-        }, 200);
+  const sendOfferNow = useCallback(
+    async (iceRestart = false) => {
+      const pc = pcRef.current;
+      const targetPeerId = remotePeerIdRef.current;
+      if (!pc || !targetPeerId || pc.signalingState === 'closed') {
+        renegotiationPendingRef.current = false;
+        renegotiateRetriesRef.current = 0;
+        return;
       }
-      return;
-    }
-    try {
-      makingOfferRef.current = true;
-      renegotiationPendingRef.current = false;
-      await pc.setLocalDescription();
-      if (pc.localDescription) {
-        await sendVideoCallSignal(roomCode, role, {
-          fromPeerId: myPeerIdRef.current,
-          targetPeerId,
-          type: 'offer',
-          payload: pc.localDescription,
-        });
-      }
-      renegotiateRetriesRef.current = 0;
-    } catch {
-      if (renegotiateRetriesRef.current < 5) {
+      if (makingOfferRef.current || pc.signalingState !== 'stable') {
         renegotiationPendingRef.current = true;
-        renegotiateRetriesRef.current += 1;
-        if (renegotiateTimerRef.current !== null) {
-          window.clearTimeout(renegotiateTimerRef.current);
+        if (renegotiateRetriesRef.current < 12) {
+          renegotiateRetriesRef.current += 1;
+          if (renegotiateTimerRef.current !== null) {
+            window.clearTimeout(renegotiateTimerRef.current);
+          }
+          renegotiateTimerRef.current = window.setTimeout(() => {
+            renegotiateTimerRef.current = null;
+            void sendOfferNow(iceRestart);
+          }, 220);
         }
-        renegotiateTimerRef.current = window.setTimeout(() => {
-          renegotiateTimerRef.current = null;
-          void sendOfferNow();
-        }, 250);
+        return;
       }
-    } finally {
-      makingOfferRef.current = false;
-    }
-  }, [role, roomCode]);
+      try {
+        makingOfferRef.current = true;
+        renegotiationPendingRef.current = false;
+        // Explicit createOffer + setLocalDescription works on 100% of browsers (incl. older Safari/iOS WebView!)
+        const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+        await pc.setLocalDescription(offer);
+        if (pc.localDescription) {
+          await sendSignalSafe('offer', pc.localDescription, targetPeerId);
+        }
+        renegotiateRetriesRef.current = 0;
+      } catch {
+        if (renegotiateRetriesRef.current < 6) {
+          renegotiationPendingRef.current = true;
+          renegotiateRetriesRef.current += 1;
+          if (renegotiateTimerRef.current !== null) {
+            window.clearTimeout(renegotiateTimerRef.current);
+          }
+          renegotiateTimerRef.current = window.setTimeout(() => {
+            renegotiateTimerRef.current = null;
+            void sendOfferNow(iceRestart);
+          }, 280);
+        }
+      } finally {
+        makingOfferRef.current = false;
+      }
+    },
+    [sendSignalSafe]
+  );
 
-  const scheduleRenegotiation = useCallback(() => {
-    renegotiationPendingRef.current = true;
-    renegotiateRetriesRef.current = 0;
-    if (renegotiateTimerRef.current !== null) {
-      window.clearTimeout(renegotiateTimerRef.current);
-    }
-    renegotiateTimerRef.current = window.setTimeout(() => {
-      renegotiateTimerRef.current = null;
-      void sendOfferNow();
-    }, 80);
-  }, [sendOfferNow]);
+  const scheduleRenegotiation = useCallback(
+    (iceRestart = false) => {
+      renegotiationPendingRef.current = true;
+      renegotiateRetriesRef.current = 0;
+      if (renegotiateTimerRef.current !== null) {
+        window.clearTimeout(renegotiateTimerRef.current);
+      }
+      renegotiateTimerRef.current = window.setTimeout(() => {
+        renegotiateTimerRef.current = null;
+        void sendOfferNow(iceRestart);
+      }, 90);
+    },
+    [sendOfferNow]
+  );
 
-  // 1. Load authorized room config
+  // 1. Load authorized room config (+ HMAC signaling token for cookie-free iframe/Safari auth!)
   useEffect(() => {
     let active = true;
     setLoadingRoom(true);
@@ -539,13 +731,41 @@ export function VideoConferenceRoom({
     };
   }, [roomCode, role]);
 
+  // Helper to push a newly acquired local track into the active transceiver sender
+  const replaceOrAddLocalTrack = useCallback(
+    async (kind: 'audio' | 'video', track: MediaStreamTrack, stream: MediaStream) => {
+      const pc = pcRef.current;
+      if (!pc || pc.signalingState === 'closed') return;
+      const trRef = kind === 'audio' ? camAudioTransceiverRef : camVideoTransceiverRef;
+      const tr = trRef.current;
+      if (tr && tr.sender) {
+        try {
+          tr.direction = 'sendrecv';
+        } catch {
+          // ignore
+        }
+        await tr.sender.replaceTrack(track);
+        scheduleRenegotiation();
+      } else {
+        const addedTr = pc.addTransceiver(track, {
+          direction: 'sendrecv',
+          streams: [stream],
+        });
+        trRef.current = addedTr;
+        scheduleRenegotiation();
+      }
+    },
+    [scheduleRenegotiation]
+  );
+
   // 2. Request camera & microphone permissions immediately on open
   const requestMediaPermissions = useCallback(
     async (preferredFacing: 'user' | 'environment' = 'user') => {
       if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
         setPermissionState('denied');
+        setShowOpenTabHint(inIframe);
         setPermissionMessage(
-          'Camera and microphone require HTTPS and a modern browser (Safari, Chrome, or Edge).'
+          'Camera and microphone require HTTPS and a modern browser (Chrome, Edge, or Safari).'
         );
         return null;
       }
@@ -582,18 +802,28 @@ export function VideoConferenceRoom({
 
         stopOld(localCamRef.current);
         localCamRef.current = stream;
-        const hasAudio = stream.getAudioTracks().length > 0;
-        const hasVideo = stream.getVideoTracks().length > 0;
-        micOnRef.current = hasAudio;
-        camOnRef.current = hasVideo;
-        setMicOn(hasAudio);
-        setCamOn(hasVideo);
+        const aTrack = stream.getAudioTracks()[0] || null;
+        const vTrack = stream.getVideoTracks()[0] || null;
+        micOnRef.current = Boolean(aTrack);
+        camOnRef.current = Boolean(vTrack);
+        setMicOn(Boolean(aTrack));
+        setCamOn(Boolean(vTrack));
         refreshLocalPreview();
         setPermissionState('granted');
+        setShowOpenTabHint(false);
+
+        if (pcRef.current && pcRef.current.signalingState !== 'closed') {
+          if (aTrack) await replaceOrAddLocalTrack('audio', aTrack, stream);
+          if (vTrack) await replaceOrAddLocalTrack('video', vTrack, stream);
+          void broadcastMediaState();
+        }
         return stream;
       } catch (bothErr) {
         try {
-          const audioOnly = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          const audioOnly = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+            video: false,
+          });
           stopOld(localCamRef.current);
           localCamRef.current = audioOnly;
           micOnRef.current = true;
@@ -603,8 +833,13 @@ export function VideoConferenceRoom({
           refreshLocalPreview();
           setPermissionState('partial');
           setPermissionMessage(
-            'Microphone is ready, but camera could not be opened. You can tap Video On anytime to retry.'
+            'Microphone is ready! Camera could not be opened — you can still hear and talk, or tap Video On anytime.'
           );
+          const aTrack = audioOnly.getAudioTracks()[0];
+          if (aTrack && pcRef.current && pcRef.current.signalingState !== 'closed') {
+            await replaceOrAddLocalTrack('audio', aTrack, audioOnly);
+            void broadcastMediaState();
+          }
           return audioOnly;
         } catch {
           try {
@@ -621,8 +856,13 @@ export function VideoConferenceRoom({
             refreshLocalPreview();
             setPermissionState('partial');
             setPermissionMessage(
-              'Camera is ready, but microphone could not be opened. You can tap Unmute anytime to retry.'
+              'Camera is ready! Microphone could not be opened — tap Unmute anytime to retry.'
             );
+            const vTrack = videoOnly.getVideoTracks()[0];
+            if (vTrack && pcRef.current && pcRef.current.signalingState !== 'closed') {
+              await replaceOrAddLocalTrack('video', vTrack, videoOnly);
+              void broadcastMediaState();
+            }
             return videoOnly;
           } catch {
             micOnRef.current = false;
@@ -631,49 +871,20 @@ export function VideoConferenceRoom({
             setCamOn(false);
             refreshLocalPreview();
             setPermissionState('denied');
+            setShowOpenTabHint(inIframe);
             setPermissionMessage(describeMediaError(bothErr, 'camera'));
             return null;
           }
         }
       }
     },
-    [refreshLocalPreview]
+    [broadcastMediaState, inIframe, refreshLocalPreview, replaceOrAddLocalTrack]
   );
 
   useEffect(() => {
     if (!roomAccess) return;
     void requestMediaPermissions('user');
   }, [roomAccess, requestMediaPermissions]);
-
-  // Safari / iOS audio unlock inside direct user click
-  const unlockSafariAudio = useCallback(
-    (forceUnmute = false) => {
-      try {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          if (!audioCtxRef.current) audioCtxRef.current = new AudioCtx();
-          if (audioCtxRef.current.state === 'suspended') {
-            void audioCtxRef.current.resume();
-          }
-        }
-      } catch {
-        // ignore
-      }
-      const allowPlay = forceUnmute || !speakerMuted;
-      const audioEls = [remoteMicAudioRef.current, remoteScreenAudioRef.current];
-      for (const el of audioEls) {
-        if (el && el.srcObject && allowPlay) {
-          el.muted = false;
-          const p = el.play();
-          if (p && typeof p.catch === 'function') p.catch(() => {});
-        }
-      }
-      setAutoplayBlocked(false);
-    },
-    [speakerMuted]
-  );
 
   const cleanupPeerConnection = useCallback(() => {
     if (renegotiateTimerRef.current !== null) {
@@ -686,8 +897,8 @@ export function VideoConferenceRoom({
       // ignore
     }
     pcRef.current = null;
-    camVideoSenderRef.current = null;
-    camAudioSenderRef.current = null;
+    camVideoTransceiverRef.current = null;
+    camAudioTransceiverRef.current = null;
     screenSendersRef.current = [];
     pendingIceRef.current = [];
     makingOfferRef.current = false;
@@ -696,21 +907,52 @@ export function VideoConferenceRoom({
     renegotiateRetriesRef.current = 0;
     remoteTracksByIdRef.current.clear();
     remoteStreamByTrackIdRef.current.clear();
+    activeRemoteTrackIdsRef.current = {
+      camVideo: '',
+      camAudio: '',
+      scrVideo: '',
+      scrAudio: '',
+    };
     setRemoteCamVideoStream(null);
     setRemoteMicAudioStream(null);
     setRemoteScreenVideoStream(null);
     setRemoteScreenAudioStream(null);
   }, []);
 
-  const teardownAll = useCallback(() => {
-    callStartedRef.current = false;
+  const stopSignalingTransports = useCallback(() => {
+    if (sseWatchdogRef.current !== null) {
+      window.clearTimeout(sseWatchdogRef.current);
+      sseWatchdogRef.current = null;
+    }
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    sseConnectedRef.current = false;
     try {
       esRef.current?.close();
     } catch {
       // ignore
     }
     esRef.current = null;
+  }, []);
+
+  const teardownAll = useCallback(() => {
+    callStartedRef.current = false;
+    stopSignalingTransports();
     cleanupPeerConnection();
+    if (micMeterRafRef.current !== null) {
+      cancelAnimationFrame(micMeterRafRef.current);
+      micMeterRafRef.current = null;
+    }
+    if (micMeterCtxRef.current) {
+      try {
+        void micMeterCtxRef.current.close();
+      } catch {
+        // ignore
+      }
+      micMeterCtxRef.current = null;
+    }
     localScreenRef.current?.getTracks().forEach((t) => t.stop());
     localScreenRef.current = null;
     localCamRef.current?.getTracks().forEach((t) => t.stop());
@@ -723,7 +965,8 @@ export function VideoConferenceRoom({
       }
       audioCtxRef.current = null;
     }
-  }, [cleanupPeerConnection]);
+    void leaveVideoCallRoom(roomCode, role, myPeerIdRef.current, signalingTokenRef.current);
+  }, [cleanupPeerConnection, role, roomCode, stopSignalingTransports]);
 
   useEffect(() => {
     return () => {
@@ -738,20 +981,33 @@ export function VideoConferenceRoom({
     return () => window.clearInterval(id);
   }, [phase]);
 
+  // Always attach sendrecv audio & video transceivers so even a mic-less/cam-less device can receive audio & video!
   const attachLocalTracksToPc = useCallback((pc: RTCPeerConnection) => {
-    camVideoSenderRef.current = null;
-    camAudioSenderRef.current = null;
     screenSendersRef.current = [];
-
     const cam = localCamRef.current;
-    if (cam) {
-      for (const track of cam.getTracks()) {
-        if (track.readyState !== 'live') continue;
-        if (pc.getSenders().some((s) => s.track?.id === track.id)) continue;
-        const sender = pc.addTrack(track, cam);
-        if (track.kind === 'video') camVideoSenderRef.current = sender;
-        if (track.kind === 'audio') camAudioSenderRef.current = sender;
-      }
+    const audioTrack = cam?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+    const videoTrack = cam?.getVideoTracks().find((t) => t.readyState === 'live') || null;
+
+    if (audioTrack && cam) {
+      camAudioTransceiverRef.current = pc.addTransceiver(audioTrack, {
+        direction: 'sendrecv',
+        streams: [cam],
+      });
+    } else {
+      camAudioTransceiverRef.current = pc.addTransceiver('audio', {
+        direction: 'sendrecv',
+      });
+    }
+
+    if (videoTrack && cam) {
+      camVideoTransceiverRef.current = pc.addTransceiver(videoTrack, {
+        direction: 'sendrecv',
+        streams: [cam],
+      });
+    } else {
+      camVideoTransceiverRef.current = pc.addTransceiver('video', {
+        direction: 'sendrecv',
+      });
     }
 
     const scr = localScreenRef.current;
@@ -773,19 +1029,21 @@ export function VideoConferenceRoom({
       const iceServers = roomAccessRef.current?.iceServers || [
         { urls: 'stun:stun.l.google.com:19302' },
         { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:stun2.l.google.com:19302' },
         { urls: 'stun:stun.cloudflare.com:3478' },
+        { urls: 'stun:global.stun.twilio.com:3478' },
       ];
-      const pc = new RTCPeerConnection({ iceServers, iceCandidatePoolSize: 4 });
+      const pc = new RTCPeerConnection({
+        iceServers,
+        iceCandidatePoolSize: 6,
+        bundlePolicy: 'max-bundle',
+        rtcpMuxPolicy: 'require',
+      });
       pcRef.current = pc;
 
       pc.onicecandidate = (event) => {
         if (!event.candidate) return;
-        void sendVideoCallSignal(roomCode, role, {
-          fromPeerId: myPeerIdRef.current,
-          targetPeerId,
-          type: 'ice-candidate',
-          payload: event.candidate.toJSON(),
-        }).catch(() => {});
+        void sendSignalSafe('ice-candidate', event.candidate.toJSON(), targetPeerId);
       };
 
       pc.ontrack = (event) => {
@@ -800,8 +1058,17 @@ export function VideoConferenceRoom({
           remoteStreamByTrackIdRef.current.delete(track.id);
           syncRemoteStreams();
         };
-        track.onunmute = () => syncRemoteStreams();
-        track.onmute = () => syncRemoteStreams();
+        track.onunmute = () => {
+          syncRemoteStreams();
+          // Ensure audio playback resumes cleanly on Safari when remote track unmutes
+          if (track.kind === 'audio' && !speakerMuted) {
+            const el = remoteMicAudioRef.current;
+            if (el && el.srcObject) {
+              const p = el.play();
+              if (p && typeof p.catch === 'function') p.catch(() => setAutoplayBlocked(true));
+            }
+          }
+        };
         syncRemoteStreams();
       };
 
@@ -809,6 +1076,7 @@ export function VideoConferenceRoom({
         const state = pc.connectionState;
         if (state === 'connected') {
           setConnectionStatus('connected');
+          setShowSlowConnectHelp(false);
           void broadcastMediaState();
         } else if (state === 'connecting' || state === 'new') {
           setConnectionStatus('connecting');
@@ -816,13 +1084,21 @@ export function VideoConferenceRoom({
           setConnectionStatus('reconnecting');
         } else if (state === 'failed') {
           setConnectionStatus('reconnecting');
-          try {
-            pc.restartIce();
-          } catch {
-            // ignore
-          }
+          scheduleRenegotiation(true);
         } else if (state === 'closed') {
           setConnectionStatus('waiting');
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        const state = pc.iceConnectionState;
+        if (state === 'connected' || state === 'completed') {
+          setConnectionStatus('connected');
+          setShowSlowConnectHelp(false);
+          void broadcastMediaState();
+        } else if (state === 'failed') {
+          setConnectionStatus('reconnecting');
+          scheduleRenegotiation(true);
         }
       };
 
@@ -837,65 +1113,31 @@ export function VideoConferenceRoom({
       attachLocalTracksToPc,
       broadcastMediaState,
       cleanupPeerConnection,
-      role,
-      roomCode,
       scheduleRenegotiation,
+      sendSignalSafe,
+      speakerMuted,
       syncRemoteStreams,
     ]
   );
 
-  // Join call: unlock Safari audio & connect SSE signaling
-  const handleJoinCall = useCallback(() => {
-    if (!roomAccess) return;
-    unlockSafariAudio();
-    callStartedRef.current = true;
-    setPhase('incall');
-    setConnectionStatus('waiting');
-
-    const myId = myPeerIdRef.current;
-    const sseUrl = `/api/video-call/rooms/${encodeURIComponent(roomCode)}/events?peerId=${encodeURIComponent(
-      myId
-    )}&asRole=${encodeURIComponent(role)}`;
-
-    try {
-      esRef.current?.close();
-    } catch {
-      // ignore
-    }
-
-    const es = new EventSource(sseUrl, { withCredentials: true });
-    esRef.current = es;
-
-    es.addEventListener('connected', (evt) => {
-      try {
-        const data = JSON.parse((evt as MessageEvent).data) as {
-          peers: Array<{ peerId: string; role: string; displayName: string }>;
-        };
-        const others = (data.peers || []).filter((p) => p.peerId !== myId);
-        if (others.length > 0) {
-          const target = others[others.length - 1];
-          remotePeerNameRef.current = target.displayName;
-          setRemotePeerName(target.displayName);
-          setRemotePeerRole(target.role);
-          setConnectionStatus('connecting');
-          createPeerConnection(target.peerId);
-          void broadcastMediaState();
-          // Ensure offer fires even if zero local tracks were available
-          scheduleRenegotiation();
+  // Unified handler for signaling events from BOTH SSE and HTTP polling (deduplicated by seq!)
+  const processRoomEvent = useCallback(
+    async (eventName: string, rawData: unknown, seq?: number) => {
+      if (seq && seq > 0) {
+        if (seenSeqsRef.current.has(seq)) return;
+        seenSeqsRef.current.add(seq);
+        if (seq > lastSeqRef.current) lastSeqRef.current = seq;
+        if (seenSeqsRef.current.size > 400) {
+          const sorted = Array.from(seenSeqsRef.current).sort((a, b) => a - b);
+          seenSeqsRef.current = new Set(sorted.slice(-200));
         }
-      } catch {
-        // ignore parse error
       }
-    });
 
-    es.addEventListener('peer-joined', (evt) => {
-      try {
-        const data = JSON.parse((evt as MessageEvent).data) as {
-          peerId: string;
-          role: string;
-          displayName: string;
-        };
-        if (data.peerId === myId) return;
+      const myId = myPeerIdRef.current;
+
+      if (eventName === 'peer-joined') {
+        const data = rawData as { peerId: string; role: string; displayName: string };
+        if (!data || data.peerId === myId) return;
         remotePeerNameRef.current = data.displayName;
         setRemotePeerName(data.displayName);
         setRemotePeerRole(data.role);
@@ -904,15 +1146,12 @@ export function VideoConferenceRoom({
         void broadcastMediaState();
         scheduleRenegotiation();
         onNotify?.('info', `${data.displayName} joined the video call.`);
-      } catch {
-        // ignore
+        return;
       }
-    });
 
-    es.addEventListener('peer-left', (evt) => {
-      try {
-        const data = JSON.parse((evt as MessageEvent).data) as { peerId: string };
-        if (remotePeerIdRef.current === data.peerId) {
+      if (eventName === 'peer-left') {
+        const data = rawData as { peerId: string };
+        if (data && remotePeerIdRef.current === data.peerId) {
           cleanupPeerConnection();
           remotePeerIdRef.current = null;
           remotePeerNameRef.current = null;
@@ -923,21 +1162,12 @@ export function VideoConferenceRoom({
           setConnectionStatus('waiting');
           onNotify?.('info', 'The other participant left the call.');
         }
-      } catch {
-        // ignore
+        return;
       }
-    });
 
-    es.addEventListener('signal', async (evt) => {
-      try {
-        const env = JSON.parse((evt as MessageEvent).data) as {
-          fromPeerId: string;
-          fromRole: string;
-          fromName: string;
-          type: string;
-          payload: unknown;
-        };
-        if (env.fromPeerId === myId) return;
+      if (eventName === 'signal') {
+        const env = rawData as SignalEnvelope;
+        if (!env || env.fromPeerId === myId) return;
 
         if (!remotePeerNameRef.current && env.fromName) {
           remotePeerNameRef.current = env.fromName;
@@ -969,20 +1199,21 @@ export function VideoConferenceRoom({
           ignoreOfferRef.current = !isPoliteRef.current && offerCollision;
           if (ignoreOfferRef.current) return;
 
+          // CRITICAL: Sequential await (NOT Promise.all) so Safari never throws InvalidStateError!
           if (offerCollision && isPoliteRef.current && pc.signalingState !== 'stable') {
-            await Promise.all([
-              pc.setLocalDescription({ type: 'rollback' }),
-              pc.setRemoteDescription(desc),
-            ]);
-          } else {
-            await pc.setRemoteDescription(desc);
+            try {
+              await pc.setLocalDescription({ type: 'rollback' });
+            } catch {
+              // ignore if browser already rolled back
+            }
           }
+          await pc.setRemoteDescription(new RTCSessionDescription(desc));
 
           while (pendingIceRef.current.length > 0) {
             const candidate = pendingIceRef.current.shift();
             if (candidate) {
               try {
-                await pc.addIceCandidate(candidate);
+                await pc.addIceCandidate(new RTCIceCandidate(candidate));
               } catch {
                 // ignore stale candidate
               }
@@ -990,14 +1221,10 @@ export function VideoConferenceRoom({
           }
 
           if (env.type === 'offer') {
-            await pc.setLocalDescription();
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
             if (pc.localDescription) {
-              await sendVideoCallSignal(roomCode, role, {
-                fromPeerId: myId,
-                targetPeerId: env.fromPeerId,
-                type: 'answer',
-                payload: pc.localDescription,
-              });
+              await sendSignalSafe('answer', pc.localDescription, env.fromPeerId);
             }
           }
           syncRemoteStreams();
@@ -1009,7 +1236,7 @@ export function VideoConferenceRoom({
           const candidate = env.payload as RTCIceCandidateInit;
           if (pc.remoteDescription && pc.remoteDescription.type) {
             try {
-              await pc.addIceCandidate(candidate);
+              await pc.addIceCandidate(new RTCIceCandidate(candidate));
             } catch {
               // ignore transient ICE failure
             }
@@ -1017,28 +1244,169 @@ export function VideoConferenceRoom({
             pendingIceRef.current.push(candidate);
           }
         }
+      }
+    },
+    [
+      broadcastMediaState,
+      cleanupPeerConnection,
+      createPeerConnection,
+      onNotify,
+      scheduleRenegotiation,
+      sendSignalSafe,
+      syncRemoteStreams,
+    ]
+  );
+
+  // Start HTTP polling fallback automatically whenever SSE is unavailable or slow
+  const startPollingFallback = useCallback(() => {
+    if (pollTimerRef.current !== null || !callStartedRef.current) return;
+
+    const runPoll = async () => {
+      if (!callStartedRef.current) return;
+      try {
+        const res = await pollVideoCallEvents(
+          roomCode,
+          role,
+          myPeerIdRef.current,
+          lastSeqRef.current,
+          signalingTokenRef.current
+        );
+        // Handle peer discovery if we haven't connected to anyone yet
+        if (!remotePeerIdRef.current && res.peers && res.peers.length > 0) {
+          const target = res.peers[res.peers.length - 1];
+          remotePeerNameRef.current = target.displayName;
+          setRemotePeerName(target.displayName);
+          setRemotePeerRole(target.role);
+          setConnectionStatus('connecting');
+          createPeerConnection(target.peerId);
+          void broadcastMediaState();
+          scheduleRenegotiation();
+        }
+        if (res.events && res.events.length > 0) {
+          for (const ev of res.events) {
+            await processRoomEvent(ev.event, ev.data, ev.seq);
+          }
+        }
       } catch {
-        // keep SSE stream alive
+        // retry on next tick
+      }
+    };
+
+    void runPoll();
+    pollTimerRef.current = window.setInterval(() => {
+      void runPoll();
+    }, 650);
+  }, [broadcastMediaState, createPeerConnection, processRoomEvent, role, roomCode, scheduleRenegotiation]);
+
+  const startSignaling = useCallback(() => {
+    stopSignalingTransports();
+    const myId = myPeerIdRef.current;
+    const sig = signalingTokenRef.current;
+    const params = new URLSearchParams({ peerId: myId, asRole: role });
+    if (sig) params.set('sig', sig);
+    const sseUrl = `/api/video-call/rooms/${encodeURIComponent(roomCode)}/events?${params.toString()}`;
+
+    const es = new EventSource(sseUrl, { withCredentials: true });
+    esRef.current = es;
+
+    // Watchdog: if SSE doesn't connect within 1.5s (e.g. proxy buffering / Safari ITP), launch polling too!
+    sseWatchdogRef.current = window.setTimeout(() => {
+      if (!sseConnectedRef.current && callStartedRef.current) {
+        startPollingFallback();
+      }
+    }, 1500);
+
+    es.addEventListener('connected', (evt) => {
+      sseConnectedRef.current = true;
+      try {
+        const data = JSON.parse((evt as MessageEvent).data) as {
+          peers: Array<{ peerId: string; role: string; displayName: string }>;
+          currentSeq?: number;
+        };
+        if (typeof data.currentSeq === 'number' && data.currentSeq > lastSeqRef.current) {
+          lastSeqRef.current = data.currentSeq;
+        }
+        const others = (data.peers || []).filter((p) => p.peerId !== myId);
+        if (others.length > 0) {
+          const target = others[others.length - 1];
+          remotePeerNameRef.current = target.displayName;
+          setRemotePeerName(target.displayName);
+          setRemotePeerRole(target.role);
+          setConnectionStatus('connecting');
+          createPeerConnection(target.peerId);
+          void broadcastMediaState();
+          scheduleRenegotiation();
+        }
+      } catch {
+        // ignore parse error
+      }
+    });
+
+    es.addEventListener('peer-joined', (evt) => {
+      try {
+        const data = JSON.parse((evt as MessageEvent).data) as Record<string, unknown>;
+        void processRoomEvent('peer-joined', data, Number(data._seq || 0) || undefined);
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('peer-left', (evt) => {
+      try {
+        const data = JSON.parse((evt as MessageEvent).data) as Record<string, unknown>;
+        void processRoomEvent('peer-left', data, Number(data._seq || 0) || undefined);
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('signal', (evt) => {
+      try {
+        const data = JSON.parse((evt as MessageEvent).data) as SignalEnvelope;
+        void processRoomEvent('signal', data, Number(data._seq || 0) || undefined);
+      } catch {
+        // ignore
       }
     });
 
     es.onerror = () => {
+      sseConnectedRef.current = false;
       if (callStartedRef.current) {
-        setConnectionStatus('reconnecting');
+        startPollingFallback();
       }
     };
   }, [
     broadcastMediaState,
-    cleanupPeerConnection,
     createPeerConnection,
-    onNotify,
+    processRoomEvent,
     role,
-    roomAccess,
     roomCode,
     scheduleRenegotiation,
-    syncRemoteStreams,
-    unlockSafariAudio,
+    startPollingFallback,
+    stopSignalingTransports,
   ]);
+
+  const handleJoinCall = useCallback(() => {
+    if (!roomAccess) return;
+    unlockSafariAudio(true);
+    callStartedRef.current = true;
+    setPhase('incall');
+    setConnectionStatus('waiting');
+    startSignaling();
+  }, [roomAccess, startSignaling, unlockSafariAudio]);
+
+  const handleManualReconnect = useCallback(() => {
+    setInlineNotice(null);
+    setShowSlowConnectHelp(false);
+    setConnectionStatus('reconnecting');
+    unlockSafariAudio(true);
+    startSignaling();
+    if (pcRef.current && remotePeerIdRef.current) {
+      scheduleRenegotiation(true);
+    }
+    void broadcastMediaState();
+    onNotify?.('info', 'Reconnecting video call…');
+  }, [broadcastMediaState, onNotify, scheduleRenegotiation, startSignaling, unlockSafariAudio]);
 
   // ==========================================
   // MUTE / UNMUTE (RE-REQUESTS MIC IF NEEDED)
@@ -1049,9 +1417,8 @@ export function VideoConferenceRoom({
     let audioTrack = cam?.getAudioTracks().find((t) => t.readyState === 'live') || null;
 
     if (!audioTrack) {
-      // If user wants to turn mic ON and no live track exists, ask browser for mic right now!
       if (!navigator.mediaDevices?.getUserMedia) {
-        showError('Microphone access is not available in this browser.');
+        showError('Microphone access is not available in this browser.', inIframe);
         return;
       }
       try {
@@ -1078,22 +1445,14 @@ export function VideoConferenceRoom({
           });
           cam.addTrack(audioTrack);
         }
-        const pc = pcRef.current;
-        if (pc && pc.signalingState !== 'closed') {
-          if (camAudioSenderRef.current) {
-            await camAudioSenderRef.current.replaceTrack(audioTrack);
-          } else {
-            camAudioSenderRef.current = pc.addTrack(audioTrack, cam);
-            scheduleRenegotiation();
-          }
-        }
+        await replaceOrAddLocalTrack('audio', audioTrack, cam);
         micOnRef.current = true;
         setMicOn(true);
         refreshLocalPreview();
         void broadcastMediaState();
         return;
       } catch (err) {
-        showError(describeMediaError(err, 'mic'));
+        showError(describeMediaError(err, 'mic'), inIframe);
         return;
       }
     }
@@ -1104,8 +1463,9 @@ export function VideoConferenceRoom({
     });
     micOnRef.current = next;
     setMicOn(next);
+    if (!next) setMicLevel(0);
     void broadcastMediaState();
-  }, [broadcastMediaState, refreshLocalPreview, scheduleRenegotiation, showError]);
+  }, [broadcastMediaState, inIframe, refreshLocalPreview, replaceOrAddLocalTrack, showError]);
 
   // ==========================================
   // VIDEO OFF / ON (RE-REQUESTS CAMERA IF NEEDED)
@@ -1117,7 +1477,7 @@ export function VideoConferenceRoom({
 
     if (!videoTrack) {
       if (!navigator.mediaDevices?.getUserMedia) {
-        showError('Camera access is not available in this browser.');
+        showError('Camera access is not available in this browser.', inIframe);
         return;
       }
       try {
@@ -1140,22 +1500,14 @@ export function VideoConferenceRoom({
           });
           cam.addTrack(videoTrack);
         }
-        const pc = pcRef.current;
-        if (pc && pc.signalingState !== 'closed') {
-          if (camVideoSenderRef.current) {
-            await camVideoSenderRef.current.replaceTrack(videoTrack);
-          } else {
-            camVideoSenderRef.current = pc.addTrack(videoTrack, cam);
-            scheduleRenegotiation();
-          }
-        }
+        await replaceOrAddLocalTrack('video', videoTrack, cam);
         camOnRef.current = true;
         setCamOn(true);
         refreshLocalPreview();
         void broadcastMediaState();
         return;
       } catch (err) {
-        showError(describeMediaError(err, 'camera'));
+        showError(describeMediaError(err, 'camera'), inIframe);
         return;
       }
     }
@@ -1167,7 +1519,7 @@ export function VideoConferenceRoom({
     camOnRef.current = next;
     setCamOn(next);
     void broadcastMediaState();
-  }, [broadcastMediaState, refreshLocalPreview, scheduleRenegotiation, showError]);
+  }, [broadcastMediaState, inIframe, refreshLocalPreview, replaceOrAddLocalTrack, showError]);
 
   // Flip front / rear camera (Mobile / iPhone)
   const handleFlipCamera = useCallback(async () => {
@@ -1183,35 +1535,25 @@ export function VideoConferenceRoom({
 
       const cam = localCamRef.current || new MediaStream();
       localCamRef.current = cam;
-      const oldVideoTracks = cam.getVideoTracks();
-      oldVideoTracks.forEach((t) => {
+      cam.getVideoTracks().forEach((t) => {
         cam.removeTrack(t);
         t.stop();
       });
       cam.addTrack(newVideoTrack);
       newVideoTrack.enabled = camOnRef.current;
 
-      const pc = pcRef.current;
-      if (pc && pc.signalingState !== 'closed') {
-        if (camVideoSenderRef.current) {
-          await camVideoSenderRef.current.replaceTrack(newVideoTrack);
-        } else {
-          camVideoSenderRef.current = pc.addTrack(newVideoTrack, cam);
-          scheduleRenegotiation();
-        }
-      }
-
+      await replaceOrAddLocalTrack('video', newVideoTrack, cam);
       facingModeRef.current = nextFacing;
       setFacingMode(nextFacing);
       refreshLocalPreview();
       void broadcastMediaState();
     } catch (err) {
-      showError(describeMediaError(err, 'camera'));
+      showError(describeMediaError(err, 'camera'), inIframe);
     }
-  }, [broadcastMediaState, refreshLocalPreview, scheduleRenegotiation, showError]);
+  }, [broadcastMediaState, inIframe, refreshLocalPreview, replaceOrAddLocalTrack, showError]);
 
   // ==========================================
-  // SCREEN SHARING WITH AUDIO (RELIABLE RENEGOTIATION)
+  // SCREEN SHARING WITH AUDIO (CROSS-BROWSER + SMART FALLBACK)
   // ==========================================
   const stopScreenShare = useCallback(() => {
     const scr = localScreenRef.current;
@@ -1247,6 +1589,8 @@ export function VideoConferenceRoom({
 
   const handleToggleScreenShare = useCallback(async () => {
     setInlineNotice(null);
+    setShowOpenTabHint(false);
+
     if (isSharingRef.current) {
       stopScreenShare();
       return;
@@ -1254,9 +1598,9 @@ export function VideoConferenceRoom({
 
     if (!hasDisplayMediaApi()) {
       showError(
-        isIOSBrowser()
-          ? 'Apple Safari on iPhone/iPad blocks web screen sharing. Use the Flip Camera button to show charts, or join from Mac/Windows/Android to share your screen.'
-          : 'Screen sharing is not supported in this browser.'
+        isIOS
+          ? 'Apple iPhone/iPad Safari does not support web screen sharing. Use the Flip Camera button to show charts, or join from laptop/Android to share your screen.'
+          : 'Screen sharing is not supported in this browser. Open this link in latest Chrome, Edge, or macOS Safari.'
       );
       return;
     }
@@ -1266,7 +1610,6 @@ export function VideoConferenceRoom({
 
     try {
       try {
-        // Simple cross-browser constraints work reliably across Chrome, Edge, Brave & macOS Safari
         screenStream = await navigator.mediaDevices.getDisplayMedia({
           video: true,
           audio: true,
@@ -1274,12 +1617,16 @@ export function VideoConferenceRoom({
         audioCaptured = screenStream.getAudioTracks().length > 0;
       } catch (firstErr) {
         const name = (firstErr as { name?: string })?.name || '';
-        const msg = (firstErr as { message?: string })?.message || '';
-        if (name === 'NotAllowedError' || name === 'AbortError' || /display-capture/i.test(msg)) {
+        // If embedded preview policy blocks display-capture or user clicked Cancel, report clearly
+        if (isDisplayCapturePolicyError(firstErr)) {
+          showError(describeMediaError(firstErr, 'screen'), true);
+          return;
+        }
+        if (name === 'AbortError' || (name === 'NotAllowedError' && !inIframe)) {
           showError(describeMediaError(firstErr, 'screen'));
           return;
         }
-        // Fallback without audio when a browser rejects audio capture for screen share
+        // Fallback cleanly without audio if browser rejected audio capture constraint
         screenStream = await navigator.mediaDevices.getDisplayMedia({
           video: true,
           audio: false,
@@ -1287,18 +1634,12 @@ export function VideoConferenceRoom({
         audioCaptured = false;
       }
     } catch (err) {
-      showError(describeMediaError(err, 'screen'));
+      showError(describeMediaError(err, 'screen'), isDisplayCapturePolicyError(err));
       return;
     }
 
     const videoTrack = screenStream.getVideoTracks()[0];
-    if (!videoTrack) {
-      screenStream.getTracks().forEach((t) => t.stop());
-      showError('No screen video track was selected.');
-      return;
-    }
-
-    if (videoTrack.readyState !== 'live') {
+    if (!videoTrack || videoTrack.readyState !== 'live') {
       screenStream.getTracks().forEach((t) => t.stop());
       showError('Selected screen stream ended immediately. Please try sharing again.');
       return;
@@ -1323,6 +1664,9 @@ export function VideoConferenceRoom({
     setIsSharingScreen(true);
     setScreenHasAudio(audioCaptured);
 
+    // Send media-state BEFORE renegotiating so receiver already knows exact screen track IDs!
+    await broadcastMediaState();
+
     const pc = pcRef.current;
     if (pc && pc.signalingState !== 'closed') {
       screenSendersRef.current = [];
@@ -1334,16 +1678,26 @@ export function VideoConferenceRoom({
       scheduleRenegotiation();
     }
 
-    await broadcastMediaState();
-    // Re-send metadata once renegotiated so remote assigns exact stream/track IDs
-    window.setTimeout(() => void broadcastMediaState(), 600);
+    window.setTimeout(() => void broadcastMediaState(), 500);
+    window.setTimeout(() => void broadcastMediaState(), 1200);
     onNotify?.(
       'success',
       audioCaptured
         ? 'Sharing your screen with audio.'
-        : 'Sharing your screen. Check "Share tab audio" in your browser picker if you want sound too.'
+        : 'Sharing your screen. Check "Share tab audio" in the picker if you want sound too.'
     );
-  }, [broadcastMediaState, onNotify, scheduleRenegotiation, showError, stopScreenShare]);
+  }, [broadcastMediaState, inIframe, isIOS, onNotify, scheduleRenegotiation, showError, stopScreenShare]);
+
+  const handleCopyPageLink = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      setCopiedLink(true);
+      onNotify?.('success', 'Portal link copied! Open it in Chrome, Edge, or Safari.');
+      window.setTimeout(() => setCopiedLink(false), 2000);
+    } catch {
+      onNotify?.('error', 'Could not copy link automatically.');
+    }
+  }, [onNotify]);
 
   const handleLeaveCall = useCallback(() => {
     teardownAll();
@@ -1360,13 +1714,10 @@ export function VideoConferenceRoom({
     }
   }, []);
 
-  // Sync fullscreen state with native browser events & allow Escape to exit single-window fullscreen
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && focusedTile) {
-        setFocusedTile(null);
-      }
+      if (e.key === 'Escape' && focusedTile) setFocusedTile(null);
     };
     document.addEventListener('fullscreenchange', onFsChange);
     window.addEventListener('keydown', onKeyDown);
@@ -1376,9 +1727,11 @@ export function VideoConferenceRoom({
     };
   }, [focusedTile]);
 
-  // Clear single-window fullscreen cleanly if a shared screen stops
   useEffect(() => {
-    if (focusedTile === 'remote-screen' && (!remoteScreenVideoStream || remoteMeta?.isSharingScreen === false)) {
+    if (
+      focusedTile === 'remote-screen' &&
+      (!remoteScreenVideoStream || remoteMeta?.isSharingScreen === false)
+    ) {
       setFocusedTile(null);
     }
     if (focusedTile === 'local-screen' && (!localScreenStream || !isSharingScreen)) {
@@ -1432,6 +1785,7 @@ export function VideoConferenceRoom({
   const remoteScreenVisible = Boolean(remoteScreenVideoStream && remoteMeta?.isSharingScreen !== false);
   const localScreenVisible = Boolean(localScreenStream && isSharingScreen);
   const anyScreenActive = remoteScreenVisible || localScreenVisible;
+  const currentUrl = typeof window !== 'undefined' ? window.location.href : '/';
 
   // ==========================================
   // LOBBY / PERMISSIONS PRE-JOIN SCREEN
@@ -1489,6 +1843,23 @@ export function VideoConferenceRoom({
                   </div>
                 )}
 
+                {/* Live Mic Meter Badge */}
+                {hasLiveMic && (
+                  <div className="absolute top-3 left-3 z-20 px-2.5 py-1 rounded-lg bg-black/65 text-[11px] font-medium flex items-center gap-2">
+                    {micOn ? (
+                      <Mic className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <MicOff className="w-3.5 h-3.5 text-red-400" />
+                    )}
+                    <div className="w-12 h-1.5 rounded-full bg-white/20 overflow-hidden">
+                      <div
+                        className="h-full bg-emerald-400 transition-all duration-75"
+                        style={{ width: `${Math.round((micOn ? micLevel : 0) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 bg-black/65 backdrop-blur-md px-3 py-2 rounded-2xl border border-white/15">
                   <button
                     type="button"
@@ -1532,16 +1903,39 @@ export function VideoConferenceRoom({
               </div>
 
               {(permissionMessage || inlineNotice) && (
-                <div className="rounded-xl bg-amber-500/15 border border-amber-400/30 p-3 text-xs text-amber-100 flex items-start justify-between gap-3">
+                <div className="rounded-xl bg-amber-500/15 border border-amber-400/30 p-3 text-xs text-amber-100 space-y-2.5">
                   <p className="leading-relaxed">{inlineNotice || permissionMessage}</p>
-                  <button
-                    type="button"
-                    onClick={() => void requestMediaPermissions(facingMode)}
-                    className="shrink-0 min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-400 text-[#19122B] font-semibold inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    Retry
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void requestMediaPermissions(facingMode)}
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg bg-amber-400 text-[#19122B] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Retry
+                    </button>
+                    {(inIframe || showOpenTabHint) && (
+                      <>
+                        <a
+                          href={currentUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white text-[#19122B] font-semibold inline-flex items-center gap-1"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          Open Full Tab
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyPageLink()}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white/15 text-white font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedLink ? 'Copied' : 'Copy Link'}
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
@@ -1554,6 +1948,34 @@ export function VideoConferenceRoom({
                 </p>
               </div>
 
+              {inIframe && !isIOS && (
+                <div className="rounded-xl bg-[#4C1D95]/30 border border-[#A78BFA]/35 p-3.5 text-xs text-[#EDE9FE] space-y-2">
+                  <p className="leading-relaxed">
+                    You are inside an embedded preview window, which can block screen sharing. Open
+                    the portal directly in a full browser tab for best audio, video &amp; screen share.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <a
+                      href={currentUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[34px] px-3 py-1.5 rounded-lg bg-white text-[#250B52] font-semibold inline-flex items-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open Full Tab</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyPageLink()}
+                      className="min-h-[34px] px-3 py-1.5 rounded-lg bg-white/15 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedLink ? 'Copied' : 'Copy Link'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div className="rounded-xl bg-white/5 border border-white/10 p-4 space-y-2.5 text-xs text-white/80">
                 <div className="flex items-start gap-2">
                   <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
@@ -1562,7 +1984,7 @@ export function VideoConferenceRoom({
                 <div className="flex items-start gap-2">
                   <MonitorUp className="w-4 h-4 text-[#C4B5FD] shrink-0 mt-0.5" />
                   <span>
-                    {canDisplayMedia && !isIOSBrowser()
+                    {canDisplayMedia && !isIOS
                       ? 'Both mentor and student can share screens with audio side-by-side.'
                       : 'On iPhone/iPad Safari, you can view shared screens with audio and use Flip Camera to show charts.'}
                   </span>
@@ -1594,14 +2016,14 @@ export function VideoConferenceRoom({
   }
 
   // ==========================================
-  // ACTIVE IN-CALL VIEW (PERSISTENT AUDIO + SIDE-BY-SIDE VIDEO & SCREEN SHARE)
+  // ACTIVE IN-CALL VIEW
   // ==========================================
   return (
     <div
       ref={containerRef}
       className="fixed inset-0 z-[100] bg-[#0B0716] text-white flex flex-col overflow-hidden"
     >
-      {/* Dedicated persistent audio elements so turning Video Off NEVER mutes voice */}
+      {/* Dedicated persistent audio elements — NEVER cleared on speaker mute */}
       <audio ref={remoteMicAudioRef} autoPlay playsInline muted={speakerMuted} />
       <audio ref={remoteScreenAudioRef} autoPlay playsInline muted={speakerMuted} />
 
@@ -1627,6 +2049,16 @@ export function VideoConferenceRoom({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {(connectionStatus === 'reconnecting' || showSlowConnectHelp) && (
+            <button
+              type="button"
+              onClick={handleManualReconnect}
+              className="min-h-[36px] px-3 rounded-lg bg-amber-400 text-[#19122B] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Reconnect</span>
+            </button>
+          )}
           {!isMobile && (
             <button
               type="button"
@@ -1646,16 +2078,39 @@ export function VideoConferenceRoom({
 
       {/* Inline warning/error banner inside active call */}
       {inlineNotice && (
-        <div className="bg-amber-500/20 border-b border-amber-400/30 px-4 py-2 text-xs text-amber-100 flex items-center justify-between gap-3 shrink-0">
-          <span>{inlineNotice}</span>
-          <button
-            type="button"
-            onClick={() => setInlineNotice(null)}
-            className="p-1 text-amber-100/80 hover:text-white cursor-pointer"
-            aria-label="Dismiss notice"
-          >
-            <X className="w-4 h-4" />
-          </button>
+        <div className="bg-amber-500/20 border-b border-amber-400/30 px-4 py-2 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <span className="leading-relaxed">{inlineNotice}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {(showOpenTabHint || inIframe) && (
+              <>
+                <a
+                  href={currentUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2.5 py-1 rounded-lg bg-white text-[#19122B] font-semibold inline-flex items-center gap-1"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  Open Full Tab
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyPageLink()}
+                  className="px-2.5 py-1 rounded-lg bg-white/15 text-white font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedLink ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  {copiedLink ? 'Copied' : 'Copy Link'}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setInlineNotice(null)}
+              className="p-1 text-amber-100/80 hover:text-white cursor-pointer"
+              aria-label="Dismiss notice"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -1882,7 +2337,7 @@ export function VideoConferenceRoom({
                     {remoteMeta && !remoteMeta.camOn
                       ? 'Camera is turned off (audio stays live)'
                       : remotePeerName
-                        ? 'Connecting camera…'
+                        ? 'Connecting camera & voice…'
                         : 'Waiting for the other person to join this room…'}
                   </p>
                 </div>
@@ -1968,7 +2423,14 @@ export function VideoConferenceRoom({
                 )}
               </button>
               <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded-lg bg-black/65 text-xs font-medium flex items-center gap-1.5">
-                {(!micOn || !hasLiveMic) && <MicOff className="w-3.5 h-3.5 text-red-400" />}
+                {!micOn || !hasLiveMic ? (
+                  <MicOff className="w-3.5 h-3.5 text-red-400" />
+                ) : (
+                  <span
+                    className="w-2 h-2 rounded-full bg-emerald-400 transition-transform"
+                    style={{ transform: `scale(${0.85 + micLevel * 0.6})` }}
+                  />
+                )}
                 <span>You</span>
                 <span className="text-white/60 text-[10px] capitalize">· {role}</span>
               </div>
@@ -1977,7 +2439,7 @@ export function VideoConferenceRoom({
         )}
       </main>
 
-      {/* Bottom Control Bar — Clear Labels & ≥48px Touch Targets */}
+      {/* Bottom Control Bar */}
       <footer className="relative z-30 px-2 sm:px-3 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t border-white/10 bg-[#120C24] shrink-0">
         <div className="max-w-2xl mx-auto flex items-center justify-center gap-2 sm:gap-3 flex-wrap">
           <button
@@ -1990,7 +2452,11 @@ export function VideoConferenceRoom({
             }`}
             aria-label={micOn && hasLiveMic ? 'Mute microphone' : 'Unmute microphone'}
           >
-            {micOn && hasLiveMic ? <Mic className="w-4 h-4 sm:w-5 sm:h-5" /> : <MicOff className="w-4 h-4 sm:w-5 sm:h-5" />}
+            {micOn && hasLiveMic ? (
+              <Mic className="w-4 h-4 sm:w-5 sm:h-5" />
+            ) : (
+              <MicOff className="w-4 h-4 sm:w-5 sm:h-5" />
+            )}
             <span>{micOn && hasLiveMic ? 'Mute' : 'Unmute'}</span>
           </button>
 

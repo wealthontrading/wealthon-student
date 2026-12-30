@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { db } from './db.js';
 import { sendPushToAllAdmins, sendPushToAllPremiumStudents, sendPushToUser } from './push.js';
@@ -21,9 +22,11 @@ import {
   listSlotsForMentor,
   lookupMentorSession,
   performBookingAction,
+  pollSignalingEvents,
   relaySignalingMessage,
   removeSignalingPeer,
   updateMentorAdmin,
+  verifySignalingToken,
   type MentorRow,
 } from './videoConference.js';
 
@@ -586,8 +589,31 @@ export function createVideoConferenceRouter(deps: RouterDeps): Router {
     }
   });
 
+  function resolveRoomCaller(req: Request, roomCode: string): ResolvedCaller | null {
+    // Allow short-lived room-scoped HMAC signaling token (fixes cookie-blocked iframes & Safari ITP!)
+    const sigParam =
+      typeof req.query.sig === 'string'
+        ? req.query.sig
+        : typeof req.headers['x-vc-sig'] === 'string'
+          ? req.headers['x-vc-sig']
+          : undefined;
+    if (sigParam) {
+      const verified = verifySignalingToken(sigParam, roomCode);
+      if (verified) {
+        return {
+          role: verified.role,
+          userId: verified.userId,
+          displayName: verified.displayName,
+          viaCookie: false,
+        };
+      }
+    }
+    return resolveAnyCaller(req);
+  }
+
   router.get('/api/video-call/rooms/:roomCode/events', (req: Request, res: Response, _next: NextFunction) => {
-    const caller = resolveAnyCaller(req);
+    const roomCode = String(req.params.roomCode || '');
+    const caller = resolveRoomCaller(req, roomCode);
     if (!caller) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
@@ -598,7 +624,6 @@ export function createVideoConferenceRouter(deps: RouterDeps): Router {
       return;
     }
 
-    const roomCode = String(req.params.roomCode || '');
     let access;
     try {
       access = getAuthorizedRoomAccess({
@@ -621,19 +646,29 @@ export function createVideoConferenceRouter(deps: RouterDeps): Router {
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
+    // Write initial comment immediately to flush reverse proxy buffers
+    try {
+      res.write(': connected\n\n');
+    } catch {
+      return;
+    }
 
-    const sendEvent = (eventName: string, data: unknown) => {
+    const connectionId = crypto.randomUUID();
+
+    const sendEvent = (eventName: string, data: unknown, seq?: number) => {
       try {
-        res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
+        const envelope = seq ? { ...(data as Record<string, unknown>), _seq: seq } : data;
+        res.write(`event: ${eventName}\ndata: ${JSON.stringify(envelope)}\n\n`);
       } catch {
         // stream already closed
       }
     };
 
-    const existingPeers = addSignalingPeer(roomCode, {
+    const { peers: existingPeers, currentSeq } = addSignalingPeer(roomCode, {
       peerId,
       role: caller.role,
       displayName: caller.displayName,
+      connectionId,
       sendEvent,
       close: () => {
         try {
@@ -644,7 +679,7 @@ export function createVideoConferenceRouter(deps: RouterDeps): Router {
       },
     });
 
-    sendEvent('connected', { peerId, peers: existingPeers, role: caller.role });
+    sendEvent('connected', { peerId, peers: existingPeers, role: caller.role, currentSeq });
 
     const keepalive = setInterval(() => {
       try {
@@ -652,16 +687,60 @@ export function createVideoConferenceRouter(deps: RouterDeps): Router {
       } catch {
         clearInterval(keepalive);
       }
-    }, 15_000);
+    }, 12_000);
 
     req.on('close', () => {
       clearInterval(keepalive);
-      removeSignalingPeer(roomCode, peerId);
+      removeSignalingPeer(roomCode, peerId, connectionId);
     });
   });
 
+  router.get('/api/video-call/rooms/:roomCode/poll', (req: Request, res: Response) => {
+    const roomCode = String(req.params.roomCode || '');
+    const caller = resolveRoomCaller(req, roomCode);
+    if (!caller) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const peerId = String(req.query.peerId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(peerId)) {
+      res.status(400).json({ error: 'Valid peerId required.' });
+      return;
+    }
+    const afterSeq = Math.max(0, Number(req.query.afterSeq || 0) || 0);
+
+    let access;
+    try {
+      access = getAuthorizedRoomAccess({
+        roomCode,
+        role: caller.role,
+        userId: caller.userId,
+        displayName: caller.displayName,
+      });
+    } catch (err) {
+      handleError(res, err, 'Access denied.');
+      return;
+    }
+    if (!access) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    const result = pollSignalingEvents(
+      roomCode,
+      {
+        peerId,
+        role: caller.role,
+        displayName: caller.displayName,
+      },
+      afterSeq
+    );
+    res.json(result);
+  });
+
   router.post('/api/video-call/rooms/:roomCode/signal', (req: Request, res: Response) => {
-    const caller = resolveAnyCaller(req);
+    const roomCode = String(req.params.roomCode || '');
+    const caller = resolveRoomCaller(req, roomCode);
     if (!caller) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
@@ -670,7 +749,6 @@ export function createVideoConferenceRouter(deps: RouterDeps): Router {
       res.status(403).json({ error: 'Request origin check failed.' });
       return;
     }
-    const roomCode = String(req.params.roomCode || '');
     let access;
     try {
       access = getAuthorizedRoomAccess({
@@ -696,14 +774,32 @@ export function createVideoConferenceRouter(deps: RouterDeps): Router {
       return;
     }
 
-    const delivered = relaySignalingMessage(
+    const result = relaySignalingMessage(
       roomCode,
-      fromPeerId,
+      {
+        peerId: fromPeerId,
+        role: caller.role,
+        displayName: caller.displayName,
+      },
       targetPeerId,
       type,
       req.body?.payload ?? null
     );
-    res.json({ ok: true, delivered });
+    res.json({ ok: true, delivered: result.delivered, seq: result.seq });
+  });
+
+  router.post('/api/video-call/rooms/:roomCode/leave', (req: Request, res: Response) => {
+    const roomCode = String(req.params.roomCode || '');
+    const caller = resolveRoomCaller(req, roomCode);
+    if (!caller) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    const peerId = String(req.body?.peerId || '').trim();
+    if (peerId) {
+      removeSignalingPeer(roomCode, peerId);
+    }
+    res.json({ ok: true });
   });
 
   return router;

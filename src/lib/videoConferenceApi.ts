@@ -203,13 +203,63 @@ export async function sendVideoCallSignal(
     targetPeerId?: string;
     type: 'offer' | 'answer' | 'ice-candidate' | 'media-state' | 'ready' | 'ping';
     payload?: unknown;
-  }
-): Promise<{ ok: boolean; delivered: boolean }> {
+  },
+  signalingToken?: string
+): Promise<{ ok: boolean; delivered: boolean; seq?: number }> {
+  const headers: Record<string, string> = {};
+  if (signalingToken) headers['X-VC-Sig'] = signalingToken;
   return apiRequest(
     `/api/video-call/rooms/${encodeURIComponent(roomCode)}/signal?asRole=${encodeURIComponent(asRole)}`,
     {
       method: 'POST',
+      headers,
       json: payload,
     }
   );
+}
+
+export async function pollVideoCallEvents(
+  roomCode: string,
+  asRole: 'student' | 'mentor' | 'admin',
+  peerId: string,
+  afterSeq: number,
+  signalingToken?: string
+): Promise<{
+  peers: Array<{ peerId: string; role: string; displayName: string }>;
+  events: Array<{ seq: number; event: string; data: unknown }>;
+  currentSeq: number;
+}> {
+  const headers: Record<string, string> = {};
+  if (signalingToken) headers['X-VC-Sig'] = signalingToken;
+  const qs = new URLSearchParams({
+    asRole,
+    peerId,
+    afterSeq: String(afterSeq),
+  });
+  return apiRequest(
+    `/api/video-call/rooms/${encodeURIComponent(roomCode)}/poll?${qs.toString()}`,
+    { headers }
+  );
+}
+
+export async function leaveVideoCallRoom(
+  roomCode: string,
+  asRole: 'student' | 'mentor' | 'admin',
+  peerId: string,
+  signalingToken?: string
+): Promise<void> {
+  try {
+    const headers: Record<string, string> = {};
+    if (signalingToken) headers['X-VC-Sig'] = signalingToken;
+    await apiRequest(
+      `/api/video-call/rooms/${encodeURIComponent(roomCode)}/leave?asRole=${encodeURIComponent(asRole)}`,
+      {
+        method: 'POST',
+        headers,
+        json: { peerId },
+      }
+    );
+  } catch {
+    // ignore cleanup failure
+  }
 }

@@ -535,5 +535,6 @@ export interface VideoCallRoomAccess {
   endAtUtc: string;
   status: VideoSlotStatus;
   iceServers: IceServerConfig[];
+  signalingToken?: string;
 }
 

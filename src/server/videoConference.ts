@@ -186,21 +186,86 @@ export function formatSlotTime12(hhmm: string): string {
 // ==========================================
 
 export function getIceServersConfig(): IceServerConfig[] {
-  const servers: IceServerConfig[] = [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun.cloudflare.com:3478' },
-  ];
+  const servers: IceServerConfig[] = [];
+
+  // Prefer user-configured TURN relay first if provided in environment
   const turnUrl = (process.env.TURN_URL || '').trim();
   const turnUser = (process.env.TURN_USERNAME || '').trim();
   const turnCred = (process.env.TURN_CREDENTIAL || '').trim();
   if (turnUrl) {
-    const entry: IceServerConfig = { urls: turnUrl.split(',').map((u) => u.trim()).filter(Boolean) };
+    const entry: IceServerConfig = {
+      urls: turnUrl
+        .split(',')
+        .map((u) => u.trim())
+        .filter(Boolean),
+    };
     if (turnUser) entry.username = turnUser;
     if (turnCred) entry.credential = turnCred;
     servers.push(entry);
   }
+
+  // Multiple reliable public STUN servers across Google, Cloudflare, and Twilio
+  servers.push(
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:global.stun.twilio.com:3478' }
+  );
+
   return servers;
+}
+
+// ==========================================
+// SHORT-LIVED ROOM-SCOPED SIGNALING TOKEN (FOR IFRAME / SAFARI SSE & POLLING)
+// ==========================================
+
+const SIGNALING_SECRET =
+  (process.env.VC_SIGNALING_SECRET || process.env.SESSION_SECRET || '').trim() ||
+  crypto.randomBytes(32).toString('hex');
+
+export interface SignalingTokenPayload {
+  roomCode: string;
+  role: 'student' | 'mentor' | 'admin';
+  userId: number;
+  displayName: string;
+  exp: number;
+}
+
+export function createSignalingToken(payload: Omit<SignalingTokenPayload, 'exp'>): string {
+  const full: SignalingTokenPayload = {
+    ...payload,
+    exp: Date.now() + 4 * 60 * 60 * 1000, // 4 hours
+  };
+  const body = Buffer.from(JSON.stringify(full), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SIGNALING_SECRET).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+
+export function verifySignalingToken(
+  token: string | undefined,
+  expectedRoomCode: string
+): SignalingTokenPayload | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  if (!body || !sig) return null;
+  const expected = crypto.createHmac('sha256', SIGNALING_SECRET).update(body).digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const data = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SignalingTokenPayload;
+    if (!data || data.roomCode !== expectedRoomCode) return null;
+    if (typeof data.exp !== 'number' || data.exp <= Date.now()) return null;
+    if (!['student', 'mentor', 'admin'].includes(data.role)) return null;
+    return data;
+  } catch {
+    return null;
+  }
 }
 
 // ==========================================
@@ -969,111 +1034,314 @@ export function getAuthorizedRoomAccess(params: {
     endAtUtc: row.end_at_utc,
     status: row.status,
     iceServers: getIceServersConfig(),
+    signalingToken: createSignalingToken({
+      roomCode: row.room_code,
+      role: params.role,
+      userId: params.userId,
+      displayName: params.displayName,
+    }),
   };
 }
 
 // ==========================================
-// EPHEMERAL IN-MEMORY WEBRTC SIGNALING (NO RECORDING / NO STORAGE)
+// EPHEMERAL IN-MEMORY WEBRTC SIGNALING (DUAL SSE + HTTP POLLING, NO RECORDING / NO STORAGE)
 // ==========================================
+
+export interface QueuedSignalEvent {
+  seq: number;
+  event: 'peer-joined' | 'peer-left' | 'signal';
+  data: unknown;
+  targetPeerId?: string;
+  excludePeerId?: string;
+  createdAt: number;
+}
 
 export interface SignalingPeer {
   peerId: string;
   role: 'student' | 'mentor' | 'admin';
   displayName: string;
-  sendEvent: (eventName: string, data: unknown) => void;
-  close: () => void;
+  connectionId?: string;
+  sendEvent?: (eventName: string, data: unknown, seq?: number) => void;
+  close?: () => void;
+  lastSeenAt: number;
 }
 
-const roomPeersMap = new Map<string, Map<string, SignalingPeer>>();
+interface RoomHub {
+  peers: Map<string, SignalingPeer>;
+  events: QueuedSignalEvent[];
+  nextSeq: number;
+}
 
-export function addSignalingPeer(roomCode: string, peer: SignalingPeer): Array<{
-  peerId: string;
-  role: string;
-  displayName: string;
-}> {
-  let room = roomPeersMap.get(roomCode);
-  if (!room) {
-    room = new Map();
-    roomPeersMap.set(roomCode, room);
+const MAX_ROOM_EVENTS = 250;
+const EVENT_TTL_MS = 90_000;
+const POLL_PEER_STALE_MS = 25_000;
+const roomHubsMap = new Map<string, RoomHub>();
+
+function getOrCreateRoomHub(roomCode: string): RoomHub {
+  let hub = roomHubsMap.get(roomCode);
+  if (!hub) {
+    hub = {
+      peers: new Map(),
+      events: [],
+      nextSeq: 1,
+    };
+    roomHubsMap.set(roomCode, hub);
+  }
+  return hub;
+}
+
+function pruneRoomHub(roomCode: string, hub: RoomHub, allowDeleteEmpty = false): void {
+  const now = Date.now();
+  // Drop stale events
+  const cutoff = now - EVENT_TTL_MS;
+  if (hub.events.length > 0 && hub.events[0].createdAt < cutoff) {
+    hub.events = hub.events.filter((e) => e.createdAt >= cutoff);
+  }
+  if (hub.events.length > MAX_ROOM_EVENTS) {
+    hub.events = hub.events.slice(-MAX_ROOM_EVENTS);
   }
 
-  // Close stale duplicate with same peerId if reconnecting
-  const old = room.get(peer.peerId);
-  if (old) {
-    try {
-      old.close();
-    } catch {
-      // ignore
+  // Drop stale polling-only peers (SSE peers stay active while connection open)
+  const expiredPeerIds: string[] = [];
+  for (const [pid, peer] of hub.peers.entries()) {
+    if (!peer.connectionId && now - peer.lastSeenAt > POLL_PEER_STALE_MS) {
+      expiredPeerIds.push(pid);
     }
-    room.delete(peer.peerId);
+  }
+  for (const pid of expiredPeerIds) {
+    hub.peers.delete(pid);
+    pushRoomEvent(hub, 'peer-left', { peerId: pid }, undefined, pid);
   }
 
-  const existingList = Array.from(room.values()).map((p) => ({
-    peerId: p.peerId,
-    role: p.role,
-    displayName: p.displayName,
-  }));
-
-  room.set(peer.peerId, peer);
-
-  // Notify existing peers that a new participant joined
-  for (const other of room.values()) {
-    if (other.peerId === peer.peerId) continue;
-    other.sendEvent('peer-joined', {
-      peerId: peer.peerId,
-      role: peer.role,
-      displayName: peer.displayName,
-    });
+  if (allowDeleteEmpty && hub.peers.size === 0 && hub.events.length === 0) {
+    roomHubsMap.delete(roomCode);
   }
-
-  return existingList;
 }
 
-export function removeSignalingPeer(roomCode: string, peerId: string): void {
-  const room = roomPeersMap.get(roomCode);
-  if (!room) return;
-  if (!room.has(peerId)) return;
-  room.delete(peerId);
-  for (const other of room.values()) {
-    other.sendEvent('peer-left', { peerId });
+function pushRoomEvent(
+  hub: RoomHub,
+  event: 'peer-joined' | 'peer-left' | 'signal',
+  data: unknown,
+  targetPeerId?: string,
+  excludePeerId?: string
+): number {
+  const seq = hub.nextSeq++;
+  const entry: QueuedSignalEvent = {
+    seq,
+    event,
+    data,
+    targetPeerId,
+    excludePeerId,
+    createdAt: Date.now(),
+  };
+  hub.events.push(entry);
+  if (hub.events.length > MAX_ROOM_EVENTS) {
+    hub.events.splice(0, hub.events.length - MAX_ROOM_EVENTS);
   }
-  if (room.size === 0) {
-    roomPeersMap.delete(roomCode);
+
+  for (const peer of hub.peers.values()) {
+    if (excludePeerId && peer.peerId === excludePeerId) continue;
+    if (targetPeerId && peer.peerId !== targetPeerId) continue;
+    if (peer.sendEvent) {
+      peer.sendEvent(event, data, seq);
+    }
   }
+  return seq;
+}
+
+export function addSignalingPeer(
+  roomCode: string,
+  peer: {
+    peerId: string;
+    role: 'student' | 'mentor' | 'admin';
+    displayName: string;
+    connectionId: string;
+    sendEvent: (eventName: string, data: unknown, seq?: number) => void;
+    close: () => void;
+  }
+): {
+  peers: Array<{ peerId: string; role: string; displayName: string }>;
+  currentSeq: number;
+} {
+  const hub = getOrCreateRoomHub(roomCode);
+  pruneRoomHub(roomCode, hub);
+
+  const existing = hub.peers.get(peer.peerId);
+  const wasAlreadyPresent = Boolean(existing);
+
+  const existingList = Array.from(hub.peers.values())
+    .filter((p) => p.peerId !== peer.peerId)
+    .map((p) => ({
+      peerId: p.peerId,
+      role: p.role,
+      displayName: p.displayName,
+    }));
+
+  hub.peers.set(peer.peerId, {
+    peerId: peer.peerId,
+    role: peer.role,
+    displayName: peer.displayName,
+    connectionId: peer.connectionId,
+    sendEvent: peer.sendEvent,
+    close: peer.close,
+    lastSeenAt: Date.now(),
+  });
+
+  if (existing && existing.close && existing.connectionId !== peer.connectionId) {
+    try {
+      existing.close();
+    } catch {
+      // ignore stale socket close error
+    }
+  }
+
+  if (!wasAlreadyPresent) {
+    pushRoomEvent(
+      hub,
+      'peer-joined',
+      {
+        peerId: peer.peerId,
+        role: peer.role,
+        displayName: peer.displayName,
+      },
+      undefined,
+      peer.peerId
+    );
+  }
+
+  return {
+    peers: existingList,
+    currentSeq: hub.nextSeq - 1,
+  };
+}
+
+export function removeSignalingPeer(
+  roomCode: string,
+  peerId: string,
+  connectionId?: string
+): void {
+  const hub = roomHubsMap.get(roomCode);
+  if (!hub) return;
+  const current = hub.peers.get(peerId);
+  if (!current) return;
+
+  // CRITICAL: Ignore close events from a superseded SSE connection!
+  if (connectionId && current.connectionId && current.connectionId !== connectionId) {
+    return;
+  }
+
+  hub.peers.delete(peerId);
+  pushRoomEvent(hub, 'peer-left', { peerId }, undefined, peerId);
+  pruneRoomHub(roomCode, hub, true);
+}
+
+export function pollSignalingEvents(
+  roomCode: string,
+  peerInfo: { peerId: string; role: 'student' | 'mentor' | 'admin'; displayName: string },
+  afterSeq: number
+): {
+  peers: Array<{ peerId: string; role: string; displayName: string }>;
+  events: Array<{ seq: number; event: string; data: unknown }>;
+  currentSeq: number;
+} {
+  const hub = getOrCreateRoomHub(roomCode);
+  pruneRoomHub(roomCode, hub);
+
+  const existing = hub.peers.get(peerInfo.peerId);
+  if (!existing) {
+    hub.peers.set(peerInfo.peerId, {
+      peerId: peerInfo.peerId,
+      role: peerInfo.role,
+      displayName: peerInfo.displayName,
+      lastSeenAt: Date.now(),
+    });
+    pushRoomEvent(
+      hub,
+      'peer-joined',
+      {
+        peerId: peerInfo.peerId,
+        role: peerInfo.role,
+        displayName: peerInfo.displayName,
+      },
+      undefined,
+      peerInfo.peerId
+    );
+  } else {
+    existing.lastSeenAt = Date.now();
+  }
+
+  const others = Array.from(hub.peers.values())
+    .filter((p) => p.peerId !== peerInfo.peerId)
+    .map((p) => ({
+      peerId: p.peerId,
+      role: p.role,
+      displayName: p.displayName,
+    }));
+
+  const events = hub.events
+    .filter((e) => {
+      if (e.seq <= afterSeq) return false;
+      if (e.excludePeerId && e.excludePeerId === peerInfo.peerId) return false;
+      if (e.targetPeerId && e.targetPeerId !== peerInfo.peerId) return false;
+      return true;
+    })
+    .map((e) => ({ seq: e.seq, event: e.event, data: e.data }));
+
+  return {
+    peers: others,
+    events,
+    currentSeq: hub.nextSeq - 1,
+  };
 }
 
 export function relaySignalingMessage(
   roomCode: string,
-  fromPeerId: string,
+  fromPeer: { peerId: string; role: 'student' | 'mentor' | 'admin'; displayName: string },
   targetPeerId: string | undefined,
   signalType: string,
   payload: unknown
-): boolean {
-  const room = roomPeersMap.get(roomCode);
-  if (!room || !room.has(fromPeerId)) return false;
-  const sender = room.get(fromPeerId)!;
+): { delivered: boolean; seq: number } {
+  const hub = getOrCreateRoomHub(roomCode);
+  pruneRoomHub(roomCode, hub);
+
+  let sender = hub.peers.get(fromPeer.peerId);
+  if (!sender) {
+    sender = {
+      peerId: fromPeer.peerId,
+      role: fromPeer.role,
+      displayName: fromPeer.displayName,
+      lastSeenAt: Date.now(),
+    };
+    hub.peers.set(fromPeer.peerId, sender);
+    pushRoomEvent(
+      hub,
+      'peer-joined',
+      {
+        peerId: sender.peerId,
+        role: sender.role,
+        displayName: sender.displayName,
+      },
+      undefined,
+      sender.peerId
+    );
+  } else {
+    sender.lastSeenAt = Date.now();
+  }
+
   const envelope = {
-    fromPeerId,
+    fromPeerId: fromPeer.peerId,
     fromRole: sender.role,
     fromName: sender.displayName,
     type: signalType,
     payload,
   };
 
-  if (targetPeerId) {
-    const target = room.get(targetPeerId);
-    if (!target) return false;
-    target.sendEvent('signal', envelope);
-    return true;
-  }
+  const seq = pushRoomEvent(hub, 'signal', envelope, targetPeerId, fromPeer.peerId);
+  const delivered = targetPeerId
+    ? hub.peers.has(targetPeerId)
+    : Array.from(hub.peers.keys()).some((pid) => pid !== fromPeer.peerId);
 
-  let delivered = false;
-  for (const other of room.values()) {
-    if (other.peerId === fromPeerId) continue;
-    other.sendEvent('signal', envelope);
-    delivered = true;
-  }
-  return delivered;
+  return { delivered, seq };
 }
 
 // ==========================================
