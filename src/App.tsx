@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import type { AdminAccountRecord, StudentProfile } from './shared/types';
+import type { AdminAccountRecord, MentorAccountRecord, StudentProfile } from './shared/types';
 import { getCurrentSession, signOutCurrentUser } from './lib/serverStore';
+import { checkMentorSession, signOutMentor } from './lib/videoConferenceApi';
 import { AuthPortal } from './components/AuthPortal';
 import { StudentPortal } from './components/StudentPortal';
 import { AdminPortal } from './components/AdminPortal';
+import { MentorPortal } from './components/MentorPortal';
 import { BullLoader, ToastContainer, type ToastItem } from './components/BrandUI';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { StandaloneSplash } from './components/StandaloneSplash';
@@ -13,6 +15,7 @@ type SessionState =
   | { role: 'guest' }
   | { role: 'student'; student: StudentProfile; isAdminPreview: false }
   | { role: 'student-preview'; admin: AdminAccountRecord }
+  | { role: 'mentor'; mentor: MentorAccountRecord }
   | { role: 'admin'; admin: AdminAccountRecord };
 
 let nextToastId = 1;
@@ -35,14 +38,20 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    getCurrentSession().then((res) => {
+    getCurrentSession().then(async (res) => {
       if (!active) return;
       if (res.role === 'admin') {
         setSession({ role: 'admin', admin: res.admin });
       } else if (res.role === 'student') {
         setSession({ role: 'student', student: res.student, isAdminPreview: false });
       } else {
-        setSession({ role: 'guest' });
+        const mRes = await checkMentorSession();
+        if (!active) return;
+        if (mRes.authenticated && mRes.mentor) {
+          setSession({ role: 'mentor', mentor: mRes.mentor });
+        } else {
+          setSession({ role: 'guest' });
+        }
       }
     });
     return () => {
@@ -52,6 +61,7 @@ export default function App() {
 
   const handleLogout = useCallback(() => {
     void signOutCurrentUser();
+    void signOutMentor();
     setSession({ role: 'guest' });
   }, []);
 
@@ -70,6 +80,15 @@ export default function App() {
             setSession({ role: 'student', student, isAdminPreview: false })
           }
           onAdminAuth={(admin) => setSession({ role: 'admin', admin })}
+          onMentorAuth={(mentor) => setSession({ role: 'mentor', mentor })}
+          onNotify={notify}
+        />
+      )}
+
+      {session.role === 'mentor' && (
+        <MentorPortal
+          initialMentor={session.mentor}
+          onLogout={handleLogout}
           onNotify={notify}
         />
       )}

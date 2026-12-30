@@ -24,6 +24,7 @@ import {
   Search,
   Send,
   User,
+  Video,
   X,
   ExternalLink,
 } from 'lucide-react';
@@ -36,6 +37,7 @@ import type {
   StudentLesson,
   StudentProfile,
   SupportTicketItem,
+  VideoSlotItem,
 } from '../shared/types';
 import { formatDate, formatDateTime, formatDuration } from '../lib/api';
 import {
@@ -62,6 +64,12 @@ import { StudentTicketsPage } from './StudentTicketsPage';
 import { StudentEbookStudyPage } from './StudentEbookStudyPage';
 import { EbookPortraitReader } from './EbookPortraitReader';
 import { StudentChatPage } from './StudentChatPage';
+import { StudentVideoConferencePage } from './StudentVideoConferencePage';
+import {
+  formatSlotDateReadable,
+  formatTime12Hour,
+  loadStudentVideoConferenceOverview,
+} from '../lib/videoConferenceApi';
 import { PushNotificationButton } from './PushNotificationButton';
 import {
   consumeOpenTabParam,
@@ -77,6 +85,7 @@ type StudentTab =
   | 'notices'
   | 'tickets'
   | 'chat'
+  | 'video-conference'
   | 'upgrade'
   | 'journal'
   | 'claim-journal'
@@ -135,6 +144,10 @@ export function StudentPortal({
   const [unreadChatCount, setUnreadChatCount] = useState(0);
   const lastSeenAdminChatMsgIdRef = useRef<number>(0);
   const chatPollInitRef = useRef<boolean>(false);
+
+  // Video Conference upcoming bookings & announced free slots (Dashboard alert banner)
+  const [vcUpcomingBookings, setVcUpcomingBookings] = useState<VideoSlotItem[]>([]);
+  const [vcOpenSlotsCount, setVcOpenSlotsCount] = useState(0);
 
   // Profile state
   const [profileName, setProfileName] = useState(initialStudent.name);
@@ -513,6 +526,7 @@ export function StudentPortal({
         nextTab === 'quick-links' ||
         nextTab === 'notices' ||
         nextTab === 'chat' ||
+        nextTab === 'video-conference' ||
         nextTab === 'claim-journal' ||
         nextTab === 'profile'
       ) {
@@ -563,6 +577,32 @@ export function StudentPortal({
       window.clearInterval(id);
     };
   }, [isAdminPreview, onNotify]);
+
+  // Sync Video Conference upcoming bookings & announced slots for dashboard notification banner
+  useEffect(() => {
+    if (isAdminPreview) return;
+    let cancelled = false;
+    const syncVc = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try {
+        const res = await loadStudentVideoConferenceOverview();
+        if (cancelled) return;
+        const upcoming = (res.myBookings || []).filter(
+          (b) => b.status === 'booked' || b.status === 'confirmed'
+        );
+        setVcUpcomingBookings(upcoming);
+        setVcOpenSlotsCount((res.availableSlots || []).length);
+      } catch {
+        // Non-fatal background check
+      }
+    };
+    void syncVc();
+    const id = window.setInterval(() => void syncVc(), 30_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [isAdminPreview]);
 
   // Refresh dashboard, notices, e-books, and ticket replies live across devices — keep video & PDF reading uninterrupted
   useEffect(() => {
@@ -840,6 +880,14 @@ export function StudentPortal({
       icon: LifeBuoy,
       badgeCount: unreadTicketRepliesCount > 0 ? unreadTicketRepliesCount : undefined,
     },
+    {
+      id: 'video-conference' as StudentTab,
+      label: 'Video Conference',
+      shortLabel: 'Video',
+      icon: Video,
+      badgeCount:
+        isPremium && vcUpcomingBookings.length > 0 ? vcUpcomingBookings.length : undefined,
+    },
     ...(isPremium
       ? [
           {
@@ -980,19 +1028,19 @@ export function StudentPortal({
             className="fixed inset-0 bg-[#19122B]/40"
             onClick={() => setMobileMenuOpen(false)}
           />
-          <div className="relative z-10 w-72 max-w-[85vw] bg-white h-full flex flex-col border-r border-[#E5E0F2] shadow-xl">
-            <div className="h-[72px] px-5 flex items-center justify-between border-b border-[#E5E0F2]">
+          <div className="relative z-10 w-72 max-w-[85vw] bg-white h-[100dvh] flex flex-col border-r border-[#E5E0F2] shadow-xl">
+            <div className="h-[72px] px-5 flex items-center justify-between border-b border-[#E5E0F2] shrink-0">
               <AcademyLogo heightClass="h-10 max-w-[195px]" />
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
-                className="p-1.5 text-[#5B5273] hover:text-[#19122B]"
+                className="w-9 h-9 flex items-center justify-center rounded-lg border border-[#E5E0F2] bg-white text-[#5B5273] hover:text-[#19122B] shrink-0"
                 aria-label="Close navigation menu"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="flex-1 overflow-y-auto p-4 space-y-1">
+            <nav className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-1">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = tab === item.id;
@@ -1135,7 +1183,9 @@ export function StudentPortal({
                                 ? 'Trading Journal'
                                 : tab === 'claim-journal'
                                   ? 'Claim Trading Journal'
-                                  : 'Profile'}
+                                  : tab === 'video-conference'
+                                    ? 'Video Conference'
+                                    : 'Profile'}
               </p>
               <p className="text-xs text-[#7C7394] truncate hidden sm:block">
                 {dashboard?.courseName || 'Algo Trading Setup'}
@@ -1264,6 +1314,74 @@ export function StudentPortal({
                       </div>
                       <span className="text-xs font-bold text-[#991B1B] whitespace-nowrap shrink-0">
                         Open →
+                      </span>
+                    </button>
+                  )}
+
+                  {/* Video Call Booking & New Slot Notification Banner on Student Dashboard */}
+                  {isPremium && vcUpcomingBookings.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab('video-conference');
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="w-full text-left bg-[#F5F2FF] hover:bg-[#EDE9FE] border border-[#C4B5FD] rounded-2xl p-4 flex items-center justify-between gap-3 transition-colors"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-[#4C1D95] text-white flex items-center justify-center shrink-0 relative">
+                          <Video className="w-5 h-5" />
+                          <span className="absolute -top-1 -right-1 flex h-3 w-3">
+                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
+                            <span className="relative inline-flex rounded-full h-3 w-3 bg-[#059669] border-2 border-[#F5F2FF]" />
+                          </span>
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-[#250B52]">
+                            {vcUpcomingBookings[0].status === 'confirmed'
+                              ? 'Your Video Call is Confirmed!'
+                              : 'Video Call Slot Booked — Pending Confirmation'}
+                          </p>
+                          <p className="text-xs text-[#4C1D95] truncate">
+                            {formatSlotDateReadable(vcUpcomingBookings[0].slotDate)} at{' '}
+                            {formatTime12Hour(vcUpcomingBookings[0].startTime)} with{' '}
+                            {vcUpcomingBookings[0].mentorName} · Reminders every 30 min
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-xs font-bold text-[#4C1D95] whitespace-nowrap shrink-0">
+                        Open →
+                      </span>
+                    </button>
+                  )}
+
+                  {isPremium && vcUpcomingBookings.length === 0 && vcOpenSlotsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab('video-conference');
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="w-full text-left bg-[#ECFDF5] hover:bg-[#D1FAE5] border border-[#6EE7B7] rounded-2xl p-4 flex items-center justify-between gap-3 transition-colors"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-[#059669] text-white flex items-center justify-center shrink-0">
+                          <Video className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-[#064E3B]">
+                            {vcOpenSlotsCount}{' '}
+                            {vcOpenSlotsCount === 1
+                              ? 'New Video Call Slot Open'
+                              : 'New Video Call Slots Open'}
+                          </p>
+                          <p className="text-xs text-[#047857] truncate">
+                            Tap to reserve your 1-on-1 mentor session now.
+                          </p>
+                        </div>
+                      </div>
+                      <span className="text-xs font-bold text-[#047857] whitespace-nowrap shrink-0">
+                        Book →
                       </span>
                     </button>
                   )}
@@ -2275,6 +2393,19 @@ export function StudentPortal({
                 />
               )}
 
+              {/* ========= VIDEO CONFERENCE (Basic sees Upgrade + Slots, Premium books & joins) ========= */}
+              {tab === 'video-conference' && (
+                <StudentVideoConferencePage
+                  planTier={isPremium ? 'premium' : 'basic'}
+                  supportPhone={supportPhone}
+                  onOpenUpgrade={() => {
+                    setTab('upgrade');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  onNotify={onNotify}
+                />
+              )}
+
               {/* ========= CLAIM TRADING JOURNAL TAB (Premium Plan Students Only) ========= */}
               {tab === 'claim-journal' && isPremium && (
                 <ClaimJournalPage
@@ -2446,7 +2577,7 @@ export function StudentPortal({
               <button
                 type="button"
                 onClick={closeSupportModal}
-                className="p-1.5 text-[#5B5273] hover:text-[#19122B] rounded-lg"
+                className="w-9 h-9 flex items-center justify-center text-[#5B5273] hover:text-[#19122B] bg-white border border-[#E5E0F2] hover:bg-[#F5F2FF] rounded-lg shrink-0"
                 aria-label="Close support form"
               >
                 <X className="w-5 h-5" />

@@ -82,8 +82,11 @@ import {
   sendTestPushToUser,
   startInactivityReminderScheduler,
 } from './src/server/push.js';
+import { initVideoConferenceTables, startVideoBookingReminderScheduler } from './src/server/videoConference.js';
+import { createVideoConferenceRouter } from './src/server/videoConferenceRoutes.js';
 
 initDatabase();
+initVideoConferenceTables();
 ensureVapidConfig();
 
 const app = express();
@@ -3970,6 +3973,8 @@ app.post(
   }
 );
 
+app.use(createVideoConferenceRouter({ lookupSession, isValidCookieCsrf }));
+
 // ==========================================
 // VITE MIDDLEWARE (DEV) / STATIC SERVE (PROD)
 // ==========================================
@@ -4022,6 +4027,7 @@ async function startServer(): Promise<void> {
       const dash = buildStudentDashboard(studentId);
       return dash ? Number(dash.overallProgressPercentage) || 0 : 100;
     });
+    startVideoBookingReminderScheduler();
   });
 
   const handleShutdown = () => {

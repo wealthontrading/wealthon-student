@@ -291,6 +291,21 @@ export async function sendPushToAllApprovedStudents(payload: WebPushPayload): Pr
   return deliverToRows(rows, payload);
 }
 
+export async function sendPushToAllPremiumStudents(payload: WebPushPayload): Promise<number> {
+  const rows = db
+    .prepare(
+      `SELECT ps.id, ps.endpoint, ps.p256dh, ps.auth
+       FROM push_subscriptions ps
+       INNER JOIN students s ON s.id = ps.user_id
+       WHERE ps.user_type = 'student'
+         AND s.approval_status = 'approved'
+         AND s.is_active = 1
+         AND s.plan_tier = 'premium'`
+    )
+    .all() as unknown as PushSubRow[];
+  return deliverToRows(rows, payload);
+}
+
 export async function sendPushToAllAdmins(payload: WebPushPayload): Promise<number> {
   const rows = db
     .prepare(

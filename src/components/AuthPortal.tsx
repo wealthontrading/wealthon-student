@@ -13,7 +13,12 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import type { ActiveDeviceSession, AdminAccountRecord, StudentProfile } from '../shared/types';
+import type {
+  ActiveDeviceSession,
+  AdminAccountRecord,
+  MentorAccountRecord,
+  StudentProfile,
+} from '../shared/types';
 import { ApiError, formatDateTime } from '../lib/api';
 import {
   DEFAULT_ACADEMY_INFO,
@@ -27,6 +32,7 @@ import {
   signInStudent,
   signOutStudentDevice,
 } from '../lib/serverStore';
+import { signInMentor } from '../lib/videoConferenceApi';
 import { AcademyLogo } from './BrandUI';
 
 type AuthMode =
@@ -35,6 +41,7 @@ type AuthMode =
   | 'forgot-password'
   | 'admin-login'
   | 'admin-setup'
+  | 'mentor-login'
   | 'device-limit';
 
 const REMEMBER_EMAIL_KEY = 'wealthon_remember_email';
@@ -42,10 +49,16 @@ const REMEMBER_EMAIL_KEY = 'wealthon_remember_email';
 interface AuthPortalProps {
   onStudentAuth: (student: StudentProfile) => void;
   onAdminAuth: (admin: AdminAccountRecord) => void;
+  onMentorAuth: (mentor: MentorAccountRecord) => void;
   onNotify: (type: 'success' | 'error' | 'info', message: string) => void;
 }
 
-export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalProps) {
+export function AuthPortal({
+  onStudentAuth,
+  onAdminAuth,
+  onMentorAuth,
+  onNotify,
+}: AuthPortalProps) {
   const [mode, setMode] = useState<AuthMode>('student-register');
   const [supportEmail, setSupportEmail] = useState(DEFAULT_ACADEMY_INFO.supportEmail);
 
@@ -92,6 +105,11 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
   const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
   const [showAdminPassword, setShowAdminPassword] = useState(false);
 
+  // Mentor login (credentials created by Admin only)
+  const [mentorId, setMentorId] = useState('');
+  const [mentorPassword, setMentorPassword] = useState('');
+  const [showMentorPassword, setShowMentorPassword] = useState(false);
+
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -105,19 +123,25 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
     };
   }, []);
 
-  async function openAdminGate() {
+  async function selectAdminOption() {
     setFormError(null);
     setAdminPassword('');
     setAdminConfirmPassword('');
     try {
       const status = await getAdminAuthStatus();
       setAdminNeedsSetup(status.setupRequired);
+      // Auto-fetch Admin ID ONLY — never password
       setAdminId(status.suggestedAdminId || DEFAULT_ADMIN_ID);
       setMode(status.setupRequired ? 'admin-setup' : 'admin-login');
     } catch {
       setAdminNeedsSetup(false);
+      setAdminId(DEFAULT_ADMIN_ID);
       setMode('admin-login');
     }
+  }
+
+  async function openAdminGate() {
+    await selectAdminOption();
   }
 
   function switchMode(next: AuthMode) {
@@ -125,8 +149,10 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
     setFormError(null);
     setRegistrationSuccessMsg(null);
     setForgotSuccessMsg(null);
-    if (next === 'admin-login' && !adminId.trim()) {
-      setAdminId(DEFAULT_ADMIN_ID);
+    if (next === 'admin-login') {
+      void selectAdminOption();
+    } else if (next === 'mentor-login') {
+      setMentorPassword('');
     }
   }
 
@@ -289,6 +315,21 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
     }
   }
 
+  async function handleMentorLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setFormError(null);
+    setSubmitting(true);
+    try {
+      const res = await signInMentor(mentorId, mentorPassword);
+      onNotify('success', `Welcome back, ${res.mentor.name}.`);
+      onMentorAuth(res.mentor);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Invalid Mentor ID or password.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   return (
     <div className="min-h-[100dvh] flex flex-col bg-[#F8F7FC]">
       <main className="flex-1 flex flex-col items-center justify-center px-4 sm:px-6 py-10 sm:py-14">
@@ -303,7 +344,10 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
           </button>
 
           <div className="w-full bg-white rounded-2xl border border-[#E5E0F2] p-5 sm:p-8 shadow-sm">
-            {mode !== 'admin-login' && mode !== 'admin-setup' && mode !== 'device-limit' && (
+            {mode !== 'admin-login' &&
+              mode !== 'admin-setup' &&
+              mode !== 'mentor-login' &&
+              mode !== 'device-limit' && (
               <div className="grid grid-cols-2 gap-1 p-1 bg-[#F2EFFA] rounded-xl mb-6">
                 <button
                   type="button"
@@ -721,17 +765,114 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
             )}
 
             {/* ADMIN LOGIN / ONE-TIME FIRST-RUN SETUP */}
-            {(mode === 'admin-login' || mode === 'admin-setup') && (
-              <form onSubmit={handleAdminAuth} className="space-y-4 animate-fade-in">
+            {(mode === 'admin-login' || mode === 'admin-setup' || mode === 'mentor-login') && (
+              <div className="space-y-4 animate-fade-in">
                 <button
                   type="button"
                   onClick={() => switchMode('student-login')}
-                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5B5273] hover:text-[#4C1D95] mb-1"
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5B5273] hover:text-[#4C1D95]"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
                   <span>Back to Student Login</span>
                 </button>
 
+                {/* Role Selector: Admin vs Mentor */}
+                <div className="grid grid-cols-2 gap-1 p-1 bg-[#F2EFFA] rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => void selectAdminOption()}
+                    className={`py-2 px-3 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                      mode === 'admin-login' || mode === 'admin-setup'
+                        ? 'bg-white text-[#4C1D95] shadow-sm'
+                        : 'text-[#5B5273] hover:text-[#19122B]'
+                    }`}
+                  >
+                    Admin
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchMode('mentor-login')}
+                    className={`py-2 px-3 text-xs sm:text-sm font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                      mode === 'mentor-login'
+                        ? 'bg-white text-[#4C1D95] shadow-sm'
+                        : 'text-[#5B5273] hover:text-[#19122B]'
+                    }`}
+                  >
+                    Mentor
+                  </button>
+                </div>
+
+                {mode === 'mentor-login' ? (
+                  <form onSubmit={handleMentorLogin} className="space-y-4">
+                    <div>
+                      <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#5B21B6] mb-1">
+                        <ShieldCheck className="w-4 h-4" />
+                        <span>Mentor Access</span>
+                      </div>
+                      <h1 className="text-xl font-bold text-[#19122B]">Mentor Sign In</h1>
+                      <p className="text-sm text-[#5B5273] mt-1">
+                        Enter the Mentor ID and password created for you by the Admin.
+                      </p>
+                    </div>
+
+                    <div>
+                      <label htmlFor="m-id" className="block text-sm font-medium text-[#19122B] mb-1.5">
+                        Mentor ID
+                      </label>
+                      <input
+                        id="m-id"
+                        type="text"
+                        required
+                        autoComplete="username"
+                        value={mentorId}
+                        onChange={(e) => setMentorId(e.target.value)}
+                        placeholder="mentor_id"
+                        className="w-full px-3.5 py-2.5 rounded-lg border border-[#DCD5EC] bg-white text-sm text-[#19122B] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="m-pass" className="block text-sm font-medium text-[#19122B] mb-1.5">
+                        Password
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="m-pass"
+                          type={showMentorPassword ? 'text' : 'password'}
+                          required
+                          autoComplete="current-password"
+                          value={mentorPassword}
+                          onChange={(e) => setMentorPassword(e.target.value)}
+                          className="w-full pl-3.5 pr-10 py-2.5 rounded-lg border border-[#DCD5EC] bg-white text-sm text-[#19122B] focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/30 focus:border-[#5B21B6]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowMentorPassword((v) => !v)}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#7C7394] hover:text-[#4C1D95]"
+                          aria-label={showMentorPassword ? 'Hide password' : 'Show password'}
+                        >
+                          {showMentorPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={submitting}
+                      className="w-full mt-2 py-2.5 px-4 bg-[#250B52] hover:bg-[#3B0764] disabled:opacity-60 text-white text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2"
+                    >
+                      {submitting ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <>
+                          <Lock className="w-4 h-4" />
+                          <span>Sign In to Mentor Portal</span>
+                        </>
+                      )}
+                    </button>
+                  </form>
+                ) : (
+              <form onSubmit={handleAdminAuth} className="space-y-4">
                 <div>
                   <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#5B21B6] mb-1">
                     <ShieldCheck className="w-4 h-4" />
@@ -841,6 +982,8 @@ export function AuthPortal({ onStudentAuth, onAdminAuth, onNotify }: AuthPortalP
                   </p>
                 )}
               </form>
+                )}
+              </div>
             )}
           </div>
         </div>

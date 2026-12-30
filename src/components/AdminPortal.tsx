@@ -31,6 +31,7 @@ import {
   UserPlus,
   UserX,
   Users,
+  Video,
   X,
 } from 'lucide-react';
 import type {
@@ -51,6 +52,7 @@ import type {
   QuickLinkItem,
   SupportTicketItem,
   UpgradeRequestItem,
+  VideoSlotItem,
 } from '../shared/types';
 import { formatDate, formatDateTime, formatDuration } from '../lib/api';
 import {
@@ -79,6 +81,12 @@ import { AdminUpgradeRequestsManager } from './AdminUpgradeRequestsManager';
 import { AdminJournalClaimsManager } from './AdminJournalClaimsManager';
 import { AdminEbooksManager } from './AdminEbooksManager';
 import { AdminChatManager } from './AdminChatManager';
+import { AdminVideoConferenceManager } from './AdminVideoConferenceManager';
+import {
+  formatSlotDateReadable,
+  formatTime12Hour,
+  loadAdminVideoConferenceOverview,
+} from '../lib/videoConferenceApi';
 import { SendStudentEmailModal } from './SendStudentEmailModal';
 import type { StudentEmailContext, StudentEmailTemplate } from '../lib/adminEmail';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -97,6 +105,7 @@ type AdminTab =
   | 'quick-links'
   | 'notices'
   | 'chat'
+  | 'video-conference'
   | 'tickets'
   | 'upgrade-requests'
   | 'journal-claims'
@@ -130,6 +139,7 @@ export function AdminPortal({
   // Student filters
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [expandedStudentId, setExpandedStudentId] = useState<string | null>(null);
 
   // Detailed student report modal
   const [selectedDetail, setSelectedDetail] = useState<AdminStudentDetail | null>(null);
@@ -219,6 +229,7 @@ export function AdminPortal({
   const [journalClaims, setJournalClaims] = useState<JournalClaimItem[]>([]);
   const [ebooks, setEbooks] = useState<EbookItem[]>([]);
   const [ebookViewSummaries, setEbookViewSummaries] = useState<EbookViewSummary[]>([]);
+  const [videoSlots, setVideoSlots] = useState<VideoSlotItem[]>([]);
   const [emailModalContext, setEmailModalContext] = useState<StudentEmailContext | null>(null);
   // Strictly in-memory map for the current admin tab session (never stored in DB/localStorage)
   const recentPasswordsRef = useRef<Map<string, string>>(new Map());
@@ -377,6 +388,15 @@ export function AdminPortal({
       setJournalClaims(snap.journalClaims);
       setEbooks(snap.ebooks);
       setEbookViewSummaries(snap.ebookViewSummaries);
+      void loadAdminVideoConferenceOverview()
+        .then((vc) => {
+          if (seq === snapshotSeqRef.current) {
+            setVideoSlots(vc.slots || []);
+          }
+        })
+        .catch(() => {
+          // Non-fatal background sync
+        });
     } catch (err) {
       if (seq === snapshotSeqRef.current && !isSilent) {
         onNotify('error', err instanceof Error ? err.message : 'Unable to load academy records.');
@@ -421,12 +441,12 @@ export function AdminPortal({
     installChatAudioUnlockListeners();
     void syncPushSubscriptionIfGranted('admin');
     const openTab = consumeOpenTabParam();
-    if (openTab === 'chat') {
-      setTab('chat');
+    if (openTab === 'chat' || openTab === 'video-conference') {
+      setTab(openTab as AdminTab);
     }
     const cleanup = installPushServiceWorkerListener((nextTab) => {
-      if (nextTab === 'chat') {
-        setTab('chat');
+      if (nextTab === 'chat' || nextTab === 'video-conference') {
+        setTab(nextTab as AdminTab);
       }
     });
     return cleanup;
@@ -945,6 +965,10 @@ export function AdminPortal({
   }
 
   const pendingQueue = allStudents.filter((s) => s.approvalStatus === 'pending');
+  const upcomingVideoBookings = videoSlots.filter(
+    (s) => s.status === 'booked' || s.status === 'confirmed'
+  );
+  const pendingVideoBookingsCount = videoSlots.filter((s) => s.status === 'booked').length;
 
   const navItems: Array<{
     id: AdminTab;
@@ -1011,6 +1035,13 @@ export function AdminPortal({
       count: pendingJournalClaimsCount > 0 ? pendingJournalClaimsCount : undefined,
       blink: pendingJournalClaimsCount > 0,
     },
+    {
+      id: 'video-conference',
+      label: 'Video Conference',
+      icon: Video,
+      count: upcomingVideoBookings.length > 0 ? upcomingVideoBookings.length : undefined,
+      blink: pendingVideoBookingsCount > 0,
+    },
     { id: 'progress', label: 'Progress Reports', icon: BarChart3 },
     { id: 'settings', label: 'Account Settings', icon: Settings },
   ];
@@ -1028,7 +1059,7 @@ export function AdminPortal({
           <p className="text-sm font-semibold truncate mt-0.5">{adminUser.adminId}</p>
         </div>
 
-        <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
+        <nav className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 py-3 space-y-1">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -1118,19 +1149,19 @@ export function AdminPortal({
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div className="fixed inset-0 bg-[#19122B]/50" onClick={() => setMobileMenuOpen(false)} />
-          <div className="relative z-10 w-72 max-w-[85vw] bg-[#250B52] text-white h-full flex flex-col">
-            <div className="h-[72px] px-5 flex items-center justify-between bg-white border-b border-[#E5E0F2]">
+          <div className="relative z-10 w-72 max-w-[85vw] bg-[#250B52] text-white h-[100dvh] flex flex-col">
+            <div className="h-[72px] px-5 flex items-center justify-between bg-white border-b border-[#E5E0F2] shrink-0">
               <AcademyLogo heightClass="h-10 max-w-[195px]" />
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
-                className="p-1.5 text-[#5B5273]"
+                className="w-9 h-9 flex items-center justify-center rounded-lg border border-[#E5E0F2] bg-white text-[#5B5273] hover:text-[#19122B] shrink-0"
                 aria-label="Close menu"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <nav className="flex-1 p-4 space-y-1">
+            <nav className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-1">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = tab === item.id;
@@ -1193,7 +1224,7 @@ export function AdminPortal({
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-white/10 space-y-2.5">
+            <div className="p-4 border-t border-white/10 space-y-2.5 shrink-0">
               <PWAInstallButton variant="dark-sidebar" onNotify={onNotify} />
               {onSwitchToStudentView && (
                 <button
@@ -1314,6 +1345,47 @@ export function AdminPortal({
                       </p>
                     </div>
                   </div>
+
+                  {/* Video Call Booking Notification Banner on Admin Dashboard */}
+                  {upcomingVideoBookings.length > 0 && (
+                    <section className="rounded-2xl border border-[#DDD6FE] bg-[#F5F2FF] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-[#4C1D95] text-white flex items-center justify-center shrink-0 relative">
+                          <Video className="w-5 h-5" />
+                          {pendingVideoBookingsCount > 0 && (
+                            <span className="absolute -top-1 -right-1 flex h-3 w-3">
+                              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#F59E0B] opacity-85" />
+                              <span className="relative inline-flex rounded-full h-3 w-3 bg-[#D97706] border-2 border-[#F5F2FF]" />
+                            </span>
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-[#250B52]">
+                            {pendingVideoBookingsCount > 0
+                              ? `${pendingVideoBookingsCount} Video Call ${
+                                  pendingVideoBookingsCount === 1 ? 'Booking' : 'Bookings'
+                                } Pending Confirmation`
+                              : `${upcomingVideoBookings.length} Upcoming Confirmed Video ${
+                                  upcomingVideoBookings.length === 1 ? 'Call' : 'Calls'
+                                }`}
+                          </p>
+                          <p className="text-xs text-[#4C1D95] mt-0.5 truncate">
+                            Next: <strong>{upcomingVideoBookings[0].studentName || 'Student'}</strong> with{' '}
+                            {upcomingVideoBookings[0].mentorName} ·{' '}
+                            {formatSlotDateReadable(upcomingVideoBookings[0].slotDate)} at{' '}
+                            {formatTime12Hour(upcomingVideoBookings[0].startTime)}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setTab('video-conference')}
+                        className="min-h-[40px] px-4 py-2 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold whitespace-nowrap shrink-0"
+                      >
+                        Open Video Conference →
+                      </button>
+                    </section>
+                  )}
 
                   {/* Secondary Actions Row */}
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -1521,250 +1593,354 @@ export function AdminPortal({
                     </div>
                   </div>
 
-                  {/* Students Table */}
+                  {/* Students Accordion List (Single-open for clean mobile & desktop use) */}
                   <div className="bg-white rounded-2xl border border-[#E5E0F2] overflow-hidden">
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left border-collapse">
-                        <thead>
-                          <tr className="border-b border-[#E5E0F2] bg-[#FAF9FE] text-xs font-semibold text-[#5B5273]">
-                            <th className="py-3 px-4">Student</th>
-                            <th className="py-3 px-4">Mobile</th>
-                            <th className="py-3 px-4">Plan</th>
-                            <th className="py-3 px-4">Status</th>
-                            <th className="py-3 px-4">Progress</th>
-                            <th className="py-3 px-4">Last Login</th>
-                            <th className="py-3 px-4 text-right">Actions</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#EFEBF7] text-sm">
-                          {students.map((s) => (
-                            <tr key={s.id} className="hover:bg-[#FAF9FE] transition-colors">
-                              <td className="py-3.5 px-4">
-                                <button
-                                  type="button"
-                                  onClick={() => void openStudentReport(s.id)}
-                                  className="text-left group"
-                                >
-                                  <p className="font-semibold text-[#19122B] group-hover:text-[#4C1D95] flex flex-wrap items-center gap-1.5">
-                                    <span>{s.name}</span>
-                                    {s.isOnlineNow && (
-                                      <span
-                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-[#ECFDF5] border border-[#6EE7B7] text-[10px] font-bold text-[#047857]"
-                                        title="Student is currently active on the portal"
-                                      >
-                                        <span className="relative flex h-2 w-2 shrink-0">
-                                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
-                                          <span className="relative inline-flex rounded-full h-2 w-2 bg-[#059669]" />
-                                        </span>
-                                        <span>Live</span>
-                                      </span>
-                                    )}
-                                    {s.hasOpenResetRequest && (
-                                      <span className="text-xs font-medium text-[#B45309]">
-                                        · Reset requested
-                                      </span>
-                                    )}
-                                  </p>
-                                  <p className="text-xs text-[#7C7394]">{s.email}</p>
-                                </button>
-                              </td>
-                              <td className="py-3.5 px-4 font-mono text-xs tabular-nums text-[#5B5273] whitespace-nowrap">
-                                {s.mobile}
-                              </td>
-                              <td className="py-3.5 px-4 whitespace-nowrap">
-                                <select
-                                  aria-label={`Plan for ${s.name}`}
-                                  value={s.planTier}
-                                  onChange={(e) => {
-                                    const nextPlan = e.target.value as PlanTier;
-                                    void updateStudentStatus(
-                                      s.id,
-                                      { planTier: nextPlan },
-                                      `${s.name} updated to ${nextPlan === 'premium' ? 'Premium' : 'Basic'} plan.`
-                                    );
-                                  }}
-                                  className={`px-2.5 py-1 text-xs font-semibold rounded-lg border focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 cursor-pointer ${
-                                    s.planTier === 'premium'
-                                      ? 'bg-[#F3EFFE] border-[#C4B5FD] text-[#4C1D95]'
-                                      : 'bg-white border-[#DCD5EC] text-[#5B5273]'
-                                  }`}
-                                >
-                                  <option value="basic">Basic</option>
-                                  <option value="premium">Premium</option>
-                                </select>
-                              </td>
-                              <td className="py-3.5 px-4 whitespace-nowrap text-xs">
-                                <span
-                                  className={`font-semibold ${
-                                    s.approvalStatus === 'approved'
-                                      ? 'text-[#15803D]'
-                                      : s.approvalStatus === 'pending'
-                                        ? 'text-[#B45309]'
-                                        : 'text-[#B91C1C]'
-                                  }`}
-                                >
-                                  {s.approvalStatus.charAt(0).toUpperCase() + s.approvalStatus.slice(1)}
-                                </span>
-                                <span className="mx-1.5 text-[#7C7394]" aria-hidden="true">·</span>
-                                <span className={s.isActive ? 'text-[#19122B]' : 'text-[#991B1B]'}>
-                                  {s.isActive ? 'Active' : 'Inactive'}
-                                </span>
-                                <div className="text-[11px] mt-0.5">
-                                  {s.termsAccepted ? (
-                                    <span className="text-[#15803D] font-medium">
-                                      Terms accepted
+                    {students.length > 0 ? (
+                      <div className="divide-y divide-[#EFEBF7]">
+                        {students.map((s) => {
+                          const isExpanded = expandedStudentId === s.id;
+                          const statusLabel =
+                            s.approvalStatus === 'pending'
+                              ? 'Pending'
+                              : s.approvalStatus === 'rejected'
+                                ? 'Rejected'
+                                : s.isActive
+                                  ? 'Active'
+                                  : 'Inactive';
+                          const statusBadgeClass =
+                            s.approvalStatus === 'pending'
+                              ? 'bg-[#FFFBEB] text-[#B45309] border-[#FDE68A]'
+                              : s.approvalStatus === 'rejected' || !s.isActive
+                                ? 'bg-[#FEF2F2] text-[#B91C1C] border-[#FECACA]'
+                                : 'bg-[#ECFDF5] text-[#047857] border-[#A7F3D0]';
+
+                          return (
+                            <div
+                              key={s.id}
+                              className={isExpanded ? 'bg-[#FAF9FE]' : 'bg-white'}
+                            >
+                              {/* Collapsed Header: Name + Active/Pending + Arrow Button */}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedStudentId((prev) => (prev === s.id ? null : s.id))
+                                }
+                                aria-expanded={isExpanded}
+                                aria-label={`${isExpanded ? 'Hide' : 'Show'} details for ${s.name}`}
+                                className="w-full min-h-[58px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#FAF9FE] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#6D28D9]/40"
+                              >
+                                <div className="min-w-0 flex-1 flex items-center gap-2">
+                                  <span className="min-w-0 font-semibold text-sm sm:text-[15px] text-[#19122B] truncate">
+                                    {s.name}
+                                  </span>
+                                  {s.planTier === 'premium' && (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#F3EFFE] text-[#4C1D95] border border-[#C4B5FD] whitespace-nowrap shrink-0">
+                                      <Crown className="w-3 h-3" />
+                                      <span>Premium</span>
                                     </span>
-                                  ) : (
-                                    <span className="text-[#7C7394]">Legacy signup</span>
                                   )}
                                 </div>
-                                {s.approvalStatus === 'approved' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => openCourseAccessModal(s, 'edit')}
-                                    className="mt-1 inline-flex items-center gap-1 text-[11px] font-semibold text-[#4C1D95] hover:underline"
+
+                                <div className="flex items-center gap-2.5 shrink-0">
+                                  <span
+                                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border whitespace-nowrap ${statusBadgeClass}`}
                                   >
-                                    <BookOpen className="w-3 h-3" />
-                                    <span>
-                                      {s.assignedCourseIds?.length ?? 0}/{courses.length || 0} Courses
-                                    </span>
-                                  </button>
-                                )}
-                              </td>
-                              <td className="py-3.5 px-4 min-w-[150px]">
-                                <ProgressBar value={s.overallProgressPercentage} showLabel size="sm" />
-                              </td>
-                              <td className="py-3.5 px-4 text-xs text-[#5B5273] whitespace-nowrap">
-                                <div>{formatDateTime(s.lastLoginAt)}</div>
-                              </td>
-                              <td className="py-3.5 px-4">
-                                <div className="flex items-center justify-end gap-1.5">
-                                  {s.approvalStatus !== 'approved' && (
-                                    <button
-                                      type="button"
-                                      onClick={() => openCourseAccessModal(s, 'approve')}
-                                      className="p-1.5 text-[#15803D] hover:bg-[#F0FDF4] rounded-lg border border-[#BBF7D0]"
-                                      title="Approve student & select courses"
-                                      aria-label="Approve student"
-                                    >
-                                      <UserCheck className="w-3.5 h-3.5" />
-                                    </button>
+                                    {statusLabel}
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center justify-center w-8 h-8 rounded-lg border transition-colors ${
+                                      isExpanded
+                                        ? 'bg-[#4C1D95] text-white border-[#4C1D95]'
+                                        : 'bg-[#F8F7FC] text-[#4C1D95] border-[#DCD5EC]'
+                                    }`}
+                                    aria-hidden="true"
+                                  >
+                                    {isExpanded ? (
+                                      <ChevronUp className="w-4 h-4" />
+                                    ) : (
+                                      <ChevronDown className="w-4 h-4" />
+                                    )}
+                                  </span>
+                                </div>
+                              </button>
+
+                              {/* Expanded Details & Actions */}
+                              {isExpanded && (
+                                <div className="px-4 pb-4 pt-3 border-t border-[#E5E0F2] space-y-4">
+                                  {/* Alerts row if live or reset requested */}
+                                  {(s.isOnlineNow || s.hasOpenResetRequest) && (
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      {s.isOnlineNow && (
+                                        <span
+                                          className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#ECFDF5] border border-[#6EE7B7] text-xs font-semibold text-[#047857]"
+                                          title="Student is currently active on the portal"
+                                        >
+                                          <span className="relative flex h-2 w-2 shrink-0">
+                                            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
+                                            <span className="relative inline-flex rounded-full h-2 w-2 bg-[#059669]" />
+                                          </span>
+                                          <span>Live Now</span>
+                                        </span>
+                                      )}
+                                      {s.hasOpenResetRequest && (
+                                        <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-[#FFFBEB] border border-[#FDE68A] text-xs font-semibold text-[#B45309]">
+                                          Password reset requested
+                                        </span>
+                                      )}
+                                    </div>
                                   )}
-                                  {s.approvalStatus === 'pending' && (
+
+                                  {/* Student Data Grid */}
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
+                                    <div className="bg-white rounded-xl border border-[#EFEBF7] p-3">
+                                      <p className="text-[11px] font-semibold uppercase tracking-wide text-[#7C7394]">
+                                        Email
+                                      </p>
+                                      <p className="text-xs sm:text-sm font-medium text-[#19122B] mt-1 break-all">
+                                        {s.email}
+                                      </p>
+                                    </div>
+
+                                    <div className="bg-white rounded-xl border border-[#EFEBF7] p-3">
+                                      <p className="text-[11px] font-semibold uppercase tracking-wide text-[#7C7394]">
+                                        Mobile
+                                      </p>
+                                      <p className="text-xs sm:text-sm font-mono tabular-nums font-medium text-[#19122B] mt-1">
+                                        {s.mobile}
+                                      </p>
+                                    </div>
+
+                                    <div className="bg-white rounded-xl border border-[#EFEBF7] p-3">
+                                      <p className="text-[11px] font-semibold uppercase tracking-wide text-[#7C7394]">
+                                        Plan
+                                      </p>
+                                      <div className="mt-1">
+                                        <select
+                                          aria-label={`Plan for ${s.name}`}
+                                          value={s.planTier}
+                                          onChange={(e) => {
+                                            const nextPlan = e.target.value as PlanTier;
+                                            void updateStudentStatus(
+                                              s.id,
+                                              { planTier: nextPlan },
+                                              `${s.name} updated to ${nextPlan === 'premium' ? 'Premium' : 'Basic'} plan.`
+                                            );
+                                          }}
+                                          className={`w-full sm:w-auto px-2.5 py-1.5 text-xs font-semibold rounded-lg border focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/25 cursor-pointer ${
+                                            s.planTier === 'premium'
+                                              ? 'bg-[#F3EFFE] border-[#C4B5FD] text-[#4C1D95]'
+                                              : 'bg-white border-[#DCD5EC] text-[#5B5273]'
+                                          }`}
+                                        >
+                                          <option value="basic">Basic</option>
+                                          <option value="premium">Premium</option>
+                                        </select>
+                                      </div>
+                                    </div>
+
+                                    <div className="bg-white rounded-xl border border-[#EFEBF7] p-3">
+                                      <p className="text-[11px] font-semibold uppercase tracking-wide text-[#7C7394]">
+                                        Status & Access
+                                      </p>
+                                      <div className="mt-1 text-xs space-y-1">
+                                        <div>
+                                          <span
+                                            className={`font-semibold ${
+                                              s.approvalStatus === 'approved'
+                                                ? 'text-[#15803D]'
+                                                : s.approvalStatus === 'pending'
+                                                  ? 'text-[#B45309]'
+                                                  : 'text-[#B91C1C]'
+                                            }`}
+                                          >
+                                            {s.approvalStatus.charAt(0).toUpperCase() +
+                                              s.approvalStatus.slice(1)}
+                                          </span>
+                                          <span className="mx-1.5 text-[#7C7394]" aria-hidden="true">
+                                            ·
+                                          </span>
+                                          <span
+                                            className={
+                                              s.isActive ? 'text-[#19122B]' : 'text-[#991B1B]'
+                                            }
+                                          >
+                                            {s.isActive ? 'Active' : 'Inactive'}
+                                          </span>
+                                        </div>
+                                        <div>
+                                          {s.termsAccepted ? (
+                                            <span className="text-[#15803D] font-medium">
+                                              Terms accepted
+                                            </span>
+                                          ) : (
+                                            <span className="text-[#7C7394]">Legacy signup</span>
+                                          )}
+                                        </div>
+                                        {s.approvalStatus === 'approved' && (
+                                          <button
+                                            type="button"
+                                            onClick={() => openCourseAccessModal(s, 'edit')}
+                                            className="inline-flex items-center gap-1 text-xs font-semibold text-[#4C1D95] hover:underline"
+                                          >
+                                            <BookOpen className="w-3.5 h-3.5" />
+                                            <span>
+                                              {s.assignedCourseIds?.length ?? 0}/
+                                              {courses.length || 0} Courses
+                                            </span>
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    <div className="bg-white rounded-xl border border-[#EFEBF7] p-3">
+                                      <p className="text-[11px] font-semibold uppercase tracking-wide text-[#7C7394] mb-2">
+                                        Progress
+                                      </p>
+                                      <ProgressBar
+                                        value={s.overallProgressPercentage}
+                                        showLabel
+                                        size="sm"
+                                      />
+                                    </div>
+
+                                    <div className="bg-white rounded-xl border border-[#EFEBF7] p-3">
+                                      <p className="text-[11px] font-semibold uppercase tracking-wide text-[#7C7394]">
+                                        Last Login
+                                      </p>
+                                      <p className="text-xs sm:text-sm font-medium text-[#19122B] mt-1">
+                                        {formatDateTime(s.lastLoginAt)}
+                                      </p>
+                                    </div>
+                                  </div>
+
+                                  {/* Action Buttons */}
+                                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#E5E0F2]">
+                                    {s.approvalStatus !== 'approved' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => openCourseAccessModal(s, 'approve')}
+                                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#15803D] bg-[#F0FDF4] hover:bg-[#DCFCE7] rounded-lg border border-[#BBF7D0]"
+                                        title="Approve student & select courses"
+                                      >
+                                        <UserCheck className="w-3.5 h-3.5" />
+                                        <span>Approve</span>
+                                      </button>
+                                    )}
+                                    {s.approvalStatus === 'pending' && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          void updateStudentStatus(
+                                            s.id,
+                                            { approvalStatus: 'rejected' },
+                                            `${s.name} rejected.`
+                                          )
+                                        }
+                                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#B91C1C] bg-[#FEF2F2] hover:bg-[#FEE2E2] rounded-lg border border-[#FECACA]"
+                                        title="Reject registration"
+                                      >
+                                        <UserX className="w-3.5 h-3.5" />
+                                        <span>Reject</span>
+                                      </button>
+                                    )}
+                                    {s.approvalStatus === 'approved' && (
+                                      <>
+                                        <button
+                                          type="button"
+                                          onClick={() => openCourseAccessModal(s, 'edit')}
+                                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#4C1D95] border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg whitespace-nowrap"
+                                          title="Manage course access"
+                                        >
+                                          <BookOpen className="w-3.5 h-3.5" />
+                                          <span>Courses</span>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const willActivate = !s.isActive;
+                                            void updateStudentStatus(
+                                              s.id,
+                                              { isActive: willActivate },
+                                              willActivate
+                                                ? `${s.name} reactivated.`
+                                                : `${s.name} deactivated.`
+                                            ).then(() => {
+                                              if (willActivate) {
+                                                openStudentEmailModal(s, {
+                                                  initialTemplate: 'activation',
+                                                  contextLabel:
+                                                    'Account Activated — Send Login Email',
+                                                });
+                                              }
+                                            });
+                                          }}
+                                          className="px-3 py-2 text-xs font-medium text-[#19122B] bg-white rounded-lg border border-[#DCD5EC] hover:bg-[#F5F2FF] whitespace-nowrap"
+                                        >
+                                          {s.isActive ? 'Deactivate' : 'Activate'}
+                                        </button>
+                                      </>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        void updateStudentStatus(
-                                          s.id,
-                                          { approvalStatus: 'rejected' },
-                                          `${s.name} rejected.`
-                                        )
+                                        openStudentEmailModal(s, {
+                                          initialTemplate: 'activation',
+                                          contextLabel: 'Send Login Email',
+                                        })
                                       }
-                                      className="p-1.5 text-[#B91C1C] hover:bg-[#FEF2F2] rounded-lg border border-[#FECACA]"
-                                      title="Reject registration"
-                                      aria-label="Reject registration"
+                                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg border border-[#DDD6FE] whitespace-nowrap"
+                                      title={`Send email to ${s.email} from help.wealthon@gmail.com`}
                                     >
-                                      <UserX className="w-3.5 h-3.5" />
+                                      <Mail className="w-3.5 h-3.5" />
+                                      <span>Mail</span>
                                     </button>
-                                  )}
-                                  {s.approvalStatus === 'approved' && (
-                                    <>
-                                      <button
-                                        type="button"
-                                        onClick={() => openCourseAccessModal(s, 'edit')}
-                                        className="px-2.5 py-1 text-xs font-semibold text-[#4C1D95] border border-[#DDD6FE] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg whitespace-nowrap shrink-0"
-                                        title="Manage course access"
-                                      >
-                                        Courses
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          const willActivate = !s.isActive;
-                                          void updateStudentStatus(
-                                            s.id,
-                                            { isActive: willActivate },
-                                            willActivate
-                                              ? `${s.name} reactivated.`
-                                              : `${s.name} deactivated.`
-                                          ).then(() => {
-                                            if (willActivate) {
-                                              openStudentEmailModal(s, {
-                                                initialTemplate: 'activation',
-                                                contextLabel: 'Account Activated — Send Login Email',
-                                              });
-                                            }
-                                          });
-                                        }}
-                                        className="px-2.5 py-1 text-xs font-medium rounded-lg border border-[#E5E0F2] hover:bg-[#F5F2FF] whitespace-nowrap shrink-0"
-                                      >
-                                        {s.isActive ? 'Deactivate' : 'Activate'}
-                                      </button>
-                                    </>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      openStudentEmailModal(s, {
-                                        initialTemplate: 'activation',
-                                        contextLabel: 'Send Login Email',
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg border border-[#DDD6FE] whitespace-nowrap shrink-0"
-                                    title={`Send email to ${s.email} from help.wealthon@gmail.com`}
-                                    aria-label={`Send email to ${s.name}`}
-                                  >
-                                    <Mail className="w-3.5 h-3.5" />
-                                    <span className="hidden xl:inline">Mail</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => openEditStudentModal(s)}
-                                    className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] rounded-lg border border-[#E5E0F2]"
-                                    title="Edit student details"
-                                    aria-label="Edit student details"
-                                  >
-                                    <Pencil className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setResetTarget(s)}
-                                    className="p-1.5 text-[#5B5273] hover:text-[#4C1D95] rounded-lg border border-[#E5E0F2]"
-                                    title="Set new password & email student"
-                                    aria-label="Set new password & email student"
-                                  >
-                                    <KeyRound className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void openStudentReport(s.id)}
-                                    className="px-2.5 py-1 text-xs font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg whitespace-nowrap shrink-0"
-                                  >
-                                    Report
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => setDeleteStudentTarget(s)}
-                                    className="p-1.5 text-[#5B5273] hover:text-[#B91C1C] rounded-lg border border-[#E5E0F2]"
-                                    title="Delete student"
-                                    aria-label="Delete student"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openEditStudentModal(s)}
+                                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#5B5273] bg-white hover:text-[#4C1D95] rounded-lg border border-[#E5E0F2]"
+                                      title="Edit student details"
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                      <span>Edit</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setResetTarget(s)}
+                                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#5B5273] bg-white hover:text-[#4C1D95] rounded-lg border border-[#E5E0F2]"
+                                      title="Set new password & email student"
+                                    >
+                                      <KeyRound className="w-3.5 h-3.5" />
+                                      <span>Password</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => void openStudentReport(s.id)}
+                                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#4C1D95] bg-[#F5F2FF] hover:bg-[#EDE9FE] rounded-lg border border-[#DDD6FE] whitespace-nowrap"
+                                    >
+                                      <FileText className="w-3.5 h-3.5" />
+                                      <span>Report</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setDeleteStudentTarget(s)}
+                                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#B91C1C] bg-white hover:bg-[#FEF2F2] rounded-lg border border-[#FECACA]"
+                                      title="Delete student"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      <span>Delete</span>
+                                    </button>
+                                  </div>
                                 </div>
-                              </td>
-                            </tr>
-                          ))}
-                          {students.length === 0 && (
-                            <tr>
-                              <td colSpan={7} className="py-12 px-4 text-center text-sm text-[#7C7394]">
-                                No student records match your current search or filter.
-                              </td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="py-12 px-4 text-center text-sm text-[#7C7394]">
+                        No student records match your current search or filter.
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -1834,6 +2010,14 @@ export function AdminPortal({
                   claims={journalClaims}
                   onClaimsChange={setJournalClaims}
                   onSendEmail={(ctx) => setEmailModalContext(ctx)}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {/* ========= VIDEO CONFERENCE & MENTOR MANAGEMENT ========= */}
+              {tab === 'video-conference' && (
+                <AdminVideoConferenceManager
+                  onOpenSendEmail={(ctx) => setEmailModalContext(ctx)}
                   onNotify={onNotify}
                 />
               )}
@@ -2470,7 +2654,7 @@ export function AdminPortal({
                       )}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0 print:hidden">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0 print:hidden">
                     <button
                       type="button"
                       onClick={() =>
@@ -2525,7 +2709,7 @@ export function AdminPortal({
                     <button
                       type="button"
                       onClick={() => setSelectedDetail(null)}
-                      className="p-1.5 text-[#5B5273] hover:text-[#19122B]"
+                      className="w-9 h-9 flex items-center justify-center rounded-lg border border-[#E5E0F2] bg-white text-[#5B5273] hover:text-[#19122B] hover:bg-[#F5F2FF] shrink-0"
                       aria-label="Close report"
                     >
                       <X className="w-5 h-5" />
@@ -2631,7 +2815,7 @@ export function AdminPortal({
               <button
                 type="button"
                 onClick={() => setAddStudentOpen(false)}
-                className="p-1.5 text-[#5B5273] hover:text-[#19122B] rounded-lg"
+                className="w-9 h-9 flex items-center justify-center text-[#5B5273] hover:text-[#19122B] bg-white border border-[#E5E0F2] hover:bg-[#F5F2FF] rounded-lg shrink-0"
                 aria-label="Close modal"
               >
                 <X className="w-5 h-5" />
@@ -2766,7 +2950,7 @@ export function AdminPortal({
               <button
                 type="button"
                 onClick={() => setEditStudentTarget(null)}
-                className="p-1 text-[#5B5273] hover:text-[#19122B]"
+                className="w-9 h-9 flex items-center justify-center text-[#5B5273] hover:text-[#19122B] bg-white border border-[#E5E0F2] hover:bg-[#F5F2FF] rounded-lg shrink-0"
                 aria-label="Close"
               >
                 <X className="w-5 h-5" />
@@ -2920,7 +3104,7 @@ export function AdminPortal({
               <button
                 type="button"
                 onClick={() => setCourseAccessTarget(null)}
-                className="p-1.5 text-[#5B5273] hover:text-[#19122B] rounded-lg"
+                className="w-9 h-9 flex items-center justify-center text-[#5B5273] hover:text-[#19122B] bg-white border border-[#E5E0F2] hover:bg-[#F5F2FF] rounded-lg shrink-0"
                 aria-label="Close modal"
               >
                 <X className="w-5 h-5" />

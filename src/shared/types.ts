@@ -459,3 +459,81 @@ export interface PublicCoursePreview {
     lessonTitles: string[];
   }>;
 }
+
+export type VideoSlotStatus = 'available' | 'booked' | 'confirmed' | 'completed' | 'cancelled';
+
+export interface MentorPublicProfile {
+  id: string;
+  mentorId: string;
+  name: string;
+  specialty: string;
+  bio: string;
+  isActive: boolean;
+}
+
+export interface MentorAccountRecord extends MentorPublicProfile {
+  email: string;
+  createdAt: string;
+  updatedAt: string;
+  totalSlots?: number;
+  availableSlots?: number;
+  pendingBookings?: number;
+  confirmedBookings?: number;
+}
+
+export interface VideoSlotItem {
+  id: string;
+  mentorDbId: string;
+  mentorId: string;
+  mentorName: string;
+  mentorSpecialty: string;
+  slotDate: string; // YYYY-MM-DD
+  startTime: string; // HH:mm
+  endTime: string; // HH:mm
+  timezone: string;
+  startAtUtc: string;
+  endAtUtc: string;
+  label: string;
+  status: VideoSlotStatus;
+  createdAt: string;
+  updatedAt: string;
+  // Booking details (included only for owning student, assigned mentor, or admin)
+  bookingId?: string;
+  roomCode?: string;
+  studentId?: string;
+  studentName?: string;
+  studentEmail?: string;
+  studentMobile?: string;
+  topic?: string;
+  notes?: string;
+  mentorNote?: string;
+  bookedAt?: string;
+  confirmedAt?: string | null;
+}
+
+export interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+export interface VideoCallRoomAccess {
+  roomCode: string;
+  bookingId: string;
+  slotId: string;
+  role: 'student' | 'mentor' | 'admin';
+  displayName: string;
+  peerLabel: string;
+  topic: string;
+  mentorName: string;
+  studentName: string;
+  slotDate: string;
+  startTime: string;
+  endTime: string;
+  timezone: string;
+  startAtUtc: string;
+  endAtUtc: string;
+  status: VideoSlotStatus;
+  iceServers: IceServerConfig[];
+}
+

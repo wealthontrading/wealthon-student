@@ -143,21 +143,21 @@ export function SendStudentEmailModal({
 
   return (
     <div
-      className="fixed inset-0 z-[90] flex items-center justify-center p-3 sm:p-4 bg-[#19122B]/60 sm:backdrop-blur-[2px] overflow-y-auto"
+      className="fixed inset-0 z-[90] flex items-start sm:items-center justify-center p-2.5 sm:p-4 bg-[#19122B]/60 sm:backdrop-blur-[2px] overflow-y-auto"
       role="dialog"
       aria-modal="true"
       aria-label={`Send Email to ${context.studentName}`}
       onClick={onClose}
     >
       <div
-        className="w-full max-w-xl bg-white rounded-2xl border border-[#E5E0F2] shadow-2xl overflow-hidden my-6 animate-fade-in"
+        className="w-full max-w-xl max-h-[calc(100dvh-1.25rem)] sm:max-h-[90dvh] flex flex-col bg-white rounded-2xl border border-[#E5E0F2] shadow-2xl overflow-hidden my-auto animate-fade-in"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-5 py-4 border-b border-[#E5E0F2] bg-[#FAF9FE] flex items-start justify-between gap-3">
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-b border-[#E5E0F2] bg-[#FAF9FE] flex items-start justify-between gap-3 shrink-0">
           <div className="flex items-start gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[#4C1D95] text-white flex items-center justify-center shrink-0">
-              <Mail className="w-5 h-5" />
+            <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-[#4C1D95] text-white flex items-center justify-center shrink-0">
+              <Mail className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
             <div className="min-w-0">
               <p className="text-[11px] font-bold uppercase tracking-wider text-[#5B21B6]">
@@ -174,7 +174,7 @@ export function SendStudentEmailModal({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 text-[#5B5273] hover:text-[#19122B] rounded-lg hover:bg-[#EFEBF7]"
+            className="w-9 h-9 flex items-center justify-center text-[#5B5273] hover:text-[#19122B] bg-white border border-[#E5E0F2] rounded-xl hover:bg-[#EFEBF7] shrink-0"
             aria-label="Close email dialog"
           >
             <X className="w-5 h-5" />
@@ -182,7 +182,7 @@ export function SendStudentEmailModal({
         </div>
 
         {/* Body */}
-        <div className="p-5 sm:p-6 space-y-5 max-h-[72vh] overflow-y-auto">
+        <div className="flex-1 min-h-0 p-4 sm:p-6 space-y-5 overflow-y-auto overscroll-contain">
           {/* Template Switcher */}
           <div className="flex flex-wrap gap-1.5 p-1 bg-[#F2EFFA] rounded-xl">
             {TEMPLATE_OPTIONS.map((opt) => {
@@ -299,21 +299,21 @@ export function SendStudentEmailModal({
         </div>
 
         {/* Footer Actions */}
-        <div className="px-5 py-4 border-t border-[#E5E0F2] bg-[#FAF9FE] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div className="px-4 sm:px-5 py-3.5 sm:py-4 border-t border-[#E5E0F2] bg-[#FAF9FE] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 shrink-0">
           <button
             type="button"
             onClick={() => void handleCopyAll()}
-            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold text-[#4C1D95] bg-white hover:bg-[#F5F2FF] border border-[#DDD6FE] rounded-xl transition-colors"
+            className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-[#4C1D95] bg-white hover:bg-[#F5F2FF] border border-[#DDD6FE] rounded-xl transition-colors"
           >
             {copied ? <Check className="w-4 h-4 text-[#15803D]" /> : <Copy className="w-4 h-4" />}
             <span>{copied ? 'Copied!' : 'Copy Text'}</span>
           </button>
 
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+          <div className="grid grid-cols-2 sm:flex sm:items-center gap-2">
             <a
               href={mailtoUrl}
               onClick={() => onNotify?.('info', `Opening Mail app for ${recipientEmail}…`)}
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-[#19122B] bg-white hover:bg-[#F2EFFA] border border-[#DCD5EC] rounded-xl transition-colors whitespace-nowrap"
+              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-[#19122B] bg-white hover:bg-[#F2EFFA] border border-[#DCD5EC] rounded-xl transition-colors whitespace-nowrap"
             >
               <Mail className="w-4 h-4 text-[#5B21B6]" />
               <span>Mail App</span>
@@ -328,7 +328,7 @@ export function SendStudentEmailModal({
                   `Opening Gmail with ${recipientEmail} pre-filled.`
                 )
               }
-              className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] rounded-xl shadow-sm transition-colors whitespace-nowrap"
+              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-[#4C1D95] hover:bg-[#3B0764] rounded-xl shadow-sm transition-colors whitespace-nowrap"
             >
               <Send className="w-4 h-4" />
               <span>Open Gmail</span>
