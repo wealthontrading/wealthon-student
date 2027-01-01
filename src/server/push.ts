@@ -79,7 +79,8 @@ export function savePushSubscription(
   userType: 'student' | 'admin',
   userId: number,
   subscription: unknown,
-  userAgent = ''
+  userAgent = '',
+  isInstalledApp = false
 ): { ok: true } | { error: string } {
   if (!subscription || typeof subscription !== 'object') {
     return { error: 'Invalid push subscription payload.' };
@@ -101,18 +102,20 @@ export function savePushSubscription(
 
   const now = new Date().toISOString();
   const safeUa = (userAgent || '').slice(0, 300);
+  const installedFlag = isInstalledApp ? 1 : 0;
 
   db.prepare(
-    `INSERT INTO push_subscriptions (user_type, user_id, endpoint, p256dh, auth, user_agent, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO push_subscriptions (user_type, user_id, endpoint, p256dh, auth, user_agent, is_installed_app, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(endpoint) DO UPDATE SET
        user_type = excluded.user_type,
        user_id = excluded.user_id,
        p256dh = excluded.p256dh,
        auth = excluded.auth,
        user_agent = excluded.user_agent,
+       is_installed_app = excluded.is_installed_app,
        updated_at = excluded.updated_at`
-  ).run(userType, userId, endpoint, p256dh, auth, safeUa, now, now);
+  ).run(userType, userId, endpoint, p256dh, auth, safeUa, installedFlag, now, now);
 
   return { ok: true };
 }
@@ -131,7 +134,9 @@ export function deletePushSubscription(
 
 export function getPushSubscriptionCount(userType: 'student' | 'admin', userId: number): number {
   const row = db
-    .prepare('SELECT COUNT(*) AS c FROM push_subscriptions WHERE user_type = ? AND user_id = ?')
+    .prepare(
+      'SELECT COUNT(*) AS c FROM push_subscriptions WHERE user_type = ? AND user_id = ? AND is_installed_app = 1'
+    )
     .get(userType, userId) as { c: number } | undefined;
   return Number(row?.c ?? 0);
 }
@@ -162,9 +167,9 @@ async function deliverToRowsDetailed(
     tag: payload.tag || 'wealthon-update',
     tab: payload.tab || '',
     icon: payload.icon || '/pwa-192x192.png',
-    badge: payload.badge || '/pwa-192x192.png',
-    sound: '/assets/aistudio/universfield-new-notification-065-494546_54630ad0.mp3',
-    vibrate: [200, 100, 200],
+    badge: payload.badge || '/pwa-badge-96x96.png',
+    timestamp: Date.now(),
+    vibrate: [250, 100, 250, 100, 250],
   });
 
   let sent = 0;
@@ -180,7 +185,7 @@ async function deliverToRowsDetailed(
             keys: { p256dh: row.p256dh, auth: row.auth },
           },
           serialized,
-          { TTL: 60 * 60 * 24, urgency: 'high' }
+          { TTL: 60 * 60 * 24 * 3, urgency: 'high' }
         );
         sent += 1;
       } catch (err) {
@@ -216,7 +221,7 @@ export async function sendTestPushToUser(
 ): Promise<PushDeliveryResult> {
   const rows = db
     .prepare(
-      'SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_type = ? AND user_id = ?'
+      'SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_type = ? AND user_id = ? AND is_installed_app = 1'
     )
     .all(userType, userId) as unknown as PushSubRow[];
   return deliverToRowsDetailed(rows, payload);
@@ -229,7 +234,7 @@ export async function sendPushToUser(
 ): Promise<number> {
   const rows = db
     .prepare(
-      'SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_type = ? AND user_id = ?'
+      'SELECT id, endpoint, p256dh, auth FROM push_subscriptions WHERE user_type = ? AND user_id = ? AND is_installed_app = 1'
     )
     .all(userType, userId) as unknown as PushSubRow[];
   return deliverToRows(rows, payload);
@@ -250,6 +255,7 @@ export async function sendPushToStudents(
        FROM push_subscriptions ps
        INNER JOIN students s ON s.id = ps.user_id
        WHERE ps.user_type = 'student'
+         AND ps.is_installed_app = 1
          AND s.approval_status = 'approved'
          AND s.is_active = 1
          AND ps.user_id IN (${placeholders})`
@@ -269,6 +275,7 @@ export async function sendPushToCourseEnrolledStudents(
        INNER JOIN students s ON s.id = ps.user_id
        INNER JOIN student_courses sc ON sc.student_id = s.id
        WHERE ps.user_type = 'student'
+         AND ps.is_installed_app = 1
          AND s.approval_status = 'approved'
          AND s.is_active = 1
          AND sc.course_id = ?`
@@ -284,6 +291,7 @@ export async function sendPushToAllApprovedStudents(payload: WebPushPayload): Pr
        FROM push_subscriptions ps
        INNER JOIN students s ON s.id = ps.user_id
        WHERE ps.user_type = 'student'
+         AND ps.is_installed_app = 1
          AND s.approval_status = 'approved'
          AND s.is_active = 1`
     )
@@ -298,6 +306,7 @@ export async function sendPushToAllPremiumStudents(payload: WebPushPayload): Pro
        FROM push_subscriptions ps
        INNER JOIN students s ON s.id = ps.user_id
        WHERE ps.user_type = 'student'
+         AND ps.is_installed_app = 1
          AND s.approval_status = 'approved'
          AND s.is_active = 1
          AND s.plan_tier = 'premium'`
@@ -311,7 +320,8 @@ export async function sendPushToAllAdmins(payload: WebPushPayload): Promise<numb
     .prepare(
       `SELECT id, endpoint, p256dh, auth
        FROM push_subscriptions
-       WHERE user_type = 'admin'`
+       WHERE user_type = 'admin'
+         AND is_installed_app = 1`
     )
     .all() as unknown as PushSubRow[];
   return deliverToRows(rows, payload);

@@ -290,6 +290,24 @@ export function initDatabase(): void {
       updated_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS certificates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      student_id INTEGER NOT NULL UNIQUE REFERENCES students(id) ON DELETE CASCADE,
+      certificate_code TEXT UNIQUE,
+      recipient_name TEXT NOT NULL,
+      course_name TEXT NOT NULL,
+      join_date TEXT NOT NULL,
+      completion_date TEXT NOT NULL,
+      progress_percentage REAL NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+      is_early_grant INTEGER NOT NULL DEFAULT 0,
+      student_note TEXT NOT NULL DEFAULT '',
+      admin_note TEXT NOT NULL DEFAULT '',
+      submitted_at TEXT NOT NULL,
+      approved_at TEXT,
+      updated_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_lessons_module ON lessons(module_id, sort_order);
     CREATE INDEX IF NOT EXISTS idx_progress_student ON lesson_progress(student_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_type, user_id);
@@ -308,6 +326,7 @@ export function initDatabase(): void {
     CREATE INDEX IF NOT EXISTS idx_quick_link_clicks_link ON quick_link_clicks(quick_link_id, clicked_at DESC);
     CREATE INDEX IF NOT EXISTS idx_quick_link_clicks_student ON quick_link_clicks(student_id, quick_link_id);
     CREATE INDEX IF NOT EXISTS idx_push_subs_user ON push_subscriptions(user_type, user_id);
+    CREATE INDEX IF NOT EXISTS idx_certificates_status ON certificates(status, updated_at DESC);
   `);
 
   const now = new Date().toISOString();
@@ -345,6 +364,12 @@ export function initDatabase(): void {
   }
   if (!studentCols.some((c) => c.name === 'last_inactivity_push_at')) {
     db.exec('ALTER TABLE students ADD COLUMN last_inactivity_push_at TEXT');
+  }
+
+  // Safe migration for push_subscriptions to tag installed mobile app subscriptions only
+  const pushSubCols = db.prepare('PRAGMA table_info(push_subscriptions)').all() as Array<{ name: string }>;
+  if (!pushSubCols.some((c) => c.name === 'is_installed_app')) {
+    db.exec('ALTER TABLE push_subscriptions ADD COLUMN is_installed_app INTEGER NOT NULL DEFAULT 0');
   }
 
   // Safe migration for chat_messages table to support 'image' message_type & photo columns

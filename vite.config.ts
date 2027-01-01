@@ -21,6 +21,7 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'pwa-badge-96x96.png',
           'assets/aistudio/wealthon_bull_hd.png',
           'assets/aistudio/wealthon_bull_favicon.png',
           'assets/aistudio/universfield-new-notification-065-494546_54630ad0.mp3',

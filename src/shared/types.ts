@@ -538,3 +538,40 @@ export interface VideoCallRoomAccess {
   signalingToken?: string;
 }
 
+export type CertificateStatus = 'pending' | 'approved' | 'rejected';
+
+export interface CertificateRecord {
+  id: string;
+  studentId: string;
+  studentEmail: string;
+  studentMobile: string;
+  planTier: PlanTier;
+  certificateCode: string | null;
+  recipientName: string;
+  courseName: string;
+  joinDate: string; // YYYY-MM-DD
+  completionDate: string; // YYYY-MM-DD
+  progressPercentage: number;
+  currentProgressPercentage?: number;
+  status: CertificateStatus;
+  isEarlyGrant: boolean;
+  studentNote: string;
+  adminNote: string;
+  submittedAt: string;
+  approvedAt: string | null;
+  updatedAt: string;
+}
+
+export interface StudentCertificateOverview {
+  eligible: boolean;
+  canSubmit: boolean;
+  requiredPercentage: number;
+  progressPercentage: number;
+  completedLessons: number;
+  totalLessons: number;
+  suggestedName: string;
+  suggestedCourseName: string;
+  suggestedJoinDate: string;
+  suggestedCompletionDate: string;
+  certificate: CertificateRecord | null;
+}

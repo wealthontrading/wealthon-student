@@ -74,7 +74,7 @@ interface PushPayload {
   icon?: string;
   badge?: string;
   tab?: string;
-  sound?: string;
+  timestamp?: number;
   vibrate?: number[];
 }
 
@@ -99,37 +99,69 @@ self.addEventListener('push', (event: PushEvent) => {
         : '/';
   const tag = payload.tag || `wealthon-${Date.now()}`;
 
+  // Use native OS sound/vibration (silent: false) without non-standard `sound` URL
+  // so Android Chrome & iOS installed PWAs always chime and appear in the phone notification bar.
   const notifOptions = {
     body,
     icon: payload.icon || '/pwa-192x192.png',
-    badge: payload.badge || '/pwa-192x192.png',
+    badge: payload.badge || '/pwa-badge-96x96.png',
     tag,
     renotify: true,
     silent: false,
-    sound: payload.sound || '/assets/aistudio/universfield-new-notification-065-494546_54630ad0.mp3',
-    vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : [200, 100, 200],
+    timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : Date.now(),
+    vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : [250, 100, 250, 100, 250],
     data: {
       url: targetUrl,
       tab,
     },
-  } as NotificationOptions & { renotify?: boolean; vibrate?: number[]; sound?: string };
+  } as NotificationOptions & {
+    renotify?: boolean;
+    vibrate?: number[];
+    timestamp?: number;
+  };
 
   event.waitUntil(
     (async () => {
-      // Broadcast to any open window so custom MP3 sound plays when the app is open
-      const windowClients = await self.clients.matchAll({
-        type: 'window',
-        includeUncontrolled: true,
-      });
-      for (const client of windowClients) {
-        client.postMessage({
-          type: 'WEALTHON_PUSH_RECEIVED',
-          payload: { title, body, url: targetUrl, tag, tab },
+      // Broadcast to any open window so custom MP3 chime also plays when the app is open
+      try {
+        const windowClients = await self.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
         });
+        for (const client of windowClients) {
+          client.postMessage({
+            type: 'WEALTHON_PUSH_RECEIVED',
+            payload: { title, body, url: targetUrl, tag, tab },
+          });
+        }
+      } catch {
+        // Never block native notification bar display if postMessage fails
       }
 
-      // Always show native phone notification bar alert (even when app/site is closed)
+      // Always show native phone notification bar alert with sound (even when closed/offline)
       await self.registration.showNotification(title, notifOptions);
+    })()
+  );
+});
+
+self.addEventListener('pushsubscriptionchange', (event: Event) => {
+  const pushChangeEvent = event as ExtendableEvent & {
+    oldSubscription?: PushSubscription;
+    newSubscription?: PushSubscription;
+  };
+  pushChangeEvent.waitUntil(
+    (async () => {
+      try {
+        const windowClients = await self.clients.matchAll({
+          type: 'window',
+          includeUncontrolled: true,
+        });
+        for (const client of windowClients) {
+          client.postMessage({ type: 'WEALTHON_PUSH_SUB_CHANGED' });
+        }
+      } catch {
+        // Non-fatal
+      }
     })()
   );
 });

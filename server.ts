@@ -84,6 +84,7 @@ import {
 } from './src/server/push.js';
 import { initVideoConferenceTables, startVideoBookingReminderScheduler } from './src/server/videoConference.js';
 import { createVideoConferenceRouter } from './src/server/videoConferenceRoutes.js';
+import { createCertificateRouter } from './src/server/certificateRoutes.js';
 
 initDatabase();
 initVideoConferenceTables();
@@ -2519,11 +2520,20 @@ app.get('/api/student/push/status', requireStudent, (req: AuthenticatedRequest, 
 });
 
 app.post('/api/student/push/subscribe', requireStudent, (req: AuthenticatedRequest, res: Response) => {
+  const isInstalledApp = req.body?.installedApp === true && req.body?.deviceType === 'mobile';
+  if (!isInstalledApp) {
+    res.status(403).json({
+      error:
+        'Background phone notifications are available only inside the installed WealthOn app on your phone. Add the app to your home screen first.',
+    });
+    return;
+  }
   const result = savePushSubscription(
     'student',
     req.sessionUser!.userId,
     req.body?.subscription,
-    String(req.headers['user-agent'] || '')
+    String(req.headers['user-agent'] || ''),
+    true
   );
   if ('error' in result) {
     res.status(400).json({ error: result.error });
@@ -2544,7 +2554,7 @@ app.delete('/api/student/push/subscribe', requireStudent, (req: AuthenticatedReq
 app.post('/api/student/push/test', requireStudent, async (req: AuthenticatedRequest, res: Response) => {
   const result = await sendTestPushToUser('student', req.sessionUser!.userId, {
     title: 'WealthOn Alerts Active',
-    body: 'Phone notifications are working! You will get alerts even when the site is closed.',
+    body: 'Phone notifications are working! You will get alerts with sound in your phone notification bar.',
     url: '/?openTab=chat',
     tab: 'chat',
     tag: `wealthon-test-${Date.now()}`,
@@ -2557,7 +2567,7 @@ app.post('/api/student/push/test', requireStudent, async (req: AuthenticatedRequ
         ? 'Test notification sent! Check your phone notification bar.'
         : result.failed > 0
           ? `Push delivery failed (${result.lastError || 'unknown error'}). Try turning alerts off and back on.`
-          : 'No active push subscription found on this device. Please tap Enable Alerts first.',
+          : 'No active installed phone app subscription found. Open the installed app and tap Enable Alerts first.',
   });
 });
 
@@ -2567,11 +2577,20 @@ app.get('/api/admin/push/status', requireAdmin, (req: AuthenticatedRequest, res:
 });
 
 app.post('/api/admin/push/subscribe', requireAdmin, (req: AuthenticatedRequest, res: Response) => {
+  const isInstalledApp = req.body?.installedApp === true && req.body?.deviceType === 'mobile';
+  if (!isInstalledApp) {
+    res.status(403).json({
+      error:
+        'Background phone notifications are available only inside the installed WealthOn app on your phone. Add the app to your home screen first.',
+    });
+    return;
+  }
   const result = savePushSubscription(
     'admin',
     req.sessionUser!.userId,
     req.body?.subscription,
-    String(req.headers['user-agent'] || '')
+    String(req.headers['user-agent'] || ''),
+    true
   );
   if ('error' in result) {
     res.status(400).json({ error: result.error });
@@ -3975,6 +3994,7 @@ app.post(
 );
 
 app.use(createVideoConferenceRouter({ lookupSession, isValidCookieCsrf }));
+app.use(createCertificateRouter({ lookupSession, isValidCookieCsrf }));
 
 // ==========================================
 // VITE MIDDLEWARE (DEV) / STATIC SERVE (PROD)

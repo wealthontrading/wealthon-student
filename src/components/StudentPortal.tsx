@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
+  Award,
   Bell,
   BookMarked,
   BookOpen,
@@ -71,6 +72,7 @@ import {
   loadStudentVideoConferenceOverview,
 } from '../lib/videoConferenceApi';
 import { PushNotificationButton } from './PushNotificationButton';
+import { StudentCertificatePage } from './StudentCertificatePage';
 import {
   consumeOpenTabParam,
   installPushServiceWorkerListener,
@@ -110,6 +112,7 @@ export function StudentPortal({
   onNotify,
 }: StudentPortalProps) {
   const [tab, setTab] = useState<StudentTab>('dashboard');
+  const [profileSubTab, setProfileSubTab] = useState<'details' | 'certificate'>('details');
   const [dashboard, setDashboard] = useState<StudentDashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -519,6 +522,11 @@ export function StudentPortal({
       void syncPushSubscriptionIfGranted('student');
     }
     const navigateFromNotif = (nextTab: string) => {
+      if (nextTab === 'certificate') {
+        setTab('profile');
+        setProfileSubTab('certificate');
+        return;
+      }
       if (
         nextTab === 'dashboard' ||
         nextTab === 'course' ||
@@ -539,7 +547,10 @@ export function StudentPortal({
     if (openTab) {
       navigateFromNotif(openTab);
     }
-    const cleanup = installPushServiceWorkerListener(navigateFromNotif);
+    const cleanup = installPushServiceWorkerListener(
+      navigateFromNotif,
+      isAdminPreview ? undefined : 'student'
+    );
     return cleanup;
   }, [dashboard?.student.planTier, initialStudent.planTier, isAdminPreview]);
 
@@ -2113,7 +2124,39 @@ export function StudentPortal({
 
               {/* ========= PROFILE TAB ========= */}
               {tab === 'profile' && (
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 animate-fade-in">
+                <div className="space-y-5 animate-fade-in">
+                  {/* Profile sub-page navigation: Details | Certificate */}
+                  <div className="flex flex-wrap items-center gap-2 bg-white rounded-2xl border border-[#E5E0F2] p-2">
+                    <button
+                      type="button"
+                      onClick={() => setProfileSubTab('details')}
+                      className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors ${
+                        profileSubTab === 'details'
+                          ? 'bg-[#4C1D95] text-white shadow-xs'
+                          : 'text-[#5B5273] hover:bg-[#F5F2FF] hover:text-[#250B52]'
+                      }`}
+                    >
+                      <User className="w-4 h-4" />
+                      <span>Profile Details</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setProfileSubTab('certificate')}
+                      className={`flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors ${
+                        profileSubTab === 'certificate'
+                          ? 'bg-[#4C1D95] text-white shadow-xs'
+                          : 'text-[#5B5273] hover:bg-[#F5F2FF] hover:text-[#250B52]'
+                      }`}
+                    >
+                      <Award className="w-4 h-4" />
+                      <span>Certificate</span>
+                    </button>
+                  </div>
+
+                  {profileSubTab === 'certificate' ? (
+                    <StudentCertificatePage onNotify={onNotify} />
+                  ) : (
+                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                   <section className="bg-white rounded-2xl border border-[#E5E0F2] p-6 space-y-5">
                     <div>
                       <h1 className="text-xl font-bold text-[#19122B]">My Profile</h1>
@@ -2258,6 +2301,8 @@ export function StudentPortal({
                         </button>
                       </div>
                     </section>
+                  )}
+                    </div>
                   )}
                 </div>
               )}

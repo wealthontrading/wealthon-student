@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Award,
   BarChart3,
   Bell,
   BookOpen,
   Check,
   ChevronDown,
   ChevronUp,
+  Clock,
   Crown,
   Download,
   Eye,
@@ -61,6 +63,7 @@ import {
   deleteAdminStudent,
   exportDatabaseBackupJson,
   getAdminStudentDetail,
+  loadAdminCertificates,
   loadAdminChatThreads,
   loadAdminEbookViews,
   loadAdminPortalSnapshot,
@@ -82,6 +85,8 @@ import { AdminJournalClaimsManager } from './AdminJournalClaimsManager';
 import { AdminEbooksManager } from './AdminEbooksManager';
 import { AdminChatManager } from './AdminChatManager';
 import { AdminVideoConferenceManager } from './AdminVideoConferenceManager';
+import { AdminPremiumWhatsAppPage } from './AdminPremiumWhatsAppPage';
+import { AdminCertificatesManager } from './AdminCertificatesManager';
 import {
   formatSlotDateReadable,
   formatTime12Hour,
@@ -100,12 +105,14 @@ import {
 type AdminTab =
   | 'dashboard'
   | 'students'
+  | 'premium-students'
   | 'courses'
   | 'ebooks'
   | 'quick-links'
   | 'notices'
   | 'chat'
   | 'video-conference'
+  | 'certificates'
   | 'tickets'
   | 'upgrade-requests'
   | 'journal-claims'
@@ -135,6 +142,7 @@ export function AdminPortal({
   const [modules, setModules] = useState<AdminModule[]>([]);
   const [academy, setAcademy] = useState<AcademyInfo | null>(null);
   const [loading, setLoading] = useState(true);
+  const [pendingCertificatesCount, setPendingCertificatesCount] = useState(0);
 
   // Student filters
   const [searchQuery, setSearchQuery] = useState('');
@@ -441,15 +449,50 @@ export function AdminPortal({
     installChatAudioUnlockListeners();
     void syncPushSubscriptionIfGranted('admin');
     const openTab = consumeOpenTabParam();
-    if (openTab === 'chat' || openTab === 'video-conference') {
+    if (
+      openTab === 'chat' ||
+      openTab === 'video-conference' ||
+      openTab === 'certificates' ||
+      openTab === 'premium-students'
+    ) {
       setTab(openTab as AdminTab);
     }
     const cleanup = installPushServiceWorkerListener((nextTab) => {
-      if (nextTab === 'chat' || nextTab === 'video-conference') {
+      if (
+        nextTab === 'chat' ||
+        nextTab === 'video-conference' ||
+        nextTab === 'certificates' ||
+        nextTab === 'premium-students'
+      ) {
         setTab(nextTab as AdminTab);
       }
-    });
+    }, 'admin');
     return cleanup;
+  }, []);
+
+  // Load pending certificate badge count quietly
+  useEffect(() => {
+    let active = true;
+    const syncCertCount = async () => {
+      try {
+        const list = await loadAdminCertificates();
+        if (active) {
+          setPendingCertificatesCount(list.filter((c) => c.status === 'pending').length);
+        }
+      } catch {
+        // Silent background badge sync
+      }
+    };
+    void syncCertCount();
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncCertCount();
+      }
+    }, 30000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
   }, []);
 
   // Fast 4s poll for student chats so blinking unread badge & phone chime fire immediately
@@ -990,6 +1033,12 @@ export function AdminPortal({
             : undefined,
       blink: liveStudentsCount > 0,
     },
+    {
+      id: 'premium-students',
+      label: 'Premium Students',
+      icon: Crown,
+      count: stats?.premiumStudents ? stats.premiumStudents : undefined,
+    },
     { id: 'courses', label: 'Course Content', icon: BookOpen },
     {
       id: 'ebooks',
@@ -1041,6 +1090,13 @@ export function AdminPortal({
       icon: Video,
       count: upcomingVideoBookings.length > 0 ? upcomingVideoBookings.length : undefined,
       blink: pendingVideoBookingsCount > 0,
+    },
+    {
+      id: 'certificates',
+      label: 'Certificates',
+      icon: Award,
+      count: pendingCertificatesCount > 0 ? pendingCertificatesCount : undefined,
+      blink: pendingCertificatesCount > 0,
     },
     { id: 'progress', label: 'Progress Reports', icon: BarChart3 },
     { id: 'settings', label: 'Account Settings', icon: Settings },
@@ -1619,7 +1675,7 @@ export function AdminPortal({
                               key={s.id}
                               className={isExpanded ? 'bg-[#FAF9FE]' : 'bg-white'}
                             >
-                              {/* Collapsed Header: Name + Active/Pending + Arrow Button */}
+                              {/* Collapsed Header: Name + Status + Arrow, plus Progress & Last Login */}
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1627,40 +1683,87 @@ export function AdminPortal({
                                 }
                                 aria-expanded={isExpanded}
                                 aria-label={`${isExpanded ? 'Hide' : 'Show'} details for ${s.name}`}
-                                className="w-full min-h-[58px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-[#FAF9FE] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#6D28D9]/40"
+                                className="w-full min-h-[64px] px-4 py-3 text-left hover:bg-[#FAF9FE] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#6D28D9]/40"
                               >
-                                <div className="min-w-0 flex-1 flex items-center gap-2">
-                                  <span className="min-w-0 font-semibold text-sm sm:text-[15px] text-[#19122B] truncate">
-                                    {s.name}
-                                  </span>
-                                  {s.planTier === 'premium' && (
-                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#F3EFFE] text-[#4C1D95] border border-[#C4B5FD] whitespace-nowrap shrink-0">
-                                      <Crown className="w-3 h-3" />
-                                      <span>Premium</span>
+                                <div className="flex items-center justify-between gap-3">
+                                  <div className="min-w-0 flex-1 flex items-center gap-2">
+                                    {s.isOnlineNow && (
+                                      <span
+                                        className="relative flex h-2 w-2 shrink-0"
+                                        title="Live now"
+                                        aria-label="Live now"
+                                      >
+                                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-85" />
+                                        <span className="relative inline-flex rounded-full h-2 w-2 bg-[#059669]" />
+                                      </span>
+                                    )}
+                                    <span className="min-w-0 font-semibold text-sm sm:text-[15px] text-[#19122B] truncate">
+                                      {s.name}
                                     </span>
-                                  )}
+                                    {s.planTier === 'premium' && (
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#F3EFFE] text-[#4C1D95] border border-[#C4B5FD] whitespace-nowrap shrink-0">
+                                        <Crown className="w-3 h-3" />
+                                        <span>Premium</span>
+                                      </span>
+                                    )}
+                                  </div>
+
+                                  <div className="flex items-center gap-2.5 shrink-0">
+                                    <span
+                                      className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border whitespace-nowrap ${statusBadgeClass}`}
+                                    >
+                                      {statusLabel}
+                                    </span>
+                                    <span
+                                      className={`inline-flex items-center justify-center w-8 h-8 rounded-lg border transition-colors ${
+                                        isExpanded
+                                          ? 'bg-[#4C1D95] text-white border-[#4C1D95]'
+                                          : 'bg-[#F8F7FC] text-[#4C1D95] border-[#DCD5EC]'
+                                      }`}
+                                      aria-hidden="true"
+                                    >
+                                      {isExpanded ? (
+                                        <ChevronUp className="w-4 h-4" />
+                                      ) : (
+                                        <ChevronDown className="w-4 h-4" />
+                                      )}
+                                    </span>
+                                  </div>
                                 </div>
 
-                                <div className="flex items-center gap-2.5 shrink-0">
-                                  <span
-                                    className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border whitespace-nowrap ${statusBadgeClass}`}
-                                  >
-                                    {statusLabel}
-                                  </span>
-                                  <span
-                                    className={`inline-flex items-center justify-center w-8 h-8 rounded-lg border transition-colors ${
-                                      isExpanded
-                                        ? 'bg-[#4C1D95] text-white border-[#4C1D95]'
-                                        : 'bg-[#F8F7FC] text-[#4C1D95] border-[#DCD5EC]'
-                                    }`}
-                                    aria-hidden="true"
-                                  >
-                                    {isExpanded ? (
-                                      <ChevronUp className="w-4 h-4" />
-                                    ) : (
-                                      <ChevronDown className="w-4 h-4" />
-                                    )}
-                                  </span>
+                                {/* Compact Progress & Last Login strip visible without expanding */}
+                                <div className="mt-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-4 text-xs text-[#5B5273]">
+                                  <div className="flex items-center gap-2.5 min-w-0 sm:max-w-[260px] flex-1">
+                                    <span className="font-semibold text-[#7C7394] whitespace-nowrap">
+                                      Progress
+                                    </span>
+                                    <div className="flex-1 min-w-[70px] h-1.5 rounded-full bg-[#EFEBF7] overflow-hidden">
+                                      <div
+                                        className={`h-full rounded-full transition-all ${
+                                          s.overallProgressPercentage >= 100
+                                            ? 'bg-[#10B981]'
+                                            : 'bg-[#4C1D95]'
+                                        }`}
+                                        style={{
+                                          width: `${Math.max(0, Math.min(100, s.overallProgressPercentage))}%`,
+                                        }}
+                                      />
+                                    </div>
+                                    <span className="font-bold text-[#19122B] tabular-nums whitespace-nowrap">
+                                      {s.overallProgressPercentage}%
+                                    </span>
+                                    <span className="text-[11px] text-[#7C7394] tabular-nums whitespace-nowrap">
+                                      ({s.completedLessons}/{s.totalLessons})
+                                    </span>
+                                  </div>
+
+                                  <div className="flex items-center gap-1.5 text-[11px] sm:text-xs text-[#5B5273] whitespace-nowrap shrink-0">
+                                    <Clock className="w-3.5 h-3.5 text-[#7C7394] shrink-0" />
+                                    <span className="text-[#7C7394] font-medium">Last login:</span>
+                                    <span className="font-semibold text-[#19122B] tabular-nums">
+                                      {s.lastLoginAt ? formatDateTime(s.lastLoginAt) : 'Never'}
+                                    </span>
+                                  </div>
                                 </div>
                               </button>
 
@@ -2019,6 +2122,24 @@ export function AdminPortal({
                 <AdminVideoConferenceManager
                   onOpenSendEmail={(ctx) => setEmailModalContext(ctx)}
                   onNotify={onNotify}
+                />
+              )}
+
+              {/* ========= PREMIUM STUDENTS WHATSAPP OUTREACH ========= */}
+              {tab === 'premium-students' && (
+                <AdminPremiumWhatsAppPage
+                  students={allStudents}
+                  onNotify={onNotify}
+                />
+              )}
+
+              {/* ========= CERTIFICATES VERIFICATION & EARLY GRANT ========= */}
+              {tab === 'certificates' && (
+                <AdminCertificatesManager
+                  students={allStudents}
+                  defaultCourseName={academy?.courseName || 'Ready Made Algo Full Guidance & Basics of Indian Stock Market'}
+                  onNotify={onNotify}
+                  onCertificatesCountChange={setPendingCertificatesCount}
                 />
               )}
 

@@ -9,6 +9,7 @@ import type {
   AdminStats,
   AdminStudentDetail,
   AdminStudentRow,
+  CertificateRecord,
   ChatMessageItem,
   EbookItem,
   EbookViewSummary,
@@ -19,6 +20,7 @@ import type {
   PlanTier,
   QuickLinkClickSummary,
   QuickLinkItem,
+  StudentCertificateOverview,
   StudentCourseSummary,
   StudentDashboardSummary,
   StudentLesson,
@@ -1836,3 +1838,102 @@ export async function restoreDatabaseBackupJson(backup: unknown): Promise<{ mess
     json: { backup, confirmRestore: true },
   });
 }
+
+// ================================
+// CERTIFICATES API
+// ================================
+
+export async function loadStudentCertificate(): Promise<StudentCertificateOverview> {
+  return apiRequest<StudentCertificateOverview>('/api/student/certificate');
+}
+
+export async function submitStudentCertificate(payload: {
+  recipientName: string;
+  courseName: string;
+  joinDate: string;
+  completionDate: string;
+  studentNote?: string;
+}): Promise<StudentCertificateOverview & { message: string }> {
+  return apiRequest<StudentCertificateOverview & { message: string }>(
+    '/api/student/certificate/submit',
+    {
+      method: 'POST',
+      json: {
+        recipientName: payload.recipientName.trim(),
+        courseName: payload.courseName.trim(),
+        joinDate: payload.joinDate.trim(),
+        completionDate: payload.completionDate.trim(),
+        studentNote: (payload.studentNote || '').trim(),
+      },
+    }
+  );
+}
+
+export async function loadAdminCertificates(): Promise<CertificateRecord[]> {
+  const res = await apiRequest<{ certificates: CertificateRecord[] }>('/api/admin/certificates');
+  return res.certificates || [];
+}
+
+export async function grantAdminEarlyCertificate(payload: {
+  studentId: string;
+  recipientName: string;
+  courseName: string;
+  joinDate: string;
+  completionDate: string;
+  adminNote?: string;
+}): Promise<{ certificate: CertificateRecord; certificates: CertificateRecord[]; message: string }> {
+  return apiRequest<{
+    certificate: CertificateRecord;
+    certificates: CertificateRecord[];
+    message: string;
+  }>('/api/admin/certificates/early-grant', {
+    method: 'POST',
+    json: {
+      studentId: Number(payload.studentId),
+      recipientName: payload.recipientName.trim(),
+      courseName: payload.courseName.trim(),
+      joinDate: payload.joinDate.trim(),
+      completionDate: payload.completionDate.trim(),
+      adminNote: (payload.adminNote || '').trim(),
+    },
+  });
+}
+
+export async function reviewAdminCertificate(
+  certId: string,
+  payload: {
+    action: 'approve' | 'reject';
+    recipientName: string;
+    courseName: string;
+    joinDate: string;
+    completionDate: string;
+    adminNote?: string;
+  }
+): Promise<{ certificate: CertificateRecord; certificates: CertificateRecord[]; message: string }> {
+  return apiRequest<{
+    certificate: CertificateRecord;
+    certificates: CertificateRecord[];
+    message: string;
+  }>(`/api/admin/certificates/${Number(certId)}/review`, {
+    method: 'PATCH',
+    json: {
+      action: payload.action,
+      recipientName: payload.recipientName.trim(),
+      courseName: payload.courseName.trim(),
+      joinDate: payload.joinDate.trim(),
+      completionDate: payload.completionDate.trim(),
+      adminNote: (payload.adminNote || '').trim(),
+    },
+  });
+}
+
+export async function deleteAdminCertificate(certId: string): Promise<{
+  certificates: CertificateRecord[];
+  message: string;
+}> {
+  return apiRequest<{ certificates: CertificateRecord[]; message: string }>(
+    `/api/admin/certificates/${Number(certId)}`,
+    { method: 'DELETE' }
+  );
+}
+

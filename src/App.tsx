@@ -9,6 +9,7 @@ import { MentorPortal } from './components/MentorPortal';
 import { BullLoader, ToastContainer, type ToastItem } from './components/BrandUI';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { StandaloneSplash } from './components/StandaloneSplash';
+import { CertificateVerifyPage } from './components/CertificateVerifyPage';
 
 type SessionState =
   | { role: 'loading' }
@@ -23,6 +24,20 @@ let nextToastId = 1;
 export default function App() {
   const [session, setSession] = useState<SessionState>({ role: 'loading' });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [verifyCode, setVerifyCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    return params.has('verify') ? (params.get('verify') || '').trim() : null;
+  });
+
+  const handleExitVerify = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('verify');
+      window.history.replaceState({}, '', url.toString());
+    }
+    setVerifyCode(null);
+  }, []);
 
   const notify = useCallback((type: 'success' | 'error' | 'info', message: string) => {
     const id = nextToastId++;
@@ -64,6 +79,15 @@ export default function App() {
     void signOutMentor();
     setSession({ role: 'guest' });
   }, []);
+
+  if (verifyCode !== null) {
+    return (
+      <ErrorBoundary>
+        <CertificateVerifyPage initialCode={verifyCode} onExit={handleExitVerify} />
+        <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      </ErrorBoundary>
+    );
+  }
 
   return (
     <ErrorBoundary>

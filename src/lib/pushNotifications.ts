@@ -34,15 +34,35 @@ export function isPushSupported(): boolean {
 
 export function isIOSDevice(): boolean {
   if (typeof navigator === 'undefined') return false;
-  return /iphone|ipad|ipod/i.test(navigator.userAgent);
+  return (
+    /iphone|ipad|ipod/i.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
+
+export function isPhoneDevice(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  if (/android|iphone|ipod|ipad|mobile|blackberry|iemobile|opera mini/i.test(ua)) {
+    return true;
+  }
+  // iPadOS / touch tablets reporting desktop Mac user agent
+  const minScreen = Math.min(window.screen?.width || 9999, window.screen?.height || 9999);
+  return navigator.maxTouchPoints > 1 && minScreen <= 1024;
 }
 
 export function isStandalonePWA(): boolean {
   if (typeof window === 'undefined') return false;
   return (
     window.matchMedia('(display-mode: standalone)').matches ||
-    (window.navigator as unknown as { standalone?: boolean }).standalone === true
+    window.matchMedia('(display-mode: fullscreen)').matches ||
+    (window.navigator as unknown as { standalone?: boolean }).standalone === true ||
+    document.referrer.startsWith('android-app://')
   );
+}
+
+export function isInstalledMobileApp(): boolean {
+  return isStandalonePWA() && isPhoneDevice();
 }
 
 export function getNotificationPermission(): NotificationPermission | 'unsupported' {
@@ -58,15 +78,42 @@ async function getReadyRegistration(): Promise<ServiceWorkerRegistration> {
   if (existing?.active) {
     return existing;
   }
+
+  // Wait if a worker is currently installing or waiting to activate
+  const pending = existing?.installing || existing?.waiting;
+  if (pending) {
+    await new Promise<void>((resolve) => {
+      const done = () => resolve();
+      if (pending.state === 'activated' || pending.state === 'redundant') {
+        resolve();
+        return;
+      }
+      const timer = window.setTimeout(done, 8_000);
+      pending.addEventListener('statechange', () => {
+        if (pending.state === 'activated' || pending.state === 'redundant') {
+          window.clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
+    const refreshed = await navigator.serviceWorker.getRegistration();
+    if (refreshed?.active) return refreshed;
+  }
+
   const timeoutPromise = new Promise<never>((_, reject) => {
     window.setTimeout(() => {
-      reject(new Error('Notification service is still starting. Please try again in a few seconds.'));
+      reject(
+        new Error('Notification service is still starting. Please wait a few seconds and try again.')
+      );
     }, 12_000);
   });
   return Promise.race([navigator.serviceWorker.ready, timeoutPromise]);
 }
 
-function uint8ArrayMatchesBase64Url(a: ArrayBuffer | null | undefined, expectedBase64Url: string): boolean {
+function uint8ArrayMatchesBase64Url(
+  a: ArrayBuffer | null | undefined,
+  expectedBase64Url: string
+): boolean {
   if (!a) return false;
   try {
     const expected = urlBase64ToUint8Array(expectedBase64Url);
@@ -84,6 +131,7 @@ function uint8ArrayMatchesBase64Url(a: ArrayBuffer | null | undefined, expectedB
 async function fetchVapidPublicKey(): Promise<string> {
   const keyResp = await fetch('/api/push/public-key', {
     headers: buildAuthHeaders(false),
+    credentials: 'same-origin',
     cache: 'no-store',
   });
   if (!keyResp.ok) {
@@ -97,12 +145,25 @@ async function fetchVapidPublicKey(): Promise<string> {
 }
 
 async function ensureSubscribedWithServer(role: 'student' | 'admin'): Promise<void> {
+  if (!isInstalledMobileApp()) {
+    throw new Error(
+      'Background phone notifications are available only inside the installed WealthOn app on your phone.'
+    );
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('You are offline right now. Connect to the internet once to enable phone alerts.');
+  }
+
   const publicKey = await fetchVapidPublicKey();
   const reg = await getReadyRegistration();
   let sub = await reg.pushManager.getSubscription();
 
   // Re-subscribe if server VAPID key rotated or changed
-  if (sub && sub.options?.applicationServerKey && !uint8ArrayMatchesBase64Url(sub.options.applicationServerKey, publicKey)) {
+  if (
+    sub &&
+    sub.options?.applicationServerKey &&
+    !uint8ArrayMatchesBase64Url(sub.options.applicationServerKey, publicKey)
+  ) {
     await sub.unsubscribe().catch(() => {});
     sub = null;
   }
@@ -117,7 +178,12 @@ async function ensureSubscribedWithServer(role: 'student' | 'admin'): Promise<vo
   const saveResp = await fetch(`/api/${role}/push/subscribe`, {
     method: 'POST',
     headers: buildAuthHeaders(true),
-    body: JSON.stringify({ subscription: sub.toJSON() }),
+    credentials: 'same-origin',
+    body: JSON.stringify({
+      subscription: sub.toJSON(),
+      installedApp: true,
+      deviceType: 'mobile',
+    }),
   });
   if (!saveResp.ok) {
     const errData = (await saveResp.json().catch(() => ({}))) as { error?: string };
@@ -126,6 +192,7 @@ async function ensureSubscribedWithServer(role: 'student' | 'admin'): Promise<vo
 }
 
 export async function getCurrentPushSubscribed(role: 'student' | 'admin'): Promise<boolean> {
+  if (!isInstalledMobileApp()) return false;
   if (!isPushSupported()) return false;
   if (Notification.permission !== 'granted') return false;
   try {
@@ -135,6 +202,7 @@ export async function getCurrentPushSubscribed(role: 'student' | 'admin'): Promi
     if (!sub) return false;
     const resp = await fetch(`/api/${role}/push/status`, {
       headers: buildAuthHeaders(false),
+      credentials: 'same-origin',
       cache: 'no-store',
     });
     if (!resp.ok) return true;
@@ -146,6 +214,7 @@ export async function getCurrentPushSubscribed(role: 'student' | 'admin'): Promi
 }
 
 export async function syncPushSubscriptionIfGranted(role: 'student' | 'admin'): Promise<boolean> {
+  if (!isInstalledMobileApp()) return false;
   if (!isPushSupported()) return false;
   if (Notification.permission !== 'granted') return false;
   try {
@@ -157,12 +226,16 @@ export async function syncPushSubscriptionIfGranted(role: 'student' | 'admin'): 
 }
 
 export async function subscribeDeviceToPush(role: 'student' | 'admin'): Promise<void> {
-  if (!isPushSupported()) {
+  if (!isInstalledMobileApp()) {
     throw new Error(
-      isIOSDevice() && !isStandalonePWA()
-        ? 'On iPhone/iPad, tap Share → Add to Home Screen first, then open the installed app to enable phone notifications.'
-        : 'Push notifications are not supported in this browser. Please open in Chrome.'
+      isIOSDevice()
+        ? 'On iPhone/iPad: tap Share → Add to Home Screen first, then open WealthOn from your home screen to enable phone notifications.'
+        : 'Phone notifications work only inside the installed WealthOn app. Tap Install App / Add to Home Screen on your phone first.'
     );
+  }
+
+  if (!isPushSupported()) {
+    throw new Error('Push notifications are not supported in this browser version.');
   }
 
   const permission =
@@ -170,7 +243,7 @@ export async function subscribeDeviceToPush(role: 'student' | 'admin'): Promise<
   if (permission !== 'granted') {
     throw new Error(
       permission === 'denied'
-        ? 'Notifications are blocked in your browser settings. Please allow notifications for this site.'
+        ? 'Notifications are blocked in your phone settings. Allow notifications for WealthOn to receive alerts with sound.'
         : 'Notification permission was dismissed.'
     );
   }
@@ -187,6 +260,7 @@ export async function unsubscribeDeviceFromPush(role: 'student' | 'admin'): Prom
       await fetch(`/api/${role}/push/subscribe`, {
         method: 'DELETE',
         headers: buildAuthHeaders(true),
+        credentials: 'same-origin',
         body: JSON.stringify({ endpoint: sub.endpoint }),
       }).catch(() => {});
       await sub.unsubscribe().catch(() => {});
@@ -197,9 +271,13 @@ export async function unsubscribeDeviceFromPush(role: 'student' | 'admin'): Prom
 }
 
 export async function sendTestPushNotification(role: 'student' | 'admin'): Promise<string> {
+  if (!isInstalledMobileApp()) {
+    throw new Error('Open the installed WealthOn app on your phone to test phone notifications.');
+  }
   const resp = await fetch(`/api/${role}/push/test`, {
     method: 'POST',
     headers: buildAuthHeaders(true),
+    credentials: 'same-origin',
   });
   const data = (await resp.json().catch(() => ({}))) as {
     ok?: boolean;
@@ -232,7 +310,8 @@ export function consumeOpenTabParam(): string | null {
 }
 
 export function installPushServiceWorkerListener(
-  onNavigateTab?: (tab: string) => void
+  onNavigateTab?: (tab: string) => void,
+  role?: 'student' | 'admin'
 ): () => void {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) {
     return () => {};
@@ -245,6 +324,8 @@ export function installPushServiceWorkerListener(
     if (!data?.type) return;
     if (data.type === 'WEALTHON_PUSH_RECEIVED') {
       playChatNotificationSound();
+    } else if (data.type === 'WEALTHON_PUSH_SUB_CHANGED' && role) {
+      void syncPushSubscriptionIfGranted(role);
     } else if (data.type === 'WEALTHON_NOTIFICATION_CLICK' && data.tab && onNavigateTab) {
       onNavigateTab(data.tab);
     }

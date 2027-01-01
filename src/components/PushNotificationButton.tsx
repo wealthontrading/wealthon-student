@@ -1,16 +1,18 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, BellOff, BellRing, CheckCircle2, Loader2, Send } from 'lucide-react';
+import { Bell, BellOff, BellRing, CheckCircle2, Download, Loader2, Send, Share, Smartphone, X } from 'lucide-react';
 import {
   getCurrentPushSubscribed,
   getNotificationPermission,
+  isInstalledMobileApp,
   isIOSDevice,
+  isPhoneDevice,
   isPushSupported,
-  isStandalonePWA,
   sendTestPushNotification,
   subscribeDeviceToPush,
   unsubscribeDeviceFromPush,
 } from '../lib/pushNotifications';
 import { playChatNotificationSound } from '../lib/chatAudio';
+import { usePWAInstall } from '../lib/usePWAInstall';
 
 interface PushNotificationButtonProps {
   role: 'student' | 'admin';
@@ -23,19 +25,37 @@ export function PushNotificationButton({
   variant = 'compact',
   onNotify,
 }: PushNotificationButtonProps) {
+  const { isInstallable, isIOS, install } = usePWAInstall();
+  const [installedMobile, setInstalledMobile] = useState<boolean>(() => isInstalledMobileApp());
+  const [onPhone, setOnPhone] = useState<boolean>(() => isPhoneDevice());
   const [supported, setSupported] = useState(true);
   const [subscribed, setSubscribed] = useState(false);
   const [permission, setPermission] = useState<NotificationPermission | 'unsupported'>('default');
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
 
   useEffect(() => {
-    const ok = isPushSupported();
-    setSupported(ok);
-    setPermission(getNotificationPermission());
-    if (ok) {
-      void getCurrentPushSubscribed(role).then((val) => setSubscribed(val));
-    }
+    const refreshEnv = () => {
+      const mobileInstalled = isInstalledMobileApp();
+      setInstalledMobile(mobileInstalled);
+      setOnPhone(isPhoneDevice());
+      const ok = isPushSupported();
+      setSupported(ok);
+      setPermission(getNotificationPermission());
+      if (mobileInstalled && ok) {
+        void getCurrentPushSubscribed(role).then((val) => setSubscribed(val));
+      } else {
+        setSubscribed(false);
+      }
+    };
+
+    refreshEnv();
+    const mq = window.matchMedia?.('(display-mode: standalone)');
+    mq?.addEventListener?.('change', refreshEnv);
+    return () => {
+      mq?.removeEventListener?.('change', refreshEnv);
+    };
   }, [role]);
 
   const handleToggle = async () => {
@@ -54,7 +74,7 @@ export function PushNotificationButton({
         playChatNotificationSound(true);
         onNotify?.(
           'success',
-          'Phone notifications enabled! You will now get alerts even when the site is closed.'
+          'Phone notifications enabled! Alerts will appear with sound in your phone notification bar even when the app is closed.'
         );
       }
     } catch (err) {
@@ -82,7 +102,155 @@ export function PushNotificationButton({
     }
   };
 
-  const needsIOSInstall = !supported && isIOSDevice() && !isStandalonePWA();
+  const handleInstallClick = async () => {
+    if (isInstallable) {
+      const outcome = await install();
+      if (outcome === 'accepted') {
+        onNotify?.(
+          'success',
+          'WealthOn installed! Open it from your home screen to enable phone notifications with sound.'
+        );
+        return;
+      }
+    }
+    setGuideOpen(true);
+  };
+
+  // Strictly restrict push controls to installed / Add-to-Home-Screen phone app only
+  if (!installedMobile) {
+    if (variant !== 'card') {
+      return null;
+    }
+
+    return (
+      <>
+        <div className="rounded-2xl border border-[#DDD6FE] bg-[#F8F7FC] p-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-[#EDE9FE] text-[#4C1D95] flex items-center justify-center shrink-0">
+                <Smartphone className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-sm sm:text-base font-bold text-[#19122B]">
+                  Phone Notifications (Installed App Only)
+                </h2>
+                <p className="text-xs text-[#5B5273] mt-0.5 leading-relaxed">
+                  {onPhone
+                    ? isIOS || isIOSDevice()
+                      ? 'Background notifications with sound in your phone notification bar work only inside the installed app. Tap Share → Add to Home Screen, then open WealthOn from your home screen.'
+                      : 'Background notifications with sound in your phone notification bar work only inside the installed app. Add WealthOn to your home screen first, then open it to enable alerts.'
+                    : 'Background notifications with sound are enabled only on phones using the installed WealthOn app (Add to Home Screen).'}
+                </p>
+              </div>
+            </div>
+
+            {onPhone && (
+              <button
+                type="button"
+                onClick={() => void handleInstallClick()}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-xs font-semibold transition shrink-0 whitespace-nowrap cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isInstallable ? 'Install App' : 'Add to Home Screen'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {guideOpen && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#19122B]/60"
+            onClick={() => setGuideOpen(false)}
+          >
+            <div
+              className="w-full max-w-md bg-white rounded-2xl border border-[#E5E0F2] shadow-2xl overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-5 py-4 bg-[#F5F2FF] border-b border-[#E5E0F2] flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Smartphone className="w-5 h-5 text-[#4C1D95]" />
+                  <h3 className="text-base font-bold text-[#250B52]">
+                    {isIOS || isIOSDevice()
+                      ? 'Add to Home Screen (iPhone / iPad)'
+                      : 'Add WealthOn to Home Screen'}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGuideOpen(false)}
+                  className="p-1.5 text-[#5B5273] hover:text-[#19122B] rounded-lg"
+                  aria-label="Close"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 text-sm text-[#19122B]">
+                {isIOS || isIOSDevice() ? (
+                  <ol className="space-y-3 leading-relaxed">
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-6 h-6 rounded-full bg-[#EDE9FE] text-[#4C1D95] text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                        1
+                      </span>
+                      <span>
+                        Tap <strong>Share</strong>{' '}
+                        <Share className="w-4 h-4 inline text-[#4C1D95] -mt-0.5" /> in Safari.
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-6 h-6 rounded-full bg-[#EDE9FE] text-[#4C1D95] text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                        2
+                      </span>
+                      <span>
+                        Choose <strong>Add to Home Screen</strong> and tap <strong>Add</strong>.
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-6 h-6 rounded-full bg-[#EDE9FE] text-[#4C1D95] text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                        3
+                      </span>
+                      <span>
+                        Open WealthOn from your home screen and tap <strong>Enable Alerts</strong>.
+                      </span>
+                    </li>
+                  </ol>
+                ) : (
+                  <ol className="space-y-3 leading-relaxed">
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-6 h-6 rounded-full bg-[#EDE9FE] text-[#4C1D95] text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                        1
+                      </span>
+                      <span>
+                        Open your browser menu (<strong>⋮</strong>) and tap{' '}
+                        <strong>Install app</strong> or <strong>Add to Home screen</strong>.
+                      </span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-6 h-6 rounded-full bg-[#EDE9FE] text-[#4C1D95] text-xs font-bold flex items-center justify-center shrink-0 mt-0.5">
+                        2
+                      </span>
+                      <span>
+                        Open WealthOn from your home screen and tap <strong>Enable Alerts</strong>{' '}
+                        to get sound alerts in your phone notification bar.
+                      </span>
+                    </li>
+                  </ol>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setGuideOpen(false)}
+                  className="w-full py-2.5 rounded-xl bg-[#4C1D95] hover:bg-[#3B0764] text-white text-sm font-semibold"
+                >
+                  Got It
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </>
+    );
+  }
 
   if (variant === 'headerDark') {
     return (
@@ -97,8 +265,8 @@ export function PushNotificationButton({
         }`}
         title={
           subscribed
-            ? 'Phone notifications ON (even when app is closed). Tap to turn off.'
-            : 'Enable phone notifications when away from the site'
+            ? 'Phone notifications ON (with sound in notification bar). Tap to turn off.'
+            : 'Enable phone notifications with sound'
         }
       >
         {busy ? (
@@ -126,8 +294,8 @@ export function PushNotificationButton({
         }`}
         title={
           subscribed
-            ? 'Phone notifications enabled (works when site is closed)'
-            : 'Enable background phone notifications'
+            ? 'Phone notifications enabled (works when app is closed)'
+            : 'Enable phone notifications with sound'
         }
         aria-label={subscribed ? 'Disable phone notifications' : 'Enable phone notifications'}
       >
@@ -156,7 +324,7 @@ export function PushNotificationButton({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <h2 className="text-sm sm:text-base font-bold text-[#19122B]">
-                Phone &amp; Background Notifications
+                Phone Notifications
               </h2>
               {subscribed && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#DCFCE7] text-[#15803D] text-[11px] font-semibold">
@@ -166,15 +334,13 @@ export function PushNotificationButton({
               )}
             </div>
             <p className="text-xs text-[#5B5273] mt-0.5 leading-relaxed">
-              {needsIOSInstall
-                ? 'On iPhone/iPad: tap Share → Add to Home Screen first, then open WealthOn from your home screen to turn on background notifications.'
-                : !supported
-                  ? 'Your current browser does not support background push notifications. Try Chrome on Android or desktop.'
-                  : permission === 'denied'
-                    ? 'Notifications are blocked in browser settings. Enable them in your phone/browser site permissions.'
-                    : subscribed
-                      ? 'You will receive alerts on your phone for new messages, notices, and updates even when the site is closed.'
-                      : 'Get instant alerts on your phone for new messages, notices, e-books, and approvals — even when you are not live on the site.'}
+              {!supported
+                ? 'Your current phone browser version does not support background push notifications.'
+                : permission === 'denied'
+                  ? 'Notifications are blocked in your phone Settings. Allow notifications & sound for WealthOn, then reopen this app.'
+                  : subscribed
+                    ? 'Active on this installed app. Alerts will appear with sound in your phone notification bar even when the app is closed.'
+                    : 'Turn on alerts to receive messages, notices, video call reminders, and updates with sound in your phone notification bar.'}
             </p>
           </div>
         </div>
@@ -187,13 +353,17 @@ export function PushNotificationButton({
               onClick={() => void handleTest()}
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#DDD6FE] bg-[#F8F7FC] hover:bg-[#EDE9FE] text-[#4C1D95] text-xs font-semibold transition cursor-pointer disabled:opacity-60"
             >
-              {testing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+              {testing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Send className="w-3.5 h-3.5" />
+              )}
               <span>Test</span>
             </button>
           )}
           <button
             type="button"
-            disabled={busy || (!supported && !needsIOSInstall)}
+            disabled={busy || !supported}
             onClick={() => void handleToggle()}
             className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold transition cursor-pointer disabled:opacity-55 ${
               subscribed

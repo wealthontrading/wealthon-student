@@ -21,6 +21,7 @@ import {
 } from '../lib/chatAudio';
 import {
   getNotificationPermission,
+  isInstalledMobileApp,
   isIOSDevice,
   isPushSupported,
   isStandalonePWA,
@@ -118,8 +119,12 @@ export function StudentChatPage({ student, onUnreadChange, onNotify }: StudentCh
     }, 50);
   }, []);
 
-  // Check & prompt phone notification permission automatically on opening Chat Support
+  // Check & prompt phone notification permission only inside the installed phone app
   useEffect(() => {
+    if (!isInstalledMobileApp()) {
+      setShowNotifPrompt(false);
+      return;
+    }
     const perm = getNotificationPermission();
     setNotifPermission(perm);
     if (perm === 'granted') {
